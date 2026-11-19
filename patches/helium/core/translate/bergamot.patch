@@ -65,19 +65,26 @@
      "//mojo/public/cpp/system",
 --- /dev/null
 +++ b/components/on_device_translation/bergamot_translation_provider.cc
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,404 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
 +
 +#include "components/on_device_translation/bergamot_translation_provider.h"
 +
++#include <algorithm>
++#include <functional>
 +#include <memory>
 +#include <optional>
++#include <string_view>
 +
 +#include "base/files/file_enumerator.h"
 +#include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
 +#include "base/strings/utf_string_conversions.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "base/task/thread_pool.h"
@@ -144,14 +151,131 @@
 +                          translate::TranslateErrors::NONE);
 +}
 +
++// Puts each run of |segment| in a tag of its own, so the translation can be
++// split by run again. Runs that aren't translated go in var tags, which
++// bergamot keeps as they are without breaking up the sentence.
++std::u16string ToHtml(const translate::TranslationSegment& segment) {
++  std::u16string html;
++  for (size_t i = 0; i < segment.runs.size(); ++i) {
++    const translate::TranslationRun& run = segment.runs[i];
++    std::u16string text = base::EscapeForHTML(run.text);
++    // Bergamot only decodes named entities, and would pass this one on to the
++    // model as text.
++    base::ReplaceSubstringsAfterOffset(&text, 0, u"&#39;", u"&apos;");
++    const std::u16string_view tag = run.translate ? u"span" : u"var";
++    base::StrAppend(&html, {u"<", tag, u" data-run=\"",
++                            base::NumberToString16(i), u"\">", text, u"</",
++                            tag, u">"});
++  }
++  return html;
++}
++
++// Splits a translation of ToHtml() into the translations of its |count| runs.
++// Text outside the tags goes with the run before it. Returns nullopt if a run
++// went missing or bergamot reordered them, since the page keeps them in place.
++std::optional<std::vector<std::u16string>> FromHtml(std::u16string_view html,
++                                                    size_t count) {
++  static constexpr std::u16string_view kRunAttribute = u"data-run=\"";
++  std::vector<std::u16string> runs(count);
++  std::vector<bool> seen(count);
++  size_t last = 0;
++  size_t pos = 0;
++  while (pos < html.size()) {
++    const size_t open = html.find(u'<', pos);
++    runs[last].append(html.substr(pos, open - pos));
++    if (open == std::u16string_view::npos) {
++      break;
++    }
++
++    const size_t close = html.find(u'>', open);
++    if (close == std::u16string_view::npos) {
++      return std::nullopt;
++    }
++
++    const std::u16string_view tag = html.substr(open + 1, close - open - 1);
++    pos = close + 1;
++    const size_t attribute = tag.find(kRunAttribute);
++    if (tag.starts_with(u'/') || attribute == std::u16string_view::npos) {
++      continue;
++    }
++
++    const std::u16string_view number =
++        tag.substr(attribute + kRunAttribute.size());
++    size_t index;
++    if (!base::StringToSizeT(number.substr(0, number.find(u'"')), &index) ||
++        index >= count || index < last) {
++      return std::nullopt;
++    }
++
++    last = index;
++    seen[index] = true;
++  }
++
++  if (!std::ranges::all_of(seen, std::identity())) {
++    return std::nullopt;
++  }
++
++  for (std::u16string& run : runs) {
++    run = base::UnescapeForHTML(run);
++  }
++  return runs;
++}
++
++// Puts |translations| of the segments at |indices| into |result|.
++void MergeTranslations(
++    translate::TranslationResult result,
++    std::vector<size_t> indices,
++    translate::TranslationSession::TranslateCallback callback,
++    const std::optional<translate::TranslationResult>& translations,
++    const std::string& source_lang,
++    translate::TranslateErrors error) {
++  if (!translations) {
++    std::move(callback).Run(std::nullopt, source_lang, error);
++    return;
++  }
++
++  for (size_t i = 0; i < indices.size(); ++i) {
++    result[indices[i]] = (*translations)[i];
++  }
++  std::move(callback).Run(std::move(result), source_lang, error);
++}
++
 +}  // namespace
 +
-+// Lets each page's session share the provider's service.
++// Lets each page's session share the provider's service. Segments with
++// several runs, like a sentence around a link, go to bergamot whole, as HTML
++// with a tag around each run. The others, and any whose runs came back out of
++// order, are translated run by run.
 +class BergamotTranslationProvider::Session
 +    : public translate::PlainTextTranslationSession {
 + public:
 +  explicit Session(base::WeakPtr<BergamotTranslationProvider> provider)
 +      : provider_(std::move(provider)) {}
++
++  // translate::PlainTextTranslationSession:
++  void Translate(const translate::TranslationRequest& request,
++                 TranslateCallback callback) override {
++    std::vector<size_t> whole;
++    std::vector<std::u16string> html;
++    for (size_t i = 0; i < request.segments.size(); ++i) {
++      if (request.segments[i].runs.size() > 1) {
++        whole.push_back(i);
++        html.push_back(ToHtml(request.segments[i]));
++      }
++    }
++
++    if (html.empty() || !provider_) {
++      PlainTextTranslationSession::Translate(request, std::move(callback));
++      return;
++    }
++
++    provider_->Translate(
++        request.source_lang, request.target_lang, std::move(html),
++        /*html=*/true,
++        base::BindOnce(&Session::OnHtmlTranslated,
++                       weak_ptr_factory_.GetWeakPtr(), request,
++                       std::move(whole), std::move(callback)));
++  }
 +
 + protected:
 +  // translate::PlainTextTranslationSession:
@@ -166,11 +290,54 @@
 +    }
 +
 +    provider_->Translate(source_lang, target_lang, std::move(texts),
-+                         std::move(callback));
++                         /*html=*/false, std::move(callback));
 +  }
 +
 + private:
++  void OnHtmlTranslated(
++      translate::TranslationRequest request,
++      std::vector<size_t> whole,
++      TranslateCallback callback,
++      const std::optional<std::vector<std::u16string>>& translations,
++      const std::string& source_lang,
++      translate::TranslateErrors error) {
++    if (!translations) {
++      std::move(callback).Run(std::nullopt, source_lang, error);
++      return;
++    }
++
++    translate::TranslationResult result(request.segments.size());
++    translate::TranslationRequest rest;
++    rest.source_lang = request.source_lang;
++    rest.target_lang = request.target_lang;
++    std::vector<size_t> rest_indices;
++    auto translation = translations->begin();
++    for (size_t i = 0; i < request.segments.size(); ++i) {
++      std::optional<std::vector<std::u16string>> runs;
++      if (std::ranges::binary_search(whole, i)) {
++        runs = FromHtml(*translation++, request.segments[i].runs.size());
++      }
++
++      if (runs) {
++        result[i] = std::move(*runs);
++      } else {
++        rest_indices.push_back(i);
++        rest.segments.push_back(std::move(request.segments[i]));
++      }
++    }
++
++    if (rest.segments.empty()) {
++      std::move(callback).Run(std::move(result), source_lang, error);
++      return;
++    }
++
++    PlainTextTranslationSession::Translate(
++        rest, base::BindOnce(&MergeTranslations, std::move(result),
++                             std::move(rest_indices), std::move(callback)));
++  }
++
 +  base::WeakPtr<BergamotTranslationProvider> provider_;
++  base::WeakPtrFactory<Session> weak_ptr_factory_{this};
 +};
 +
 +BergamotTranslationProvider::BergamotTranslationProvider(
@@ -203,6 +370,7 @@
 +void BergamotTranslationProvider::Translate(const std::string& source_lang,
 +                                            const std::string& target_lang,
 +                                            std::vector<std::u16string> texts,
++                                            bool html,
 +                                            TextsCallback callback) {
 +  // TODO: detect the language, since models only exist for specific ones.
 +  if (source_lang == kAutoLanguage) {
@@ -214,7 +382,7 @@
 +  if (!service_) {
 +    pending_requests_.push_back(base::BindOnce(
 +        &BergamotTranslationProvider::Translate, weak_ptr_factory_.GetWeakPtr(),
-+        source_lang, target_lang, std::move(texts), std::move(callback)));
++        source_lang, target_lang, std::move(texts), html, std::move(callback)));
 +    if (!launching_) {
 +      launching_ = true;
 +      base::ThreadPool::PostTaskAndReplyWithResult(
@@ -245,7 +413,7 @@
 +  }
 +
 +  translator->TranslateBatch(
-+      std::move(inputs), mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++      std::move(inputs), html, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
 +                             base::BindOnce(&OnTranslated, texts.size(),
 +                                            source_lang, std::move(callback)),
 +                             std::optional<std::vector<std::string>>()));
@@ -304,7 +472,7 @@
 +}  // namespace on_device_translation
 --- /dev/null
 +++ b/components/on_device_translation/bergamot_translation_provider.h
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,77 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -357,9 +525,11 @@
 +  using TextsCallback = translate::PlainTextTranslationSession::TextsCallback;
 +
 +  // Translates for all sessions, which share the service and its translators.
++  // With |html|, |texts| and the translations are HTML.
 +  void Translate(const std::string& source_lang,
 +                 const std::string& target_lang,
 +                 std::vector<std::u16string> texts,
++                 bool html,
 +                 TextsCallback callback);
 +
 +  void LaunchService(
@@ -670,7 +840,7 @@
    public_deps = [
 --- /dev/null
 +++ b/components/on_device_translation/service/bergamot_client.cc
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,169 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -716,8 +886,9 @@
 +BergamotClient::Translator::~Translator() = default;
 +
 +std::optional<std::vector<std::string>> BergamotClient::Translator::Translate(
-+    std::vector<std::string> texts) {
-+  return engine_->Translate(model_, pivot_model_, std::move(texts));
++    std::vector<std::string> texts,
++    bool html) {
++  return engine_->Translate(model_, pivot_model_, std::move(texts), html);
 +}
 +
 +BergamotClient::BergamotClient() = default;
@@ -841,7 +1012,7 @@
 +}  // namespace on_device_translation
 --- /dev/null
 +++ b/components/on_device_translation/service/bergamot_client.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,84 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -879,8 +1050,10 @@
 +    Translator(const Translator&) = delete;
 +    Translator& operator=(const Translator&) = delete;
 +
++    // With |html|, |texts| and the translations are HTML.
 +    std::optional<std::vector<std::string>> Translate(
-+        std::vector<std::string> texts);
++        std::vector<std::string> texts,
++        bool html);
 +
 +   private:
 +    const raw_ref<bergamot::Engine> engine_;
@@ -926,7 +1099,7 @@
 +#endif  // COMPONENTS_ON_DEVICE_TRANSLATION_SERVICE_BERGAMOT_CLIENT_H_
 --- a/components/on_device_translation/service/on_device_translation_service.cc
 +++ b/components/on_device_translation/service/on_device_translation_service.cc
-@@ -11,48 +11,58 @@
+@@ -11,48 +11,59 @@
  #include "components/on_device_translation/metrics.h"
  #include "components/on_device_translation/public/mojom/on_device_translation_service.mojom.h"
  #include "components/on_device_translation/public/mojom/translator.mojom.h"
@@ -969,16 +1142,17 @@
      CHECK(translator_);
 -    std::move(translate_callback).Run(translator_->Translate(input));
 +    std::optional<std::vector<std::string>> outputs =
-+        translator_->Translate({input});
++        translator_->Translate({input}, /*html=*/false);
 +    std::move(translate_callback)
 +        .Run(outputs ? std::make_optional(std::move(outputs->front()))
 +                     : std::nullopt);
    }
  
 +  void TranslateBatch(const std::vector<std::string>& inputs,
++                      bool html,
 +                      TranslateBatchCallback callback) override {
 +    CHECK(translator_);
-+    std::move(callback).Run(translator_->Translate(inputs));
++    std::move(callback).Run(translator_->Translate(inputs, html));
 +  }
 +
 +  // Bergamot splits sentences by itself, so this only helps streaming.
@@ -1000,7 +1174,7 @@
  };
  }  // namespace
  
-@@ -60,7 +70,7 @@ class TranslateKitTranslator : public mo
+@@ -60,7 +71,7 @@ class TranslateKitTranslator : public mo
  std::unique_ptr<OnDeviceTranslationService>
  OnDeviceTranslationService::CreateForTesting(
      mojo::PendingReceiver<mojom::OnDeviceTranslationService> receiver,
@@ -1009,7 +1183,7 @@
    return std::make_unique<OnDeviceTranslationService>(
        std::move(receiver), std::move(client),
        base::PassKey<OnDeviceTranslationService>());
-@@ -74,18 +84,17 @@ void OnDeviceTranslationService::OnDisco
+@@ -74,18 +85,17 @@ void OnDeviceTranslationService::OnDisco
  
  OnDeviceTranslationService::OnDeviceTranslationService(
      mojo::PendingReceiver<mojom::OnDeviceTranslationService> receiver)
@@ -1032,7 +1206,7 @@
    translators_.set_disconnect_handler(base::BindRepeating(
        &OnDeviceTranslationService::OnDisconnect, base::Unretained(this)));
  }
-@@ -108,7 +117,7 @@ void OnDeviceTranslationService::CreateT
+@@ -108,7 +118,7 @@ void OnDeviceTranslationService::CreateT
      std::move(create_translator_callback).Run(maybe_translator.error());
      return;
    }
@@ -1107,7 +1281,7 @@
                                     sandbox::syscall_broker::COMMAND_OPEN,
 --- /dev/null
 +++ b/third_party/bergamot/helium/bergamot_engine.cc
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,147 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1136,13 +1310,14 @@
 +using marian::bergamot::TranslationModel;
 +
 +// Matches what Firefox uses for its models, with sentences on their own lines
-+// split by ICU, and without the alignments that are only needed for HTML.
-+// The vocabularies are loaded from memory, but marian looks at their names to
-+// tell whether they're factored.
++// split by ICU, and with the alignments that HTML needs to carry inline tags
++// over. The vocabularies are loaded from memory, but marian looks at their
++// names to tell whether they're factored.
 +constexpr char kModelConfig[] = R"(
 +vocabs:
 +  - source.spm
 +  - target.spm
++alignment: soft
 +beam-size: 1
 +normalize: 1.0
 +word-penalty: 0
@@ -1223,13 +1398,18 @@
 +std::optional<std::vector<std::string>> Engine::Translate(
 +    const std::shared_ptr<Model>& model,
 +    const std::shared_ptr<Model>& pivot_model,
-+    std::vector<std::string> texts) {
++    std::vector<std::string> texts,
++    bool html) {
 +  if (!service_ || !model) {
 +    return std::nullopt;
 +  }
 +
 +  try {
-+    const std::vector<ResponseOptions> options(texts.size());
++    // HTML needs alignments, which bergamot then works out by itself.
++    std::vector<ResponseOptions> options(texts.size());
++    for (ResponseOptions& option : options) {
++      option.HTML = html;
++    }
 +    std::vector<Response> responses =
 +        pivot_model ? service_->pivotMultiple(model->get(), pivot_model->get(),
 +                                              std::move(texts), options)
@@ -1251,7 +1431,7 @@
 +}  // namespace bergamot
 --- /dev/null
 +++ b/third_party/bergamot/helium/bergamot_engine.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1293,11 +1473,13 @@
 +                                          std::string_view target_vocab);
 +
 +  // Translates each of |texts| with |model|, or with |model| and then
-+  // |pivot_model| if the latter is set.
++  // |pivot_model| if the latter is set. With |html|, |texts| are HTML, and
++  // inline tags are carried over to the words they surround.
 +  std::optional<std::vector<std::string>> Translate(
 +      const std::shared_ptr<Model>& model,
 +      const std::shared_ptr<Model>& pivot_model,
-+      std::vector<std::string> texts);
++      std::vector<std::string> texts,
++      bool html);
 +
 + private:
 +  std::unique_ptr<marian::bergamot::BlockingService> service_;
@@ -1326,13 +1508,16 @@
 +}
 --- a/components/on_device_translation/public/mojom/translator.mojom
 +++ b/components/on_device_translation/public/mojom/translator.mojom
-@@ -11,6 +11,10 @@ interface OnDeviceTranslator {
+@@ -11,6 +11,13 @@ interface OnDeviceTranslator {
    // initialized. `output` is nullopt if the translation fails.
    Translate(string input) => (string? output);
  
 +  // Translates each of the inputs, which is faster than translating them one
-+  // by one. `outputs` is nullopt if the translation fails.
-+  TranslateBatch(array<string> inputs) => (array<string>? outputs);
++  // by one. With `html`, the inputs and outputs are HTML, and inline tags are
++  // carried over to the words they surround. `outputs` is nullopt if the
++  // translation fails.
++  TranslateBatch(array<string> inputs, bool html)
++      => (array<string>? outputs);
 +
    // Splits the translation source language input into sentences
    // for chunk-by-chunk streaming of translation outputs.
