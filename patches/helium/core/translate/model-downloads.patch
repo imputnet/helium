@@ -217,17 +217,16 @@
  #include "base/functional/callback_helpers.h"
 +#include "base/json/values_util.h"
 +#include "base/memory/raw_ref.h"
-+#include "base/path_service.h"
++#include "base/scoped_observation.h"
  #include "base/strings/escape.h"
  #include "base/strings/strcat.h"
  #include "base/strings/string_number_conversions.h"
-@@ -20,46 +25,189 @@
+@@ -20,46 +25,199 @@
  #include "base/strings/utf_string_conversions.h"
  #include "base/task/sequenced_task_runner.h"
  #include "base/task/thread_pool.h"
 +#include "base/values.h"
 +#include "components/component_updater/component_installer.h"
-+#include "components/component_updater/component_updater_paths.h"
 +#include "components/component_updater/component_updater_service.h"
 +#include "components/crx_file/id_util.h"
 +#include "components/helium_services/helium_services_helpers.h"
@@ -242,6 +241,20 @@
  #include "mojo/public/cpp/bindings/callback_helpers.h"
  #include "mojo/public/cpp/bindings/self_owned_receiver.h"
  
++namespace {
++
++// Identifies a pack, in prefs::kTranslationModelsLastUsed and where it's
++// installed.
++std::string GetPackKey(const helium::TranslationPack& pack) {
++  return base::StrCat({pack.source_lang, "-", pack.target_lang});
++}
++
++std::string GetComponentId(const helium::TranslationPack& pack) {
++  return crx_file::id_util::GenerateIdFromHash(pack.public_key_sha);
++}
++
++}  // namespace
++
 +namespace component_updater {
 +
 +// Installs one of the translation packs from Helium services.
@@ -254,17 +267,11 @@
 +      : pack_(pack), ready_callback_(std::move(ready_callback)) {}
 +  ~BergamotPackInstallerPolicy() override = default;
 +
-+  static base::FilePath GetInstallDir(const helium::TranslationPack& pack) {
-+    return base::FilePath(FILE_PATH_LITERAL("TranslationModels"))
-+        .AppendASCII(base::StrCat({pack.source_lang, "-", pack.target_lang}));
-+  }
-+
 +  static void UpdateOnDemand(ComponentUpdateService* component_updater,
 +                             const helium::TranslationPack& pack,
 +                             base::OnceCallback<void(bool)> callback) {
 +    component_updater->GetOnDemandUpdater().OnDemandUpdate(
-+        crx_file::id_util::GenerateIdFromHash(pack.public_key_sha),
-+        OnDemandUpdater::Priority::FOREGROUND,
++        GetComponentId(pack), OnDemandUpdater::Priority::FOREGROUND,
 +        base::BindOnce(
 +            [](base::OnceCallback<void(bool)> callback,
 +               update_client::Error error) {
@@ -307,7 +314,8 @@
 +  }
 +
 +  base::FilePath GetRelativeInstallDir() const override {
-+    return GetInstallDir(*pack_);
++    return base::FilePath(FILE_PATH_LITERAL("TranslationModels"))
++        .AppendASCII(GetPackKey(*pack_));
 +  }
 +
 +  void GetHash(std::vector<uint8_t>* hash) const override {
@@ -315,8 +323,7 @@
 +  }
 +
 +  std::string GetName() const override {
-+    return base::StrCat({"Translation Model (", pack_->source_lang, "-",
-+                         pack_->target_lang, ")"});
++    return base::StrCat({"Translation Model (", GetPackKey(*pack_), ")"});
 +  }
 +
 +  update_client::InstallerAttributes GetInstallerAttributes() const override {
@@ -348,20 +355,17 @@
 -  for (base::FilePath path = enumerator.Next(); !path.empty();
 -       path = enumerator.Next()) {
 -    subdirectories.push_back(std::move(path));
+-  }
 +// Models are only available to and from English.
 +constexpr char kPivotLanguage[] = "en";
-+
+ 
+-  return subdirectories;
+-}
 +// Roughly what a model with its vocabulary takes to download.
 +constexpr base::ByteSize kPackDownloadSize = base::MiB(25);
 +
 +// Packs that aren't used for this long are removed.
 +constexpr base::TimeDelta kUnusedPackLifetime = base::Days(30);
-+
-+// Identifies a pack in prefs::kTranslationModelsLastUsed.
-+std::string GetPackKey(std::string_view source_lang,
-+                       std::string_view target_lang) {
-+  return base::StrCat({source_lang, "-", target_lang});
-+}
 +
 +const helium::TranslationPack* FindPack(std::string_view source_lang,
 +                                        std::string_view target_lang) {
@@ -372,40 +376,28 @@
 +  return it == packs.end() ? nullptr : &*it;
 +}
 +
-+// Returns the packs that the user agreed to download before, after deleting
-+// the ones that were last used before |unused_since|.
-+std::vector<const helium::TranslationPack*> FindDownloadedPacks(
-+    std::map<std::string, base::Time> last_used,
-+    base::Time unused_since) {
-+  std::vector<const helium::TranslationPack*> packs;
-+  base::FilePath components_dir;
-+  if (!base::PathService::Get(component_updater::DIR_COMPONENT_USER,
-+                              &components_dir)) {
-+    return packs;
++// Reports how much of |packs| is downloaded, while it's alive.
++class DownloadProgress
++    : public component_updater::ComponentUpdateService::Observer {
++ public:
++  DownloadProgress(
++      component_updater::ComponentUpdateService* component_updater,
++      const std::vector<const helium::TranslationPack*>& packs,
++      translate::TranslationProvider::SetupProgressCallback callback)
++      : callback_(std::move(callback)) {
++    for (const helium::TranslationPack* pack : packs) {
++      bytes_[GetComponentId(*pack)] = {base::ByteSize(), kPackDownloadSize};
++    }
++    observation_.Observe(component_updater);
 +  }
 +
-+  // A failed download can leave an empty directory behind.
-+  for (const helium::TranslationPack& pack : helium::GetTranslationPacks()) {
-+    const base::FilePath install_dir =
-+        components_dir.Append(BergamotPackInstallerPolicy::GetInstallDir(pack));
-+    if (!base::DirectoryExists(install_dir) ||
-+        base::IsDirectoryEmpty(install_dir)) {
-+      continue;
++  // component_updater::ComponentUpdateService::Observer:
++  void OnEvent(const update_client::CrxUpdateItem& item) override {
++    auto it = bytes_.find(item.id);
++    if (it == bytes_.end() || item.downloaded_bytes < 0 ||
++        item.total_bytes <= 0) {
++      return;
 +    }
-+
-+    const auto it =
-+        last_used.find(GetPackKey(pack.source_lang, pack.target_lang));
-+    if (it != last_used.end() && it->second < unused_since) {
-+      base::DeletePathRecursively(install_dir);
-+      continue;
-+    }
-+
-+    packs.push_back(&pack);
-   }
- 
--  return subdirectories;
-+  return packs;
- }
  
 -Packages FindPackages(const base::FilePath& models_dir) {
 -  Packages packages;
@@ -415,7 +407,26 @@
 -          std::make_pair(source_dir.BaseName().AsUTF8Unsafe(),
 -                         target_dir.BaseName().AsUTF8Unsafe()),
 -          target_dir);
--    }
++    it->second = {base::ByteSize(static_cast<uint64_t>(item.downloaded_bytes)),
++                  base::ByteSize(static_cast<uint64_t>(item.total_bytes))};
++    base::ByteSize downloaded;
++    base::ByteSize total;
++    for (const auto& [id, bytes] : bytes_) {
++      downloaded += bytes.first;
++      total += bytes.second;
+     }
++    callback_.Run(downloaded, total);
++  }
++
++ private:
++  // Downloaded and total bytes by component ID.
++  std::map<std::string, std::pair<base::ByteSize, base::ByteSize>> bytes_;
++  translate::TranslationProvider::SetupProgressCallback callback_;
++  base::ScopedObservation<component_updater::ComponentUpdateService,
++                          component_updater::ComponentUpdateService::Observer>
++      observation_{this};
++};
++
 +std::vector<translate::TranslationProvider::DownloadedModel> ComputeModelSizes(
 +    std::vector<std::pair<translate::TranslationProvider::DownloadedModel,
 +                          base::FilePath>> models) {
@@ -431,7 +442,7 @@
  }
  
  void OnTranslated(
-@@ -273,10 +421,36 @@ class BergamotTranslationProvider::Sessi
+@@ -273,8 +431,28 @@ class BergamotTranslationProvider::Sessi
  };
  
  BergamotTranslationProvider::BergamotTranslationProvider(
@@ -440,38 +451,29 @@
 +    component_updater::ComponentUpdateService* component_updater,
 +    PrefService* local_state)
 +    : component_updater_(component_updater), local_state_(local_state) {
-+  component_updater_->AddObserver(this);
- 
--BergamotTranslationProvider::~BergamotTranslationProvider() = default;
-+  std::map<std::string, base::Time> last_used;
-+  for (const auto [key, value] :
-+       local_state_->GetDict(prefs::kTranslationModelsLastUsed)) {
-+    if (std::optional<base::Time> time = base::ValueToTime(value)) {
-+      last_used.emplace(key, *time);
++  // Packs the user agreed to are registered again, which finds them on disk
++  // and keeps them up to date. Others are only registered once they agree.
++  const base::DictValue& last_used =
++      local_state_->GetDict(prefs::kTranslationModelsLastUsed);
++  const base::Time unused_since = base::Time::Now() - kUnusedPackLifetime;
++  for (const helium::TranslationPack& pack : helium::GetTranslationPacks()) {
++    const base::Value* value = last_used.Find(GetPackKey(pack));
++    if (!value) {
++      continue;
 +    }
++
++    const std::optional<base::Time> time = base::ValueToTime(value);
++    RegisterPack(
++        &pack,
++        base::BindOnce(&BergamotTranslationProvider::OnStartupPackRegistered,
++                       weak_ptr_factory_.GetWeakPtr(), &pack,
++                       !time || *time < unused_since));
 +  }
-+
-+  // Downloaded packs are registered again to keep them up to date. Others
-+  // are only registered once the user agrees to download them.
-+  base::ThreadPool::PostTaskAndReplyWithResult(
-+      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
-+      base::BindOnce(&FindDownloadedPacks, std::move(last_used),
-+                     base::Time::Now() - kUnusedPackLifetime),
-+      base::BindOnce(&BergamotTranslationProvider::OnDownloadedPacksFound,
-+                     weak_ptr_factory_.GetWeakPtr()));
 +}
-+
-+BergamotTranslationProvider::~BergamotTranslationProvider() {
-+  component_updater_->RemoveObserver(this);
-+}
-+
-+BergamotTranslationProvider::Download::Download() = default;
-+
-+BergamotTranslationProvider::Download::~Download() = default;
  
- std::string BergamotTranslationProvider::GetId() const {
-   return "bergamot";
-@@ -299,6 +473,63 @@ BergamotTranslationProvider::StartSessio
+ BergamotTranslationProvider::~BergamotTranslationProvider() = default;
+ 
+@@ -299,6 +477,79 @@ BergamotTranslationProvider::StartSessio
    return std::make_unique<Session>(weak_ptr_factory_.GetWeakPtr());
  }
  
@@ -487,8 +489,7 @@
 +
 +  const bool installed =
 +      std::ranges::all_of(route, [&](const helium::TranslationPack* pack) {
-+        return installed_packs_.contains(
-+            LanguagePair(pack->source_lang, pack->target_lang));
++        return installed_packs_.contains(pack);
 +      });
 +  return installed ? PairState::kReady : PairState::kNeedsSetup;
 +}
@@ -499,19 +500,21 @@
 +    const PrefService& prefs,
 +    ConfirmSetupCallback confirm_setup,
 +    PrepareCallback callback) {
-+  std::vector<const helium::TranslationPack*> missing_packs =
++  const std::vector<const helium::TranslationPack*> route =
 +      GetRoute(source_lang, target_lang);
-+  if (missing_packs.empty()) {
++  if (route.empty()) {
 +    std::move(callback).Run(PrepareResult::kUnsupported);
 +    return;
 +  }
 +
-+  MarkPacksUsed(missing_packs);
-+  std::erase_if(missing_packs, [&](const helium::TranslationPack* pack) {
-+    return installed_packs_.contains(
-+        LanguagePair(pack->source_lang, pack->target_lang));
-+  });
-+  if (missing_packs.empty()) {
++  std::vector<const helium::TranslationPack*> installed;
++  std::vector<const helium::TranslationPack*> missing;
++  for (const helium::TranslationPack* pack : route) {
++    (installed_packs_.contains(pack) ? installed : missing).push_back(pack);
++  }
++
++  MarkPacksUsed(installed);
++  if (missing.empty()) {
 +    std::move(callback).Run(PrepareResult::kReady);
 +    return;
 +  }
@@ -522,20 +525,35 @@
 +    return;
 +  }
 +
++  // Packs the user agreed to aren't asked about again, like ones that are
++  // still being registered at startup.
++  if (std::ranges::all_of(missing, [&](const helium::TranslationPack* pack) {
++        return IsAgreed(*pack);
++      })) {
++    InstallPacks(std::move(missing), base::DoNothing(),
++                 base::BindOnce(
++                     [](PrepareCallback callback, bool installed) {
++                       std::move(callback).Run(installed
++                                                   ? PrepareResult::kReady
++                                                   : PrepareResult::kFailed);
++                     },
++                     std::move(callback)));
++    return;
++  }
++
 +  Setup setup;
-+  setup.download_size = kPackDownloadSize * missing_packs.size();
++  setup.download_size = kPackDownloadSize * missing.size();
 +  std::move(confirm_setup)
 +      .Run(setup,
 +           base::BindOnce(&BergamotTranslationProvider::InstallPacks,
-+                          weak_ptr_factory_.GetWeakPtr(),
-+                          std::move(missing_packs)),
++                          weak_ptr_factory_.GetWeakPtr(), std::move(missing)),
 +           std::move(callback));
 +}
 +
  void BergamotTranslationProvider::Translate(const std::string& source_lang,
                                              const std::string& target_lang,
                                              std::vector<std::u16string> texts,
-@@ -312,19 +543,7 @@ void BergamotTranslationProvider::Transl
+@@ -312,19 +563,7 @@ void BergamotTranslationProvider::Transl
    }
  
    if (!service_) {
@@ -556,7 +574,7 @@
    }
  
    const LanguagePair languages(source_lang, target_lang);
-@@ -351,8 +570,225 @@ void BergamotTranslationProvider::Transl
+@@ -351,8 +590,182 @@ void BergamotTranslationProvider::Transl
                               std::optional<std::vector<std::string>>()));
  }
  
@@ -567,12 +585,11 @@
 +  const base::DictValue& last_used =
 +      local_state_->GetDict(prefs::kTranslationModelsLastUsed);
 +  std::vector<std::pair<DownloadedModel, base::FilePath>> models;
-+  for (const auto& [languages, install_dir] : installed_packs_) {
++  for (const auto& [pack, install_dir] : installed_packs_) {
 +    DownloadedModel model;
-+    model.source_lang = languages.first;
-+    model.target_lang = languages.second;
-+    if (const base::Value* time =
-+            last_used.Find(GetPackKey(languages.first, languages.second))) {
++    model.source_lang = pack->source_lang;
++    model.target_lang = pack->target_lang;
++    if (const base::Value* time = last_used.Find(GetPackKey(*pack))) {
 +      model.last_used = base::ValueToTime(time).value_or(base::Time());
 +    }
 +
@@ -591,21 +608,8 @@
 +    base::OnceClosure callback) {
 +  if (const helium::TranslationPack* pack =
 +          FindPack(source_lang, target_lang)) {
-+    const LanguagePair languages(source_lang, target_lang);
-+    // Unregistering the component deletes its files.
-+    if (registered_packs_.erase(languages)) {
-+      component_updater_->UnregisterComponent(
-+          crx_file::id_util::GenerateIdFromHash(pack->public_key_sha));
-+    }
-+
-+    installed_packs_.erase(languages);
-+    ScopedDictPrefUpdate(local_state_, prefs::kTranslationModelsLastUsed)
-+        ->Remove(GetPackKey(source_lang, target_lang));
-+
-+    // The service is launched again without the pack when it's next needed.
-+    OnServiceDisconnected();
++    ForgetPack(pack);
 +  }
-+
 +  std::move(callback).Run();
 +}
 +
@@ -628,53 +632,36 @@
 +  return {};
 +}
 +
-+void BergamotTranslationProvider::OnDownloadedPacksFound(
-+    std::vector<const helium::TranslationPack*> packs) {
-+  // Packs that were deleted, or downloaded before their use was recorded, get
-+  // a fresh start.
-+  base::DictValue last_used;
-+  const base::DictValue& old_last_used =
-+      local_state_->GetDict(prefs::kTranslationModelsLastUsed);
-+  for (const helium::TranslationPack* pack : packs) {
-+    const std::string key = GetPackKey(pack->source_lang, pack->target_lang);
-+    const base::Value* time = old_last_used.Find(key);
-+    last_used.Set(key,
-+                  time ? time->Clone() : base::TimeToValue(base::Time::Now()));
-+  }
-+
-+  local_state_->SetDict(prefs::kTranslationModelsLastUsed,
-+                        std::move(last_used));
-+  RegisterPacks(std::move(packs));
++bool BergamotTranslationProvider::IsAgreed(
++    const helium::TranslationPack& pack) const {
++  return local_state_->GetDict(prefs::kTranslationModelsLastUsed)
++      .contains(GetPackKey(pack));
 +}
 +
 +void BergamotTranslationProvider::MarkPacksUsed(
 +    const std::vector<const helium::TranslationPack*>& packs) {
 +  ScopedDictPrefUpdate update(local_state_, prefs::kTranslationModelsLastUsed);
 +  for (const helium::TranslationPack* pack : packs) {
-+    update->Set(GetPackKey(pack->source_lang, pack->target_lang),
-+                base::TimeToValue(base::Time::Now()));
++    update->Set(GetPackKey(*pack), base::TimeToValue(base::Time::Now()));
 +  }
 +}
 +
-+void BergamotTranslationProvider::RegisterPacks(
-+    std::vector<const helium::TranslationPack*> packs) {
-+  for (const helium::TranslationPack* pack : packs) {
-+    if (!registered_packs_.emplace(pack->source_lang, pack->target_lang)
-+             .second) {
-+      OnPackRegistered(pack);
-+      continue;
-+    }
++void BergamotTranslationProvider::RegisterPack(
++    const helium::TranslationPack* pack,
++    base::OnceClosure callback) {
++  base::MakeRefCounted<component_updater::ComponentInstaller>(
++      std::make_unique<BergamotPackInstallerPolicy>(
++          *pack, base::BindRepeating(&BergamotTranslationProvider::OnPackReady,
++                                     weak_ptr_factory_.GetWeakPtr(), pack)))
++      ->Register(component_updater_, std::move(callback));
++}
 +
-+    base::MakeRefCounted<component_updater::ComponentInstaller>(
-+        std::make_unique<BergamotPackInstallerPolicy>(
-+            *pack, base::BindRepeating(
-+                       &BergamotTranslationProvider::OnPackReady,
-+                       weak_ptr_factory_.GetWeakPtr(),
-+                       LanguagePair(pack->source_lang, pack->target_lang))))
-+        ->Register(
-+            component_updater_,
-+            base::BindOnce(&BergamotTranslationProvider::OnPackRegistered,
-+                           weak_ptr_factory_.GetWeakPtr(), pack));
++void BergamotTranslationProvider::OnStartupPackRegistered(
++    const helium::TranslationPack* pack,
++    bool expired) {
++  // Registering found the pack if it's on disk.
++  if (expired || !installed_packs_.contains(pack)) {
++    ForgetPack(pack);
 +  }
 +}
 +
@@ -682,101 +669,89 @@
 +    std::vector<const helium::TranslationPack*> packs,
 +    SetupProgressCallback progress_callback,
 +    InstallCallback callback) {
-+  const int download_id = next_download_id_++;
-+  Download& download = downloads_[download_id];
-+  download.progress_callback = std::move(progress_callback);
-+  for (const helium::TranslationPack* pack : packs) {
-+    download
-+        .bytes[crx_file::id_util::GenerateIdFromHash(pack->public_key_sha)] = {
-+        base::ByteSize(), kPackDownloadSize};
-+  }
-+
++  // The user agreed to the packs, so they're kept from now on.
++  MarkPacksUsed(packs);
 +  auto barrier = base::BarrierCallback<bool>(
 +      packs.size(),
 +      base::BindOnce(
-+          [](base::WeakPtr<BergamotTranslationProvider> provider,
-+             int download_id, InstallCallback callback,
-+             const std::vector<bool>& results) {
-+            if (provider) {
-+              provider->downloads_.erase(download_id);
-+            }
-+
++          [](std::unique_ptr<DownloadProgress> progress,
++             InstallCallback callback, const std::vector<bool>& results) {
 +            std::move(callback).Run(std::ranges::all_of(
 +                results, [](bool installed) { return installed; }));
 +          },
-+          weak_ptr_factory_.GetWeakPtr(), download_id, std::move(callback)));
-+
++          std::make_unique<DownloadProgress>(component_updater_, packs,
++                                             std::move(progress_callback)),
++          std::move(callback)));
 +  for (const helium::TranslationPack* pack : packs) {
-+    installing_.emplace(LanguagePair(pack->source_lang, pack->target_lang),
-+                        barrier);
++    InstallPack(pack, barrier);
 +  }
-+
-+  RegisterPacks(std::move(packs));
 +}
 +
-+void BergamotTranslationProvider::OnPackRegistered(
-+    const helium::TranslationPack* pack) {
-+  // Only packs that are being installed need to be downloaded right away.
-+  if (!installing_.contains(
-+          LanguagePair(pack->source_lang, pack->target_lang))) {
++void BergamotTranslationProvider::InstallPack(
++    const helium::TranslationPack* pack,
++    InstallCallback callback) {
++  if (installed_packs_.contains(pack)) {
++    std::move(callback).Run(true);
++    return;
++  }
++
++  auto update =
++      base::BindOnce(&BergamotTranslationProvider::UpdatePack,
++                     weak_ptr_factory_.GetWeakPtr(), pack, std::move(callback));
++  if (std::ranges::contains(component_updater_->GetComponentIDs(),
++                            GetComponentId(*pack))) {
++    std::move(update).Run();
++  } else {
++    RegisterPack(pack, std::move(update));
++  }
++}
++
++void BergamotTranslationProvider::UpdatePack(
++    const helium::TranslationPack* pack,
++    InstallCallback callback) {
++  // Registering found the pack if it's on disk already.
++  if (installed_packs_.contains(pack)) {
++    std::move(callback).Run(true);
 +    return;
 +  }
 +
 +  BergamotPackInstallerPolicy::UpdateOnDemand(
 +      component_updater_, *pack,
 +      base::BindOnce(&BergamotTranslationProvider::OnPackUpdated,
-+                     weak_ptr_factory_.GetWeakPtr(), pack));
++                     weak_ptr_factory_.GetWeakPtr(), pack,
++                     std::move(callback)));
 +}
 +
 +void BergamotTranslationProvider::OnPackUpdated(
 +    const helium::TranslationPack* pack,
++    InstallCallback callback,
 +    bool success) {
 +  // The pack is ready by now if it was installed.
-+  const LanguagePair languages(pack->source_lang, pack->target_lang);
-+  const bool installed = success && installed_packs_.contains(languages);
-+  auto [begin, end] = installing_.equal_range(languages);
-+  std::vector<InstallCallback> callbacks;
-+  for (auto it = begin; it != end; ++it) {
-+    callbacks.push_back(std::move(it->second));
-+  }
-+
-+  installing_.erase(begin, end);
-+  for (InstallCallback& callback : callbacks) {
-+    std::move(callback).Run(installed);
-+  }
-+}
-+
-+void BergamotTranslationProvider::OnEvent(
-+    const update_client::CrxUpdateItem& item) {
-+  if (item.downloaded_bytes < 0 || item.total_bytes <= 0) {
-+    return;
-+  }
-+
-+  for (auto& [id, download] : downloads_) {
-+    auto it = download.bytes.find(item.id);
-+    if (it == download.bytes.end()) {
-+      continue;
-+    }
-+
-+    it->second = {base::ByteSize(static_cast<uint64_t>(item.downloaded_bytes)),
-+                  base::ByteSize(static_cast<uint64_t>(item.total_bytes))};
-+    base::ByteSize downloaded;
-+    base::ByteSize total;
-+    for (const auto& [pack_id, bytes] : download.bytes) {
-+      downloaded += bytes.first;
-+      total += bytes.second;
-+    }
-+
-+    download.progress_callback.Run(downloaded, total);
-+  }
++  std::move(callback).Run(success && installed_packs_.contains(pack));
 +}
 +
 +void BergamotTranslationProvider::OnPackReady(
-+    LanguagePair languages,
++    const helium::TranslationPack* pack,
 +    const base::FilePath& install_dir) {
-+  installed_packs_[std::move(languages)] = install_dir;
++  // A pack that was removed while it was being updated stays removed.
++  if (!IsAgreed(*pack)) {
++    return;
++  }
++
++  installed_packs_[pack] = install_dir;
 +
 +  // The service is launched again with the new pack when it's next needed.
++  OnServiceDisconnected();
++}
++
++void BergamotTranslationProvider::ForgetPack(
++    const helium::TranslationPack* pack) {
++  installed_packs_.erase(pack);
++  component_updater_->UnregisterComponent(GetComponentId(*pack));
++  ScopedDictPrefUpdate(local_state_, prefs::kTranslationModelsLastUsed)
++      ->Remove(GetPackKey(*pack));
++
++  // The service is launched again without the pack when it's next needed.
 +  OnServiceDisconnected();
 +}
 +
@@ -784,20 +759,21 @@
    content::ServiceProcessHost::Launch(
        service_.BindNewPipeAndPassReceiver(),
        content::ServiceProcessHost::Options()
-@@ -364,10 +800,10 @@ void BergamotTranslationProvider::Launch
+@@ -364,10 +777,10 @@ void BergamotTranslationProvider::Launch
  
    auto config = mojom::OnDeviceTranslationServiceConfig::New();
    std::vector<base::FilePath> package_paths;
 -  for (auto& [languages, path] : packages) {
-+  for (const auto& [languages, path] : installed_packs_) {
++  for (const auto& [pack, path] : installed_packs_) {
      config->packages.push_back(mojom::OnDeviceTranslationLanguagePackage::New(
-         languages.first, languages.second));
+-        languages.first, languages.second));
 -    package_paths.push_back(std::move(path));
++        std::string(pack->source_lang), std::string(pack->target_lang)));
 +    package_paths.push_back(path);
    }
  
    // The proxy opens files from |package_paths| for the sandboxed service, on
-@@ -389,14 +825,9 @@ void BergamotTranslationProvider::Launch
+@@ -389,14 +802,9 @@ void BergamotTranslationProvider::Launch
            config->file_operation_proxy.InitWithNewPipeAndPassReceiver(),
            task_runner, std::move(package_paths)));
    service_->SetServiceConfig(std::move(config));
@@ -814,16 +790,8 @@
  }
 --- a/components/on_device_translation/bergamot_translation_provider.h
 +++ b/components/on_device_translation/bergamot_translation_provider.h
-@@ -7,28 +7,45 @@
+@@ -13,22 +13,34 @@
  
- #include <map>
- #include <memory>
-+#include <set>
- #include <string>
- #include <utility>
- #include <vector>
- 
-+#include "base/byte_size.h"
  #include "base/files/file_path.h"
  #include "base/functional/callback_forward.h"
 +#include "base/memory/raw_ptr.h"
@@ -831,7 +799,6 @@
  #include "components/on_device_translation/public/mojom/on_device_translation_service.mojom.h"
  #include "components/on_device_translation/public/mojom/translator.mojom.h"
  #include "components/translate/core/browser/translation_provider.h"
-+#include "components/update_client/update_client.h"
  #include "mojo/public/cpp/bindings/remote.h"
  
 +class PrefService;
@@ -851,13 +818,10 @@
 -// language to another is in |models_dir|/<from>/<to>, named like Firefox's
 -// without their languages: model.bin, lex.bin, and vocab.spm or
 -// srcvocab.spm and trgvocab.spm.
--class BergamotTranslationProvider : public translate::TranslationProvider {
 +// Firefox's models. Each model is a component that is only downloaded once
 +// the user agrees to it, when they first translate between its languages, and
 +// removed again when it isn't used for a while.
-+class BergamotTranslationProvider
-+    : public translate::TranslationProvider,
-+      public update_client::UpdateClient::Observer {
+ class BergamotTranslationProvider : public translate::TranslationProvider {
   public:
 -  explicit BergamotTranslationProvider(base::FilePath models_dir);
 +  BergamotTranslationProvider(
@@ -866,7 +830,7 @@
    ~BergamotTranslationProvider() override;
  
    BergamotTranslationProvider(const BergamotTranslationProvider&) = delete;
-@@ -40,14 +57,30 @@ class BergamotTranslationProvider : publ
+@@ -40,14 +52,27 @@ class BergamotTranslationProvider : publ
    std::u16string GetName() const override;
    bool IsAvailable() const override;
    bool SendsTextOffDevice() const override;
@@ -884,9 +848,6 @@
 +  void RemoveDownloadedModel(const std::string& source_lang,
 +                             const std::string& target_lang,
 +                             base::OnceClosure callback) override;
-+
-+  // update_client::UpdateClient::Observer:
-+  void OnEvent(const update_client::CrxUpdateItem& item) override;
  
   private:
    class Session;
@@ -897,7 +858,7 @@
  
    // Translates for all sessions, which share the service and its translators.
    // With |html|, |texts| and the translations are HTML.
-@@ -57,17 +90,48 @@ class BergamotTranslationProvider : publ
+@@ -57,17 +82,46 @@ class BergamotTranslationProvider : publ
                   bool html,
                   TextsCallback callback);
  
@@ -909,18 +870,30 @@
 +      const std::string& source_lang,
 +      const std::string& target_lang) const;
 +
-+  // Registers the packs that are still in use, and forgets the others.
-+  void OnDownloadedPacksFound(
-+      std::vector<const helium::TranslationPack*> packs);
++  // Whether the user agreed to download |pack|. Each pack they agreed to has
++  // its last use recorded, until it's removed.
++  bool IsAgreed(const helium::TranslationPack& pack) const;
 +  void MarkPacksUsed(const std::vector<const helium::TranslationPack*>& packs);
 +
-+  void RegisterPacks(std::vector<const helium::TranslationPack*> packs);
++  void RegisterPack(const helium::TranslationPack* pack,
++                    base::OnceClosure callback);
++  void OnStartupPackRegistered(const helium::TranslationPack* pack,
++                               bool expired);
 +  void InstallPacks(std::vector<const helium::TranslationPack*> packs,
 +                    SetupProgressCallback progress_callback,
 +                    InstallCallback callback);
-+  void OnPackRegistered(const helium::TranslationPack* pack);
-+  void OnPackUpdated(const helium::TranslationPack* pack, bool success);
-+  void OnPackReady(LanguagePair languages, const base::FilePath& install_dir);
++  void InstallPack(const helium::TranslationPack* pack,
++                   InstallCallback callback);
++  void UpdatePack(const helium::TranslationPack* pack,
++                  InstallCallback callback);
++  void OnPackUpdated(const helium::TranslationPack* pack,
++                     InstallCallback callback,
++                     bool success);
++  void OnPackReady(const helium::TranslationPack* pack,
++                   const base::FilePath& install_dir);
++  // Unregisters |pack|, which deletes its files, and forgets that the user
++  // agreed to it.
++  void ForgetPack(const helium::TranslationPack* pack);
 +
 +  void LaunchService();
    void OnServiceDisconnected();
@@ -928,21 +901,7 @@
 -  const base::FilePath models_dir_;
 +  const raw_ptr<component_updater::ComponentUpdateService> component_updater_;
 +  const raw_ptr<PrefService> local_state_;
-+  std::set<LanguagePair> registered_packs_;
-+  std::map<LanguagePair, base::FilePath> installed_packs_;
-+  // Callbacks for packs that are being installed.
-+  std::multimap<LanguagePair, InstallCallback> installing_;
-+
-+  // How far the packs of each InstallPacks() call are downloaded, by their
-+  // component IDs.
-+  struct Download {
-+    Download();
-+    ~Download();
-+    std::map<std::string, std::pair<base::ByteSize, base::ByteSize>> bytes;
-+    SetupProgressCallback progress_callback;
-+  };
-+  std::map<int, Download> downloads_;
-+  int next_download_id_ = 0;
++  std::map<const helium::TranslationPack*, base::FilePath> installed_packs_;
  
    mojo::Remote<mojom::OnDeviceTranslationService> service_;
    std::map<LanguagePair, mojo::Remote<mojom::OnDeviceTranslator>> translators_;
