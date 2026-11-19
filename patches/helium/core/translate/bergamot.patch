@@ -840,7 +840,7 @@
    public_deps = [
 --- /dev/null
 +++ b/components/on_device_translation/service/bergamot_client.cc
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,161 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -897,7 +897,6 @@
 +
 +void BergamotClient::SetConfig(
 +    mojom::OnDeviceTranslationServiceConfigPtr config) {
-+  translators_.clear();
 +  models_.clear();
 +  package_indices_.clear();
 +
@@ -915,14 +914,10 @@
 +  return !GetRoute(source_lang, target_lang).empty();
 +}
 +
-+base::expected<BergamotClient::Translator*, mojom::CreateTranslatorResult>
++base::expected<std::unique_ptr<BergamotClient::Translator>,
++               mojom::CreateTranslatorResult>
 +BergamotClient::GetTranslator(const std::string& source_lang,
 +                              const std::string& target_lang) {
-+  const LanguagePair languages(source_lang, target_lang);
-+  if (auto it = translators_.find(languages); it != translators_.end()) {
-+    return it->second.get();
-+  }
-+
 +  const std::vector<LanguagePair> route = GetRoute(source_lang, target_lang);
 +  if (route.empty()) {
 +    return base::unexpected(
@@ -940,11 +935,8 @@
 +        mojom::CreateTranslatorResult::kErrorFailedToInitialize);
 +  }
 +
-+  auto translator = std::make_unique<Translator>(engine_, std::move(model),
-+                                                 std::move(pivot_model));
-+  Translator* translator_ptr = translator.get();
-+  translators_.emplace(languages, std::move(translator));
-+  return translator_ptr;
++  return std::make_unique<Translator>(engine_, std::move(model),
++                                      std::move(pivot_model));
 +}
 +
 +std::vector<BergamotClient::LanguagePair> BergamotClient::GetRoute(
@@ -1012,7 +1004,7 @@
 +}  // namespace on_device_translation
 --- /dev/null
 +++ b/components/on_device_translation/service/bergamot_client.h
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,82 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1072,10 +1064,9 @@
 +  bool CanTranslate(const std::string& source_lang,
 +                    const std::string& target_lang) const;
 +
-+  // The translator is owned by this client.
-+  base::expected<Translator*, mojom::CreateTranslatorResult> GetTranslator(
-+      const std::string& source_lang,
-+      const std::string& target_lang);
++  // The translator shares this client's engine, so it mustn't outlive it.
++  base::expected<std::unique_ptr<Translator>, mojom::CreateTranslatorResult>
++  GetTranslator(const std::string& source_lang, const std::string& target_lang);
 +
 + private:
 +  using LanguagePair = std::pair<std::string, std::string>;
@@ -1091,7 +1082,6 @@
 +  mojo::Remote<mojom::FileOperationProxy> file_operation_proxy_;
 +  std::map<LanguagePair, uint32_t> package_indices_;
 +  std::map<LanguagePair, std::shared_ptr<bergamot::Model>> models_;
-+  std::map<LanguagePair, std::unique_ptr<Translator>> translators_;
 +};
 +
 +}  // namespace on_device_translation
@@ -1099,7 +1089,7 @@
 +#endif  // COMPONENTS_ON_DEVICE_TRANSLATION_SERVICE_BERGAMOT_CLIENT_H_
 --- a/components/on_device_translation/service/on_device_translation_service.cc
 +++ b/components/on_device_translation/service/on_device_translation_service.cc
-@@ -11,48 +11,59 @@
+@@ -11,48 +11,60 @@
  #include "components/on_device_translation/metrics.h"
  #include "components/on_device_translation/public/mojom/on_device_translation_service.mojom.h"
  #include "components/on_device_translation/public/mojom/translator.mojom.h"
@@ -1119,12 +1109,14 @@
 -  explicit TranslateKitTranslator(std::string source_lang,
 -                                  std::string target_lang,
 -                                  TranslateKitClient::Translator* translator)
-+  explicit BergamotTranslator(std::string source_lang,
-+                              std::string target_lang,
-+                              BergamotClient::Translator* translator)
++  explicit BergamotTranslator(
++      std::string source_lang,
++      std::string target_lang,
++      std::unique_ptr<BergamotClient::Translator> translator)
        : source_lang_(std::move(source_lang)),
          target_lang_(std::move(target_lang)),
-         translator_(translator) {
+-        translator_(translator) {
++        translator_(std::move(translator)) {
      CHECK(translator_);
    }
 -  ~TranslateKitTranslator() override = default;
@@ -1167,14 +1159,15 @@
    std::string source_lang_;
    std::string target_lang_;
 -  // Owned by the TranslateKitClient managed by OnDeviceTranslationService.
-+  // Owned by the BergamotClient managed by OnDeviceTranslationService.
-   // The lifetime must be longer than this instance.
+-  // The lifetime must be longer than this instance.
 -  raw_ptr<TranslateKitClient::Translator> translator_;
-+  raw_ptr<BergamotClient::Translator> translator_;
++  // Uses the BergamotClient of OnDeviceTranslationService, which outlives
++  // this instance.
++  std::unique_ptr<BergamotClient::Translator> translator_;
  };
  }  // namespace
  
-@@ -60,7 +71,7 @@ class TranslateKitTranslator : public mo
+@@ -60,7 +72,7 @@ class TranslateKitTranslator : public mo
  std::unique_ptr<OnDeviceTranslationService>
  OnDeviceTranslationService::CreateForTesting(
      mojo::PendingReceiver<mojom::OnDeviceTranslationService> receiver,
@@ -1183,7 +1176,7 @@
    return std::make_unique<OnDeviceTranslationService>(
        std::move(receiver), std::move(client),
        base::PassKey<OnDeviceTranslationService>());
-@@ -74,18 +85,17 @@ void OnDeviceTranslationService::OnDisco
+@@ -74,18 +86,17 @@ void OnDeviceTranslationService::OnDisco
  
  OnDeviceTranslationService::OnDeviceTranslationService(
      mojo::PendingReceiver<mojom::OnDeviceTranslationService> receiver)
@@ -1206,15 +1199,20 @@
    translators_.set_disconnect_handler(base::BindRepeating(
        &OnDeviceTranslationService::OnDisconnect, base::Unretained(this)));
  }
-@@ -108,7 +118,7 @@ void OnDeviceTranslationService::CreateT
+@@ -108,9 +119,10 @@ void OnDeviceTranslationService::CreateT
      std::move(create_translator_callback).Run(maybe_translator.error());
      return;
    }
 -  translators_.Add(std::make_unique<TranslateKitTranslator>(
-+  translators_.Add(std::make_unique<BergamotTranslator>(
-                        source_lang, target_lang, maybe_translator.value()),
-                    std::move(receiver));
+-                       source_lang, target_lang, maybe_translator.value()),
+-                   std::move(receiver));
++  translators_.Add(
++      std::make_unique<BergamotTranslator>(source_lang, target_lang,
++                                           std::move(maybe_translator.value())),
++      std::move(receiver));
    std::move(create_translator_callback)
+       .Run(mojom::CreateTranslatorResult::kSuccess);
+ }
 --- a/components/on_device_translation/service/on_device_translation_service.h
 +++ b/components/on_device_translation/service/on_device_translation_service.h
 @@ -16,19 +16,19 @@
@@ -1281,7 +1279,7 @@
                                     sandbox::syscall_broker::COMMAND_OPEN,
 --- /dev/null
 +++ b/third_party/bergamot/helium/bergamot_engine.cc
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,136 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1342,17 +1340,6 @@
 +
 +}  // namespace
 +
-+class Model {
-+ public:
-+  explicit Model(std::shared_ptr<TranslationModel> model)
-+      : model_(std::move(model)) {}
-+
-+  const std::shared_ptr<TranslationModel>& get() const { return model_; }
-+
-+ private:
-+  std::shared_ptr<TranslationModel> model_;
-+};
-+
 +Engine::Engine() {
 +  // Marian calls std::abort() on errors otherwise.
 +  marian::setThrowExceptionOnAbort(true);
@@ -1386,10 +1373,10 @@
 +                            CopyToAlignedMemory(target_vocab, 64));
 +    memory.vocabs = {std::move(source), std::move(target)};
 +
-+    return std::make_shared<Model>(std::make_shared<TranslationModel>(
++    return std::make_shared<TranslationModel>(
 +        marian::bergamot::parseOptionsFromString(kModelConfig,
 +                                                 /*validate=*/false),
-+        std::move(memory)));
++        std::move(memory));
 +  } catch (const std::exception&) {
 +    return nullptr;
 +  }
@@ -1411,10 +1398,10 @@
 +      option.HTML = html;
 +    }
 +    std::vector<Response> responses =
-+        pivot_model ? service_->pivotMultiple(model->get(), pivot_model->get(),
++        pivot_model ? service_->pivotMultiple(model, pivot_model,
 +                                              std::move(texts), options)
-+                    : service_->translateMultiple(model->get(),
-+                                                  std::move(texts), options);
++                    : service_->translateMultiple(model, std::move(texts),
++                                                  options);
 +
 +    std::vector<std::string> translations;
 +    translations.reserve(responses.size());
@@ -1431,7 +1418,7 @@
 +}  // namespace bergamot
 --- /dev/null
 +++ b/third_party/bergamot/helium/bergamot_engine.h
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,57 @@
 +// Copyright 2026 The Helium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1447,12 +1434,13 @@
 +
 +namespace marian::bergamot {
 +class BlockingService;
++class TranslationModel;
 +}
 +
 +namespace bergamot {
 +
 +// A model for translating in one direction.
-+class Model;
++using Model = marian::bergamot::TranslationModel;
 +
 +// Wraps bergamot-translator behind an interface that doesn't throw, so that
 +// only this file has to be built with exceptions. Errors are reported as
