@@ -74,6 +74,21 @@ def b_all_patches_have_no_text_after_hunks():
                        "is its line count too low?"
 
 
+def b_all_patches_keep_newline_at_end_of_file():
+    for patch in series:
+        for file in _read_patch(patch):
+            for hunk in file:
+                # "\ No newline at end of file" applies to the line before it
+                unterminated = {
+                    line.line_type
+                    for line, next_line in zip(hunk, hunk[1:]) if next_line.line_type == '\\'
+                }
+
+                # only fine if the file already ended without a newline upstream
+                assert '+' not in unterminated or '-' in unterminated, \
+                       f"{patch} leaves {file.path} without a newline at the end"
+
+
 def c_all_new_files_have_license_header():
     for patch in series:
         if 'helium' not in patch:
