@@ -13,7 +13,7 @@ series = None
 
 def _read_text(path):
     with open(patches_dir / path, "r", encoding="utf-8") as f:
-        return filter(str, f.read().splitlines())
+        return filter(str, f.read().split('\n'))
 
 
 def _read_patch(path):
@@ -56,6 +56,37 @@ def b_all_patches_have_no_trailing_whitespace():
 
             assert not line.endswith(' '), \
                    f"{patch} contains trailing whitespace on line {i + 1}"
+
+
+def b_all_patches_have_no_text_after_hunks():
+    for patch in series:
+        # drop "\ No newline at end of file" markers so every hunk ends on a numbered line
+        lines = [l for l in _read_text(patch) if not l.startswith('\\')]
+        for file in unidiff.PatchSet('\n'.join(lines)):
+            for hunk in file:
+                end = hunk[-1].diff_line_no
+
+                # patch ignores anything past the hunk's declared length, so leftover
+                # lines here usually mean the hunk would be applied truncated
+                assert end == len(lines) or lines[end].startswith('@@ ') \
+                       or [l[:4] for l in lines[end:end + 2]] == ['--- ', '+++ '], \
+                       f"{patch} has text after the hunk at {file.path}:{hunk.target_start}, " \
+                       "is its line count too low?"
+
+
+def b_all_patches_keep_newline_at_end_of_file():
+    for patch in series:
+        for file in _read_patch(patch):
+            for hunk in file:
+                # "\ No newline at end of file" applies to the line before it
+                unterminated = {
+                    line.line_type
+                    for line, next_line in zip(hunk, hunk[1:]) if next_line.line_type == '\\'
+                }
+
+                # only fine if the file already ended without a newline upstream
+                assert '+' not in unterminated or '-' in unterminated, \
+                       f"{patch} leaves {file.path} without a newline at the end"
 
 
 def c_all_new_files_have_license_header():
