@@ -1,0 +1,757 @@
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1036,6 +1036,8 @@ source_set("core") {
+     "global_features.cc",
+     "helium_noise/helium_noise_settings.cc",
+     "helium_noise/helium_noise_settings.h",
++    "helium_noise/helium_sensor_location.cc",
++    "helium_noise/helium_sensor_location.h",
+     "icon_manager.cc",
+     "intranet_redirect_detector.cc",
+     "memory_details.cc",
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -110,6 +110,7 @@
+ #include "chrome/browser/glic/public/glic_request_headers.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
+ #include "chrome/browser/helium_noise/helium_noise_settings.h"
++#include "chrome/browser/helium_noise/helium_sensor_location.h"
+ #include "chrome/browser/hid/chrome_hid_delegate.h"
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/interstitials/enterprise_util.h"
+@@ -1649,6 +1650,7 @@ void ChromeContentBrowserClient::Registe
+   registry->RegisterBooleanPref(prefs::kDisable3DAPIs, false);
+   registry->RegisterBooleanPref(prefs::kEnableHyperlinkAuditing, false);
+   registry->RegisterBooleanPref(prefs::kHeliumNoiseEnabled, true);
++  helium_noise::RegisterSensorLocationPrefs(registry);
+   // Register user prefs for mapping SitePerProcess and IsolateOrigins in
+   // user policy in addition to the same named ones in Local State (which are
+   // used for mapping the command-line flags).
+@@ -9862,6 +9864,13 @@ ChromeContentBrowserClient::GetClipboard
+   return std::nullopt;
+ }
+ 
++content::HeliumSensorLocationSettings
++ChromeContentBrowserClient::GetHeliumSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin) {
++  return helium_noise::GetSensorLocationSettings(browser_context, origin);
++}
++
+ bool ChromeContentBrowserClient::HeliumNoiseEnabled(
+     content::BrowserContext* browser_context,
+     const GURL& origin) {
+--- a/chrome/browser/helium_flag_choices.h
++++ b/chrome/browser/helium_flag_choices.h
+@@ -35,6 +35,8 @@ constexpr const char kMiddleClickAutoscr
+ constexpr const char kHeliumNoiseCommandLine[] = "helium-noise";
+ constexpr const char kHeliumNoiseCanvasCommandLine[] = "helium-noise-canvas";
+ constexpr const char kHeliumNoiseAudioCommandLine[] = "helium-noise-audio";
++constexpr const char kHeliumNoiseSensorLocationCommandLine[] =
++    "helium-noise-sensor-location";
+ constexpr const char kHeliumNoiseCpuCoresCommandLine[] =
+     "helium-noise-hw-concurrency";
+ 
+--- a/chrome/browser/helium_flag_entries.h
++++ b/chrome/browser/helium_flag_entries.h
+@@ -43,6 +43,12 @@
+      "Adds insignificant jitter to audio data to deceive AudioContext-based "
+      "fingerprinting. Helium flag.",
+      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseAudio)},
++    {helium::kHeliumNoiseSensorLocationCommandLine,
++     "[Helium Noise] Fixed sensors and location",
++     "Lets a profile send a fixed sensor and geolocation answer to sites, the "
++     "same data the DevTools Sensors drawer overrides, without DevTools open. "
++     "Helium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseSensorLocation)},
+     {helium::kHeliumNoiseCpuCoresCommandLine,
+      "[Helium Noise] Randomize number of CPU cores",
+      "Randomizes the number of cores returned by "
+--- /dev/null
++++ b/chrome/browser/helium_noise/helium_sensor_location.cc
+@@ -0,0 +1,189 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/helium_noise/helium_sensor_location.h"
++
++#include <cmath>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/feature_list.h"
++#include "base/values.h"
++#include "chrome/browser/helium_noise/helium_sensor_location.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/browser_context.h"
++#include "services/device/public/mojom/sensor.mojom-shared.h"
++#include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/mojom/device_posture/device_posture_provider.mojom-shared.h"
++#include "url/gurl.h"
++
++namespace helium_noise {
++
++namespace {
++
++// The names accepted in the readings dictionary. These are the eight types the
++// Emulation domain accepts, spelled as the DevTools drawer spells them, and
++// the legacy *_EULER_ANGLES sensor types are deliberately absent because the
++// Emulation domain has no equivalent for them.
++constexpr struct {
++  const char* name;
++  device::mojom::SensorType type;
++} kSensorTypes[] = {
++    {"accelerometer", device::mojom::SensorType::ACCELEROMETER},
++    {"ambient-light", device::mojom::SensorType::AMBIENT_LIGHT},
++    {"gravity", device::mojom::SensorType::GRAVITY},
++    {"gyroscope", device::mojom::SensorType::GYROSCOPE},
++    {"linear-acceleration", device::mojom::SensorType::LINEAR_ACCELERATION},
++    {"magnetometer", device::mojom::SensorType::MAGNETOMETER},
++    {"absolute-orientation",
++     device::mojom::SensorType::ABSOLUTE_ORIENTATION_QUATERNION},
++    {"relative-orientation",
++     device::mojom::SensorType::RELATIVE_ORIENTATION_QUATERNION},
++};
++
++// A reading is stored as the list of numbers the page will see: one value for
++// ambient light, three for the motion sensors, four for the orientation
++// sensors. Anything else is a half-filled form and is ignored.
++std::optional<content::HeliumSensorLocationSettings::SensorReadingValue>
++ParseReading(const std::string* encoded) {
++  if (!encoded) {
++    return std::nullopt;
++  }
++  std::optional<base::Value> parsed = base::JSONReader::Read(
++      *encoded, base::JSON_PARSE_RFC);
++  if (!parsed || !parsed->is_list()) {
++    return std::nullopt;
++  }
++  const base::Value::List& values = parsed->GetList();
++  if (values.empty() || values.size() > 4) {
++    return std::nullopt;
++  }
++  content::HeliumSensorLocationSettings::SensorReadingValue reading;
++  reading.value_count = values.size();
++  for (std::size_t i = 0; i < values.size(); i++) {
++    const std::optional<double> number = values[i].GetIfDouble();
++    if (!number || !std::isfinite(number.value())) {
++      return std::nullopt;
++    }
++    reading.values[i] = number.value();
++  }
++  reading.present = true;
++  return reading;
++}
++
++}  // namespace
++
++content::HeliumSensorLocationSettings GetSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin) {
++  content::HeliumSensorLocationSettings settings;
++
++  if (!base::FeatureList::IsEnabled(blink::features::kHeliumNoise) ||
++      !base::FeatureList::IsEnabled(
++          blink::features::kHeliumNoiseSensorLocation)) {
++    return settings;
++  }
++
++  Profile* profile =
++      browser_context ? Profile::FromBrowserContext(browser_context) : nullptr;
++  if (!profile) {
++    return settings;
++  }
++  const PrefService* prefs = profile->GetPrefs();
++  if (!prefs->GetBoolean(prefs::kHeliumNoiseSensorLocationEnabled)) {
++    return settings;
++  }
++
++  settings.enabled = true;
++
++  const double latitude =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationLatitude);
++  const double longitude =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationLongitude);
++  const double accuracy =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationAccuracy);
++  if (std::isfinite(latitude) && std::isfinite(longitude) &&
++      std::isfinite(accuracy) && accuracy >= 0.0 && latitude >= -90.0 &&
++      latitude <= 90.0 && longitude >= -180.0 && longitude <= 180.0) {
++    content::HeliumSensorLocationSettings::Location location;
++    location.latitude = latitude;
++    location.longitude = longitude;
++    location.accuracy_m = accuracy;
++    const double altitude =
++        prefs->GetDouble(prefs::kHeliumNoiseSensorLocationAltitude);
++    if (std::isfinite(altitude)) {
++      location.altitude_m = altitude;
++    }
++    const double timestamp =
++        prefs->GetDouble(prefs::kHeliumNoiseSensorLocationTimestamp);
++    if (std::isfinite(timestamp) && timestamp > 0.0) {
++      location.timestamp =
++          base::Time::FromMillisecondsSinceUnixEpoch(timestamp);
++    }
++    settings.location = std::move(location);
++  }
++
++  // A negative posture means "no override", matching the section's default.
++  const int posture = prefs->GetInt(prefs::kHeliumNoiseSensorLocationPosture);
++  if (posture >= 0 &&
++      posture <= static_cast<int>(blink::mojom::DevicePostureType::kNone)) {
++    settings.posture = static_cast<blink::mojom::DevicePostureType>(posture);
++  }
++
++  const base::Value::Dictionary& readings =
++      prefs->GetDict(prefs::kHeliumNoiseSensorLocationReadings);
++  for (const auto& [name, value] : readings) {
++    for (const auto& entry : kSensorTypes) {
++      if (name != entry.name) {
++        continue;
++      }
++      const std::size_t index = static_cast<std::size_t>(entry.type);
++      if (index >= settings.sensors.size()) {
++        break;
++      }
++      if (std::optional<
++              content::HeliumSensorLocationSettings::SensorReadingValue>
++          reading = ParseReading(value.GetIfString())) {
++        settings.sensors[index] = reading.value();
++      }
++      break;
++    }
++  }
++
++  return settings;
++}
++
++void RegisterSensorLocationPrefs(PrefRegistrySimple* registry) {
++  registry->RegisterBooleanPref(prefs::kHeliumNoiseSensorLocationEnabled,
++                                false);
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationLatitude, 0.0);
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationLongitude,
++                               0.0);
++  // -1 is |device.mojom.Geoposition|'s unset accuracy: no position is reported
++  // until the profile fills the fields in.
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationAccuracy, -1.0);
++  // -1000 is |device.mojom.Geoposition|'s unset altitude.
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationAltitude,
++                               -1000.0);
++  // 0 means "use the current time"; a positive value freezes the position's
++  // timestamp, as the drawer's "Complete position data" allows.
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationTimestamp, 0.0);
++  // -1 is "no override"; 0 to 3 select continuous, hybrid, foldable, none.
++  registry->RegisterIntegerPref(prefs::kHeliumNoiseSensorLocationPosture, -1);
++  // Keyed by the sensor names in |kSensorTypes|, each value a JSON list of
++  // one, three or four numbers.
++  registry->RegisterDictionaryPref(
++      prefs::kHeliumNoiseSensorLocationReadings);
++  // Saved location profiles for the settings page, keyed by the name the user
++  // chose; the browser reads the values from the scalars above, which the
++  // settings page copies a selected profile into.
++  registry->RegisterDictionaryPref(
++      prefs::kHeliumNoiseSensorLocationProfiles);
++  registry->RegisterStringPref(prefs::kHeliumNoiseSensorLocationSelected, "");
++}
++
++}  // namespace helium_noise
+--- /dev/null
++++ b/chrome/browser/helium_noise/helium_sensor_location.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
++#define CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
++
++#include "content/browser/helium_noise/sensor_location_data.h"
++
++class GURL;
++class PrefRegistrySimple;
++
++namespace content {
++class BrowserContext;
++}  // namespace content
++
++namespace helium_noise {
++
++// Reads the "Sensors and location" section of the profile's Fingerprinting
++// protection settings, for a document whose top-level origin is |origin|.
++// Returns settings with |enabled| false when the feature is off, when the
++// profile has not turned the override on, or when the site rules disable it
++// for |origin|.
++content::HeliumSensorLocationSettings GetSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin);
++
++// Registers the preferences the section reads. Every override defaults to off,
++// so an untouched profile keeps the platform's own sensor and location data.
++void RegisterSensorLocationPrefs(PrefRegistrySimple* registry);
++
++}  // namespace helium_noise
++
++#endif  // CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -3251,6 +3251,40 @@ inline constexpr char kImportDialogExten
+ // Whether Helium Noise is enabled globally.
+ inline constexpr char kHeliumNoiseEnabled[] = "helium.noise.enabled";
+ 
++// Whether the profile's fixed sensor and location answer is in use. Disabled
++// by default: an untouched profile reports the platform's own data.
++inline constexpr char kHeliumNoiseSensorLocationEnabled[] =
++    "helium.noise.sensor_location.enabled";
++// The fixed position, as |device.mojom.Geoposition|. An accuracy of -1 means
++// no position is configured, an altitude of -1000 that altitude is unset, and a
++// timestamp of 0 that the current time is reported.
++inline constexpr char kHeliumNoiseSensorLocationLatitude[] =
++    "helium.noise.sensor_location.latitude";
++inline constexpr char kHeliumNoiseSensorLocationLongitude[] =
++    "helium.noise.sensor_location.longitude";
++inline constexpr char kHeliumNoiseSensorLocationAccuracy[] =
++    "helium.noise.sensor_location.accuracy";
++inline constexpr char kHeliumNoiseSensorLocationAltitude[] =
++    "helium.noise.sensor_location.altitude";
++inline constexpr char kHeliumNoiseSensorLocationTimestamp[] =
++    "helium.noise.sensor_location.timestamp";
++// The fixed device posture: -1 for no override, otherwise
++// |blink.mojom.DevicePostureType|.
++inline constexpr char kHeliumNoiseSensorLocationPosture[] =
++    "helium.noise.sensor_location.posture";
++// The fixed sensor readings, keyed by sensor name (spelled as the DevTools
++// drawer spells them), each a JSON list of one, three or four numbers.
++inline constexpr char kHeliumNoiseSensorLocationReadings[] =
++    "helium.noise.sensor_location.readings";
++// Named location profiles: each entry maps a user-chosen name to a dict of
++// latitude, longitude, accuracy, altitude and timestamp values.
++inline constexpr char kHeliumNoiseSensorLocationProfiles[] =
++    "helium.noise.sensor_location.profiles";
++// The name of the location profile the settings page shows, empty when the
++// values were entered by hand.
++inline constexpr char kHeliumNoiseSensorLocationSelected[] =
++    "helium.noise.sensor_location.selected";
++
+ // Boolean indicating whether clearing window.name when the navigation is
+ // top-level, cross-site and swaps BrowsingContextGroup is allowed or not.
+ inline constexpr char kClearWindowNameForNewBrowsingContextGroup[] =
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1116,6 +1116,8 @@ source_set("browser") {
+     "haptics/haptics_service_impl.h",
+     "helium_noise/noise_token_data.cc",
+     "helium_noise/noise_token_data.h",
++    "helium_noise/sensor_location_data.cc",
++    "helium_noise/sensor_location_data.h",
+     "hid/hid_service.cc",
+     "hid/hid_service.h",
+     "host_zoom_level_context.cc",
+--- /dev/null
++++ b/content/browser/helium_noise/sensor_location_data.cc
+@@ -0,0 +1,154 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "content/browser/helium_noise/sensor_location_data.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "content/browser/generic_sensor/scoped_virtual_sensor_for_devtools.h"
++#include "content/browser/generic_sensor/web_contents_sensor_provider_proxy.h"
++#include "content/browser/renderer_host/render_frame_host_delegate.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "services/device/public/cpp/generic_sensor/sensor_reading.h"
++#include "services/device/public/mojom/geoposition.mojom.h"
++#include "services/device/public/mojom/sensor_provider.mojom.h"
++#include "url/gurl.h"
++
++namespace content {
++
++HeliumSensorLocationSettings GetHeliumSensorLocationSettings(
++    BrowserContext* browser_context,
++    const GURL& origin) {
++  return GetContentClient()->browser()->GetHeliumSensorLocationSettings(
++      browser_context, origin);
++}
++
++HeliumSensorLocation::HeliumSensorLocation(WebContents* web_contents)
++    : WebContentsUserData<HeliumSensorLocation>(*web_contents) {}
++
++HeliumSensorLocation::~HeliumSensorLocation() = default;
++
++HeliumSensorLocationSettings HeliumSensorLocation::ApplyForOrigin(
++    BrowserContext* browser_context,
++    const GURL& origin) {
++  HeliumSensorLocationSettings settings =
++      GetHeliumSensorLocationSettings(browser_context, origin);
++  Apply(settings);
++  return settings;
++}
++
++void HeliumSensorLocation::Apply(const HeliumSensorLocationSettings& settings) {
++  settings_ = settings;
++
++  // Geolocation: the same |device.mojom.GeolocationContext| the Emulation
++  // domain writes to, held by the delegate (i.e. WebContentsImpl).
++  RenderFrameHostImpl* main_frame = web_contents()->GetPrimaryMainFrame();
++  RenderFrameHostDelegate* delegate = main_frame
++                                          ? main_frame->delegate()
++                                          : nullptr;
++  device::mojom::GeolocationContext* geolocation_context =
++      delegate ? delegate->GetGeolocationContext() : nullptr;
++  if (geolocation_context) {
++    if (settings.enabled && settings.location) {
++      auto position = device::mojom::Geoposition::New();
++      position->latitude = settings.location->latitude;
++      position->longitude = settings.location->longitude;
++      position->accuracy = settings.location->accuracy_m;
++      if (settings.location->altitude_m) {
++        position->altitude = settings.location->altitude_m.value();
++      }
++      position->timestamp = settings.location->timestamp.is_null()
++                                ? base::Time::Now()
++                                : settings.location->timestamp;
++      auto result = device::mojom::GeopositionResult::New();
++      result->SetGeoposition(std::move(position));
++      geolocation_context->SetOverride(std::move(result));
++    } else {
++      geolocation_context->ClearOverride();
++    }
++  }
++
++  ApplySensors(settings);
++}
++
++void HeliumSensorLocation::Clear() {
++  Apply(HeliumSensorLocationSettings());
++}
++
++void HeliumSensorLocation::ApplySensors(
++    const HeliumSensorLocationSettings& settings) {
++  for (std::size_t i = 0; i < settings.sensors.size(); i++) {
++    const auto type = static_cast<device::mojom::SensorType>(i);
++    const auto& value = settings.sensors[i];
++
++    if (!settings.enabled || !value.present) {
++      // Destroys the ScopedVirtualSensorForDevTools, which removes the virtual
++      // sensor from the device service.
++      sensors_.erase(type);
++      sent_readings_.erase(type);
++      continue;
++    }
++
++    auto it = sensors_.find(type);
++    if (it == sensors_.end()) {
++      auto metadata = device::mojom::VirtualSensorMetadata::New();
++      metadata->available = true;
++      auto sensor =
++          WebContentsSensorProviderProxy::GetOrCreate(web_contents())
++              ->CreateVirtualSensorForDevTools(type, std::move(metadata));
++      if (!sensor) {
++        // DevTools already owns a virtual sensor of this type. Leave it alone:
++        // the drawer is the last writer, and this section documents that.
++        continue;
++      }
++      sent_readings_.erase(type);
++      it = sensors_.emplace(type, std::move(sensor)).first;
++    }
++
++    std::optional<device::SensorReading> reading;
++    switch (value.value_count) {
++      case 1: {
++        device::SensorReadingSingle single;
++        single.il = value.values[0];
++        reading = single;
++        break;
++      }
++      case 3: {
++        device::SensorReadingXYZ xyz;
++        xyz.x = value.values[0];
++        xyz.y = value.values[1];
++        xyz.z = value.values[2];
++        reading = xyz;
++        break;
++      }
++      case 4: {
++        device::SensorReadingQuat quat;
++        quat.x = value.values[0];
++        quat.y = value.values[1];
++        quat.z = value.values[2];
++        quat.w = value.values[3];
++        reading = quat;
++        break;
++      }
++      default:
++        NOTREACHED() << "unexpected sensor reading size: "
++                     << value.value_count;
++    }
++    if (reading && !ReadingsEqual(value, sent_readings_[type])) {
++      it->second->UpdateVirtualSensor(reading.value(), base::DoNothing());
++      sent_readings_[type] = value;
++    }
++  }
++}
++
++bool HeliumSensorLocation::ReadingsEqual(const SensorReadingValue& left,
++                                         const SensorReadingValue& right) {
++  return left == right;
++}
++
++}  // namespace content
+--- /dev/null
++++ b/content/browser/helium_noise/sensor_location_data.h
+@@ -0,0 +1,136 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_HELIUM_NOISE_SENSOR_LOCATION_DATA_H_
++#define CONTENT_BROWSER_HELIUM_NOISE_SENSOR_LOCATION_DATA_H_
++
++#include <array>
++#include <cstddef>
++#include <memory>
++#include <optional>
++
++#include "base/containers/flat_map.h"
++#include "base/time/time.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "services/device/public/mojom/sensor.mojom-shared.h"
++#include "third_party/blink/public/mojom/device_posture/device_posture_provider.mojom-shared.h"
++#include "url/gurl.h"
++
++namespace content {
++
++class BrowserContext;
++class RenderFrameHostImpl;
++class ScopedVirtualSensorForDevTools;
++
++// The fixed sensor and geolocation answer configured in
++// chrome://settings/privacy/noise, applied to a page instead of the platform's
++// real data. This is the same state the DevTools Sensors drawer writes through
++// the Emulation domain; the difference is that it comes from profile settings,
++// so it is active without DevTools and survives reloads.
++//
++// Sensor readings are indexed by |device.mojom.SensorType| and cover only the
++// types the Emulation domain accepts: ACCELEROMETER, GRAVITY,
++// LINEAR_ACCELERATION, GYROSCOPE, MAGNETOMETER, AMBIENT_LIGHT,
++// ABSOLUTE_ORIENTATION_QUATERNION and RELATIVE_ORIENTATION_QUATERNION. The two
++// legacy *_EULER_ANGLES types have no Emulation equivalent and are never set.
++struct HeliumSensorLocationSettings {
++  // One sensor's reading: a single value for ambient light, three for the
++  // motion sensors, four for the quaternion orientation sensors. This mirrors
++  // device::SensorReadingSingle / SensorReadingXYZ / SensorReadingQuat, whose
++  // payload is |values| with |value_count| set.
++  struct SensorReadingValue {
++    bool present = false;
++    std::size_t value_count = 1;
++    std::array<double, 4> values{};
++  };
++
++  struct Location {
++    double latitude = 0.0;
++    double longitude = 0.0;
++    // Horizontal accuracy in metres, as reported to the page.
++    double accuracy_m = 0.0;
++    // Altitude in metres, omitted from the position when nullopt.
++    std::optional<double> altitude_m;
++    // Reported as the position's timestamp. A null base::Time means "use the
++    // current time"; a fixed value is what a frozen position looks like.
++    base::Time timestamp;
++  };
++
++  bool enabled = false;
++  std::optional<Location> location;
++  std::optional<blink::mojom::DevicePostureType> posture;
++  // Indexed by |device.mojom.SensorType| up to kMaxValue, which covers the
++  // whole enum including the legacy Euler orientation sensors; those are never
++  // set, see the comment above.
++  std::array<SensorReadingValue,
++             static_cast<std::size_t>(device::mojom::SensorType::kMaxValue) + 1>
++      sensors;
++};
++
++// Applies |settings| to the document that just committed in |main_frame|,
++// which must be a primary main frame: the geolocation override, the virtual
++// sensors and the device posture. Called on every main frame commit so that
++// the configured answer is restored after a navigation, and so that a DevTools
++// session that overrode the same values (the last writer wins, exactly as in
++// the drawer) stops winning as soon as DevTools releases them and the page
++// reloads.
++class HeliumSensorLocation
++    : public WebContentsUserData<HeliumSensorLocation> {
++ public:
++  explicit HeliumSensorLocation(WebContents* web_contents);
++
++  // Replaces the answer currently applied to this tab. Cheap to call on every
++  // commit: virtual sensors are only re-created when their type changes, and
++  // a reading is only sent when it differs from the last one.
++  void Apply(const HeliumSensorLocationSettings& settings);
++
++  // The settings currently applied to this tab.
++  const HeliumSensorLocationSettings& settings() const { return settings_; }
++
++  // Convenience wrapper used at commit time: asks the embedder for the profile
++  // settings for |origin|, applies them, and returns what was applied. The
++  // return value lets callers reach the parts that must be applied through
++  // content-internal providers, such as device posture.
++  HeliumSensorLocationSettings ApplyForOrigin(BrowserContext* browser_context,
++                                              const GURL& origin);
++
++  // Releases the geolocation override, the virtual sensors and the posture
++  // override, returning the tab to the platform's own answers.
++  void Clear();
++
++  ~HeliumSensorLocation() override;
++
++ private:
++  friend class WebContentsUserData<HeliumSensorLocation>;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++
++  void ApplySensors(const HeliumSensorLocationSettings& settings);
++
++  // Returns true when |left| and |right| describe the same reading, so that a
++  // reading is not pushed to the device service on every commit.
++  static bool ReadingsEqual(const SensorReadingValue& left,
++                            const SensorReadingValue& right);
++
++  HeliumSensorLocationSettings settings_;
++  base::flat_map<device::mojom::SensorType,
++                 std::unique_ptr<ScopedVirtualSensorForDevTools>>
++      sensors_;
++
++  // The reading last sent for each virtual sensor, so that repeated commits
++  // do not poke the device service with the same value.
++  base::flat_map<device::mojom::SensorType, SensorReadingValue>
++      sent_readings_;
++};
++
++// Returns the profile settings for a document with |origin|, asking the
++// embedder. The returned settings have |enabled| false when the feature, the
++// profile preference or a site rule turns the override off.
++HeliumSensorLocationSettings GetHeliumSensorLocationSettings(
++    BrowserContext* browser_context,
++    const GURL& origin);
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_HELIUM_NOISE_SENSOR_LOCATION_DATA_H_
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -81,7 +81,9 @@
+ #include "content/browser/display_cutout/display_cutout_host_impl.h"
+ #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
+ #include "content/browser/dom_storage/session_storage_namespace_handle_impl.h"
++#include "content/browser/device_posture/device_posture_provider_impl.h"
+ #include "content/browser/download/mhtml_generation_manager.h"
++#include "content/browser/helium_noise/sensor_location_data.h"
+ #include "content/browser/download/save_package.h"
+ #include "content/browser/find_request_manager.h"
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+@@ -8623,6 +8625,31 @@ void WebContentsImpl::DidNavigateMainFra
+                         "render_frame_host", render_frame_host);
+   const bool is_primary_main_frame = render_frame_host->IsInPrimaryMainFrame();
+ 
++  // Helium's "Sensors and location" override is held per tab and re-applied
++  // here: the geolocation context and the virtual sensors live in the browser
++  // process and survive a document replacement, but DevTools may have replaced
++  // their values while it was open, and the settings themselves may have
++  // changed since the last load.
++  if (is_primary_main_frame) {
++    HeliumSensorLocation::CreateForWebContents(this);
++    const HeliumSensorLocationSettings settings =
++        HeliumSensorLocation::FromWebContents(this)->ApplyForOrigin(
++            GetBrowserContext(), GURL(details.url));
++
++    // The posture provider is content-internal, so the posture half of the
++    // override is applied here rather than inside HeliumSensorLocation.
++    if (DevicePostureProviderImpl* posture_provider =
++            GetDevicePostureProvider()) {
++      if (settings.enabled && settings.posture) {
++        posture_provider->OverrideDevicePostureForEmulation(
++            static_cast<blink::mojom::DevicePostureType>(
++                settings.posture.value()));
++      } else {
++        posture_provider->DisableDevicePostureOverrideForEmulation();
++      }
++    }
++  }
++
+   auto* rwhvb = static_cast<RenderWidgetHostViewBase*>(
+       render_frame_host->GetMainFrame()->GetView());
+ 
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -2056,6 +2056,13 @@ bool ContentBrowserClient::HeliumNoiseEn
+   return base::FeatureList::IsEnabled(blink::features::kHeliumNoise);
+ }
+ 
++HeliumSensorLocationSettings
++ContentBrowserClient::GetHeliumSensorLocationSettings(
++    BrowserContext* browser_context,
++    const GURL& origin) {
++  return HeliumSensorLocationSettings();
++}
++
+ bool ContentBrowserClient::UsePrefetchPrerenderIntegration() {
+   return false;
+ }
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -32,6 +32,7 @@
+ #include "components/file_access/scoped_file_access.h"
+ #include "components/language_detection/content/common/language_detection.mojom-forward.h"
+ #include "content/common/content_export.h"
++#include "content/browser/helium_noise/sensor_location_data.h"
+ #include "content/public/browser/allow_service_worker_result.h"
+ #include "content/public/browser/auction_result.h"
+ #include "content/public/browser/browsing_data_remover.h"
+@@ -3359,6 +3360,15 @@ class CONTENT_EXPORT ContentBrowserClien
+   virtual bool HeliumNoiseEnabled(BrowserContext* browser_context,
+                                   const GURL& origin);
+ 
++  // Returns the profile's fixed sensor and location answer for pages whose
++  // top-level context is `origin`, as configured in
++  // chrome://settings/privacy/noise. Disabled by default; gated by
++  // blink::features::kHeliumNoise and
++  // blink::features::kHeliumNoiseSensorLocation.
++  virtual HeliumSensorLocationSettings GetHeliumSensorLocationSettings(
++      BrowserContext* browser_context,
++      const GURL& origin);
++
+   // Returns true if PrefetchPrerenderIntegration should be allowed, this
+   // allows a prerender fall back to prefetch if available.
+   virtual bool UsePrefetchPrerenderIntegration();
+--- a/third_party/blink/common/features.cc
++++ b/third_party/blink/common/features.cc
+@@ -67,6 +67,10 @@ BASE_FEATURE(kHeliumNoiseAudio,
+ // navigator.hardwareConcurrency noising for fingerprint protection.
+ BASE_FEATURE(kHeliumNoiseCpuCores, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++// Fixed sensor and geolocation answers for fingerprint protection, configured
++// in chrome://settings/privacy/noise instead of the DevTools Sensors drawer.
++BASE_FEATURE(kHeliumNoiseSensorLocation, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
+ BASE_FEATURE(kAIPageContentIncludePopupWindows,
+--- a/third_party/blink/public/common/features.h
++++ b/third_party/blink/public/common/features.h
+@@ -50,6 +50,7 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCanvas);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseAudio);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCpuCores);
++BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseSensorLocation);
+ 
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
