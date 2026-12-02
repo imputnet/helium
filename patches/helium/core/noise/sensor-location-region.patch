@@ -1,0 +1,404 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1114,6 +1114,8 @@ source_set("browser") {
+     "haptics/haptics_manager.h",
+     "haptics/haptics_service_impl.cc",
+     "haptics/haptics_service_impl.h",
++    "helium_noise/location_region_session.cc",
++    "helium_noise/location_region_session.h",
+     "helium_noise/noise_token_data.cc",
+     "helium_noise/noise_token_data.h",
+     "hid/hid_service.cc",
+--- a/content/browser/devtools/render_frame_devtools_agent_host.cc
++++ b/content/browser/devtools/render_frame_devtools_agent_host.cc
+@@ -499,7 +499,7 @@ bool RenderFrameDevToolsAgentHost::AttachSession(DevToolsSession* session) {
+ 
+   if (frame_host_ && frame_host_->IsInPrimaryMainFrame()) {
+     WebContentsImpl::FromRenderFrameHostImpl(frame_host_)
+-        ->YieldHeliumLocationToDevTools();
++        ->YieldHeliumLocationToDevTools(session->GetClient());
+   }
+   if (sessions().empty()) {
+     UpdateRawHeadersAccess(frame_host_, this);
+--- a/content/browser/devtools/web_contents_devtools_agent_host.cc
++++ b/content/browser/devtools/web_contents_devtools_agent_host.cc
+@@ -400,6 +400,10 @@ bool WebContentsDevToolsAgentHost::AttachSession(DevToolsSession* session) {
+                 wc->GetPrimaryMainFrame(), session)) {
+     return false;
+   }
++  if (wc) {
++    static_cast<WebContentsImpl*>(wc)->YieldHeliumLocationToDevTools(
++        session->GetClient());
++  }
+   // Force WebContents to render if it does not have a live renderer.
+   // This is a sign that the page is backgrounded and unloaded
+   // from memory usually when re-opening a saved browser session.
+--- /dev/null
++++ b/content/browser/helium_noise/location_region_session.cc
+@@ -0,0 +1,141 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "content/browser/helium_noise/location_region_session.h"
++
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/strings/string_view_util.h"
++#include "content/public/browser/content_browser_client.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/content_client.h"
++#include "third_party/blink/public/mojom/devtools/console_message.mojom.h"
++#include "url/gurl.h"
++
++namespace content {
++
++LocationRegionSession::LocationRegionSession(WebContents& contents,
++                                             const url::Origin& origin)
++    : contents_(contents.GetWeakPtr()), origin_(origin) {}
++
++LocationRegionSession::~LocationRegionSession() {
++  Disconnect();
++}
++
++bool LocationRegionSession::MayAttachToURL(const GURL& url, bool is_webui) {
++  // Chromium also checks subframe navigations against the parent client.
++  // Only the owning main frame can be a target; regular iframes may navigate.
++  if (!contents_ || is_webui) {
++    return false;
++  }
++  return url.IsAboutBlank() || url.IsAboutSrcdoc() ||
++         (url.SchemeIsHTTPOrHTTPS() &&
++          GetContentClient()->browser()->HeliumNoiseEnabled(
++              contents_->GetBrowserContext(), url));
++}
++
++bool LocationRegionSession::MayAttachToRenderFrameHost(RenderFrameHost* frame) {
++  return frame && contents_ && frame->IsInPrimaryMainFrame() &&
++         WebContents::FromRenderFrameHost(frame) == contents_.get() &&
++         !frame->GetWebUI() && frame->GetLastCommittedOrigin() == origin_;
++}
++
++bool LocationRegionSession::MayReadLocalFiles() {
++  return false;
++}
++
++bool LocationRegionSession::MayWriteLocalFiles() {
++  return false;
++}
++
++void LocationRegionSession::Apply(const std::string& timezone,
++                                  const std::string& locale) {
++  // Attaching notifies other in-process clients synchronously.
++  scoped_refptr<LocationRegionSession> keep_alive(this);
++  if (!host_) {
++    if (!contents_ || DevToolsAgentHost::IsDebuggerAttached(contents_.get())) {
++      return;
++    }
++    auto host = DevToolsAgentHost::GetOrCreateFor(contents_.get());
++    if (!host || host->IsAttached()) {
++      return;
++    }
++    host_ = host;
++    if (!host->AttachClient(this)) {
++      host_.reset();
++      return;
++    }
++    if (!host_ || !contents_ || HasOneRef()) {
++      return;
++    }
++  }
++  if (timezone_ != timezone) {
++    timezone_ = timezone;
++    base::DictValue params;
++    params.Set("timezoneId", timezone);
++    Send("Emulation.setTimezoneOverride", std::move(params));
++  }
++  if (locale_ != locale) {
++    locale_ = locale;
++    base::DictValue params;
++    params.Set("locale", locale);
++    Send("Emulation.setLocaleOverride", std::move(params));
++    base::DictValue language;
++    language.Set("userAgent", "");
++    language.Set("acceptLanguage", locale);
++    Send("Emulation.setUserAgentOverride", std::move(language));
++  }
++}
++
++void LocationRegionSession::Send(const char* method, base::DictValue params) {
++  if (!host_) {
++    return;
++  }
++  base::DictValue command;
++  command.Set("id", ++next_id_);
++  command.Set("method", method);
++  command.Set("params", std::move(params));
++  if (auto json = base::WriteJson(command)) {
++    host_->DispatchProtocolMessage(this, base::as_byte_span(*json));
++  }
++}
++
++void LocationRegionSession::DispatchProtocolMessage(
++    DevToolsAgentHost* host, base::span<const uint8_t> message) {
++  if (host != host_.get() || !contents_) {
++    return;
++  }
++  auto reply = base::JSONReader::ReadDict(base::as_string_view(message),
++                                          base::JSON_PARSE_RFC);
++  if (reply && reply->FindInt("id") && reply->FindDict("error")) {
++    // Chromium owns each override separately. Leave successful commands alone.
++    contents_->GetPrimaryMainFrame()->AddMessageToConsole(
++        blink::mojom::ConsoleMessageLevel::kWarning,
++        "Chromium rejected a regional setting in the saved location. "
++        "Another tab may own that setting in this renderer.");
++  }
++}
++
++void LocationRegionSession::AgentHostClosed(DevToolsAgentHost* host) {
++  if (host == host_.get()) {
++    host_.reset();
++    timezone_.clear();
++    locale_.clear();
++  }
++}
++
++void LocationRegionSession::Disconnect() {
++  if (auto host = std::move(host_)) {
++    host->DetachClient(this);
++  }
++  timezone_.clear();
++  locale_.clear();
++}
++
++}  // namespace content
+--- /dev/null
++++ b/content/browser/helium_noise/location_region_session.h
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CONTENT_BROWSER_HELIUM_NOISE_LOCATION_REGION_SESSION_H_
++#define CONTENT_BROWSER_HELIUM_NOISE_LOCATION_REGION_SESSION_H_
++
++#include <string>
++
++#include "base/memory/ref_counted.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "content/public/browser/devtools_agent_host_client.h"
++#include "url/origin.h"
++
++namespace content {
++
++class WebContents;
++
++// An in-process client of the ordinary DevTools protocol. It never sends
++// geolocation or permission commands; the saved position has a separate owner.
++class LocationRegionSession final
++    : public DevToolsAgentHostClient,
++      public base::RefCounted<LocationRegionSession> {
++ public:
++  LocationRegionSession(WebContents& contents, const url::Origin& origin);
++
++  void Apply(const std::string& timezone, const std::string& locale);
++  const url::Origin& origin() const { return origin_; }
++
++  bool MayAttachToURL(const GURL& url, bool is_webui) override;
++  bool MayAttachToRenderFrameHost(RenderFrameHost* frame) override;
++  bool MayReadLocalFiles() override;
++  bool MayWriteLocalFiles() override;
++  void AgentHostClosed(DevToolsAgentHost* host) override;
++  void DispatchProtocolMessage(DevToolsAgentHost* host,
++                               base::span<const uint8_t> message) override;
++
++ private:
++  friend class base::RefCounted<LocationRegionSession>;
++  ~LocationRegionSession() override;
++
++  void Send(const char* method, base::DictValue params);
++  void Disconnect();
++
++  const base::WeakPtr<WebContents> contents_;
++  const url::Origin origin_;
++  scoped_refptr<DevToolsAgentHost> host_;
++  std::string timezone_;
++  std::string locale_;
++  int next_id_ = 0;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_BROWSER_HELIUM_NOISE_LOCATION_REGION_SESSION_H_
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -87,6 +87,7 @@
+ #include "content/browser/gpu/gpu_data_manager_impl.h"
+ #include "content/browser/gpu/gpu_process_host.h"
+ #include "content/browser/guest_page_holder_impl.h"
++#include "content/browser/helium_noise/location_region_session.h"
+ #include "content/browser/host_zoom_map_impl.h"
+ #include "content/browser/media/audio_stream_monitor.h"
+ #include "content/browser/media/media_web_contents_observer.h"
+@@ -1479,6 +1480,7 @@ WebContentsImpl::WebContentsImpl(BrowserContext* browser_context)
+ }
+ 
+ WebContentsImpl::~WebContentsImpl() {
++  location_region_session_.reset();
+   base::trace_event::TraceSessionObserverList::RemoveObserver(this);
+   TRACE_EVENT0("content", "WebContentsImpl::~WebContentsImpl");
+   if (tracing_track_) {
+@@ -8084,6 +8086,7 @@ bool WebContentsImpl::FocusLocationBarByDefault() {
+ void WebContentsImpl::DidStartNavigation(NavigationHandle* navigation_handle) {
+   TRACE_EVENT1("navigation", "WebContentsImpl::DidStartNavigation",
+                "navigation_handle", navigation_handle);
++  CheckLocationRegionNavigation(navigation_handle);
+   const bool is_in_main_frame = navigation_handle->IsInMainFrame();
+   const bool is_in_primary_main_frame =
+       navigation_handle->IsInPrimaryMainFrame();
+@@ -8134,6 +8137,7 @@ void WebContentsImpl::DidRedirectNavigation(
+     NavigationHandle* navigation_handle) {
+   TRACE_EVENT1("navigation", "WebContentsImpl::DidRedirectNavigation",
+                "navigation_handle", navigation_handle);
++  CheckLocationRegionNavigation(navigation_handle);
+   const ReloadType reload_type = navigation_handle->GetReloadType();
+   base::WeakPtr<RenderFrameHostImpl> rfh_weak;
+   if (reload_type != ReloadType::NONE) {
+@@ -8256,6 +8260,11 @@ void WebContentsImpl::OnStartDragging(
+ void WebContentsImpl::DidFinishNavigation(NavigationHandle* navigation_handle) {
+   TRACE_EVENT1("navigation", "WebContentsImpl::DidFinishNavigation",
+                "navigation_handle", navigation_handle);
++  if (navigation_handle->IsInPrimaryMainFrame() &&
++      !navigation_handle->HasCommitted() &&
++      !navigation_handle->IsSameDocument()) {
++    RefreshHeliumSensorLocation();
++  }
+ 
+   {
+     SCOPED_UMA_HISTOGRAM_TIMER("WebContentsObserver.DidFinishNavigation");
+@@ -8624,11 +8633,55 @@ void WebContentsImpl::DidNavigateAnyFramePreCommit(
+   }
+ }
+ 
+-void WebContentsImpl::YieldHeliumLocationToDevTools() {
++void WebContentsImpl::CheckLocationRegionNavigation(
++    NavigationHandle* navigation) {
++  if (location_region_session_ && navigation->IsInPrimaryMainFrame() &&
++      !location_region_session_->origin().IsSameOriginWith(
++          navigation->GetURL())) {
++    location_region_session_.reset();
++  }
++}
++
++void WebContentsImpl::YieldHeliumLocationToDevTools(
++    DevToolsAgentHostClient* client) {
++  if (location_region_session_.get() == client) {
++    return;
++  }
+   if (helium_location_state_ == LocationOverrideState::kApplied) {
+     GetGeolocationContext()->SetProfileOverride(nullptr);
+   }
+   helium_location_state_ = LocationOverrideState::kSuppressed;
++  location_region_session_.reset();
++}
++
++void WebContentsImpl::RefreshHeliumSensorLocation() {
++  if (IsBeingDestroyed() ||
++      helium_location_state_ == LocationOverrideState::kSuppressed) {
++    return;
++  }
++  auto* frame = GetPrimaryMainFrame();
++  if (frame && frame->IsRenderFrameLive()) {
++    UpdateHeliumLocation(frame->GetLastCommittedOrigin().GetURL());
++  }
++}
++
++void WebContentsImpl::ApplyLocationRegion(
++    const HeliumSensorLocationSettings& settings) {
++  auto* frame = GetPrimaryMainFrame();
++  if ((settings.timezone.empty() && settings.locale.empty()) ||
++      !frame || frame->IsErrorDocument() || frame->GetWebUI() ||
++      !frame->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++    location_region_session_.reset();
++    return;
++  }
++  const auto& origin = frame->GetLastCommittedOrigin();
++  if (!location_region_session_ ||
++      location_region_session_->origin() != origin) {
++    location_region_session_.reset();
++    location_region_session_ =
++        base::MakeRefCounted<LocationRegionSession>(*this, origin);
++  }
++  location_region_session_->Apply(settings.timezone, settings.locale);
+ }
+ 
+ void WebContentsImpl::UpdateHeliumLocation(const GURL& origin) {
+@@ -8661,6 +8714,7 @@ void WebContentsImpl::UpdateHeliumLocation(const GURL& origin) {
+   GetGeolocationContext()->SetProfileOverride(std::move(result));
+   helium_location_state_ = settings.enabled ? LocationOverrideState::kApplied
+                                             : LocationOverrideState::kInactive;
++  ApplyLocationRegion(settings);
+ }
+ 
+ void WebContentsImpl::DidNavigateMainFramePostCommit(
+--- a/content/browser/web_contents/web_contents_impl.h
++++ b/content/browser/web_contents/web_contents_impl.h
+@@ -143,9 +143,12 @@ class BackForwardCacheImpl;
+ class BeforeUnloadBlockingDelegate;  // content_browser_test_utils_internal.h
+ class BrowserPluginEmbedder;
+ class BrowserPluginGuest;
++class DevToolsAgentHostClient;
+ class FrameEvictionOptOutClient;
+ class FindRequestManager;
+ class JavaScriptDialogDismissNotifier;
++class LocationRegionSession;
++struct HeliumSensorLocationSettings;
+ class MediaSession;
+ class MediaWebContentsObserver;
+ class NFCHost;
+@@ -367,7 +370,8 @@ class CONTENT_EXPORT WebContentsImpl
+   std::vector<WebContentsImpl*> GetWebContentsAndAllInner();
+ 
+   // DevTools owns location emulation from its first attachment to this tab.
+-  void YieldHeliumLocationToDevTools();
++  void YieldHeliumLocationToDevTools(DevToolsAgentHostClient* client);
++  void RefreshHeliumSensorLocation() override;
+ 
+   // Returns the primary FrameTree for this WebContents (as opposed to the
+   // ones held by MPArch features like Prerender or Fenced Frame).
+@@ -2390,6 +2394,8 @@ class CONTENT_EXPORT WebContentsImpl
+ 
+   void UpdateVisibilityPreFocus();
+   void UpdateHeliumLocation(const GURL& origin);
++  void ApplyLocationRegion(const HeliumSensorLocationSettings& settings);
++  void CheckLocationRegionNavigation(NavigationHandle* navigation);
+ 
+   // Data for core operation ---------------------------------------------------
+ 
+@@ -2691,6 +2697,7 @@ class CONTENT_EXPORT WebContentsImpl
+   enum class LocationOverrideState { kInactive, kApplied, kSuppressed };
+   LocationOverrideState helium_location_state_ =
+       LocationOverrideState::kInactive;
++  scoped_refptr<LocationRegionSession> location_region_session_;
+   mojo::Remote<device::mojom::GeolocationContext> geolocation_context_;
+ 
+   mojo::AssociatedRemote<blink::mojom::ContextMenuClient> context_menu_client_;
+--- a/content/public/browser/web_contents.h
++++ b/content/public/browser/web_contents.h
+@@ -1582,6 +1582,9 @@ class WebContents : public PageNavigator, public base::SupportsUserData {
+   // changed so that it can be recomputed and sent to the renderer.
+   virtual void OnWebPreferencesChanged() = 0;
+ 
++  // Applies an edited location preset to the current main document, if any.
++  virtual void RefreshHeliumSensorLocation() {}
++
+   // Requests the renderer to exit fullscreen.
+   // |will_cause_resize| indicates whether the fullscreen change causes a
+   // view resize. e.g. This will be false when going from tab fullscreen to

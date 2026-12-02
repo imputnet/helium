@@ -1,0 +1,447 @@
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -1036,6 +1036,8 @@ source_set("core") {
+     "global_features.cc",
+     "helium_noise/helium_noise_settings.cc",
+     "helium_noise/helium_noise_settings.h",
++    "helium_noise/helium_sensor_location.cc",
++    "helium_noise/helium_sensor_location.h",
+     "icon_manager.cc",
+     "intranet_redirect_detector.cc",
+     "memory_details.cc",
+@@ -1462,6 +1464,7 @@ source_set("core") {
+     "//services/device/public/cpp/geolocation",
+     "//services/device/public/cpp/geolocation:buildflags",
+     "//services/metrics",
++    "//third_party/icu",
+     "//ui/base:ozone_buildflags",
+     "//ui/display/util",
+     "//ui/events/blink:blink_features",
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -112,6 +112,7 @@
+ #include "chrome/browser/glic/public/glic_request_headers.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
+ #include "chrome/browser/helium_noise/helium_noise_settings.h"
++#include "chrome/browser/helium_noise/helium_sensor_location.h"
+ #include "chrome/browser/hid/chrome_hid_delegate.h"
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/interstitials/enterprise_util.h"
+@@ -1651,6 +1652,7 @@ void ChromeContentBrowserClient::Registe
+   registry->RegisterBooleanPref(prefs::kDisable3DAPIs, false);
+   registry->RegisterBooleanPref(prefs::kEnableHyperlinkAuditing, false);
+   registry->RegisterBooleanPref(prefs::kHeliumNoiseEnabled, true);
++  helium_noise::RegisterSensorLocationPrefs(registry);
+   // Register user prefs for mapping SitePerProcess and IsolateOrigins in
+   // user policy in addition to the same named ones in Local State (which are
+   // used for mapping the command-line flags).
+@@ -9875,6 +9877,13 @@ ChromeContentBrowserClient::GetClipboard
+   return std::nullopt;
+ }
+ 
++content::HeliumSensorLocationSettings
++ChromeContentBrowserClient::GetHeliumSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin) {
++  return helium_noise::GetSensorLocationSettings(browser_context, origin);
++}
++
+ bool ChromeContentBrowserClient::HeliumNoiseEnabled(
+     content::BrowserContext* browser_context,
+     const GURL& origin) {
+--- a/chrome/browser/helium_flag_choices.h
++++ b/chrome/browser/helium_flag_choices.h
+@@ -38,6 +38,8 @@ constexpr const char kEnableCacheEncrypt
+ constexpr const char kHeliumNoiseCommandLine[] = "helium-noise";
+ constexpr const char kHeliumNoiseCanvasCommandLine[] = "helium-noise-canvas";
+ constexpr const char kHeliumNoiseAudioCommandLine[] = "helium-noise-audio";
++constexpr const char kHeliumNoiseSensorLocationCommandLine[] =
++    "helium-noise-sensor-location";
+ constexpr const char kHeliumNoiseCpuCoresCommandLine[] =
+     "helium-noise-hw-concurrency";
+ 
+--- a/chrome/browser/helium_flag_entries.h
++++ b/chrome/browser/helium_flag_entries.h
+@@ -53,6 +53,11 @@
+      "Adds insignificant jitter to audio data to deceive AudioContext-based "
+      "fingerprinting. Helium flag.",
+      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseAudio)},
++    {helium::kHeliumNoiseSensorLocationCommandLine,
++     "[Helium Noise] Fixed location",
++     "Makes a saved location available to sites with location permission. "
++     "Helium flag.",
++     kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseSensorLocation)},
+     {helium::kHeliumNoiseCpuCoresCommandLine,
+      "[Helium Noise] Randomize number of CPU cores",
+      "Randomizes the number of cores returned by "
+--- /dev/null
++++ b/chrome/browser/helium_noise/helium_sensor_location.cc
+@@ -0,0 +1,121 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/helium_noise/helium_sensor_location.h"
++
++#include <algorithm>
++#include <cmath>
++#include <string>
++
++#include "base/feature_list.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/helium_noise/helium_noise_settings.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/browser_context.h"
++#include "third_party/blink/public/common/features.h"
++#include "third_party/icu/source/common/unicode/localebuilder.h"
++#include "third_party/icu/source/i18n/unicode/timezone.h"
++#include "url/gurl.h"
++
++namespace helium_noise {
++namespace {
++
++// Both defaults are empty. Validate saved prefs too: profiles can be edited
++// outside Settings, and ICU also accepts custom numeric time zone offsets.
++bool IsPresetTimeZone(const std::string& id) {
++  if (id.empty() || id.size() > 255 || !base::IsAsciiAlpha(id.front()) ||
++      id == "Etc/Unknown" || id.find('\0') != std::string::npos) {
++    return false;
++  }
++  UErrorCode status = U_ZERO_ERROR;
++  UBool system = false;
++  icu::UnicodeString canonical;
++  icu::TimeZone::getCanonicalID(icu::UnicodeString::fromUTF8(id), canonical,
++                                system, status);
++  return U_SUCCESS(status) && system;
++}
++
++bool IsPresetLocale(const std::string& tag) {
++  if (tag.empty() || tag.size() > 255 ||
++      !std::ranges::all_of(tag, [](char c) {
++        return c == '-' || base::IsAsciiAlphaNumeric(c);
++      })) {
++    return false;
++  }
++  UErrorCode status = U_ZERO_ERROR;
++  icu::LocaleBuilder().setLanguageTag(tag).build(status);
++  return U_SUCCESS(status);
++}
++
++}  // namespace
++
++content::HeliumSensorLocationSettings GetSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin) {
++  content::HeliumSensorLocationSettings settings;
++
++  if (!base::FeatureList::IsEnabled(
++          blink::features::kHeliumNoiseSensorLocation)) {
++    return settings;
++  }
++
++  Profile* profile =
++      browser_context ? Profile::FromBrowserContext(browser_context) : nullptr;
++  // Incognito inherits profile prefs, but not a saved location.
++  if (!profile || profile->IsOffTheRecord()) {
++    return settings;
++  }
++  const PrefService* prefs = profile->GetPrefs();
++  if (!prefs->GetBoolean(prefs::kHeliumNoiseSensorLocationEnabled) ||
++      !IsHeliumNoiseEnabled(browser_context, origin)) {
++    return settings;
++  }
++
++  settings.enabled = true;
++
++  const double latitude =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationLatitude);
++  const double longitude =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationLongitude);
++  const double accuracy =
++      prefs->GetDouble(prefs::kHeliumNoiseSensorLocationAccuracy);
++  if (std::isfinite(latitude) && std::isfinite(longitude) &&
++      std::isfinite(accuracy) && accuracy >= 0.0 && latitude >= -90.0 &&
++      latitude <= 90.0 && longitude >= -180.0 && longitude <= 180.0) {
++    settings.location = content::HeliumSensorLocationSettings::Location{
++        latitude, longitude, accuracy};
++    if (CanSetHeliumNoiseForOrigin(origin)) {
++      const auto& timezone =
++          prefs->GetString(prefs::kHeliumNoiseSensorLocationTimezone);
++      const auto& locale =
++          prefs->GetString(prefs::kHeliumNoiseSensorLocationLocale);
++      if (IsPresetTimeZone(timezone)) {
++        settings.timezone = timezone;
++      }
++      if (IsPresetLocale(locale)) {
++        settings.locale = locale;
++      }
++    }
++  }
++  return settings;
++}
++
++void RegisterSensorLocationPrefs(PrefRegistrySimple* registry) {
++  registry->RegisterBooleanPref(prefs::kHeliumNoiseSensorLocationEnabled,
++                                false);
++  // Unset is outside the valid range: zero is a real coordinate.
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationLatitude, -91.0);
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationLongitude,
++                               -181.0);
++  registry->RegisterDoublePref(prefs::kHeliumNoiseSensorLocationAccuracy, -1.0);
++  registry->RegisterStringPref(prefs::kHeliumNoiseSensorLocationTimezone, "");
++  registry->RegisterStringPref(prefs::kHeliumNoiseSensorLocationLocale, "");
++  registry->RegisterDictionaryPref(prefs::kHeliumNoiseSensorLocationProfiles);
++  registry->RegisterStringPref(prefs::kHeliumNoiseSensorLocationSelected, "");
++}
++
++}  // namespace helium_noise
+--- /dev/null
++++ b/chrome/browser/helium_noise/helium_sensor_location.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
++#define CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
++
++#include "content/public/browser/helium_sensor_location_settings.h"
++
++class GURL;
++class PrefRegistrySimple;
++
++namespace content {
++class BrowserContext;
++}  // namespace content
++
++namespace helium_noise {
++
++// Reads the effective configuration for the primary document's origin.
++content::HeliumSensorLocationSettings GetSensorLocationSettings(
++    content::BrowserContext* browser_context,
++    const GURL& origin);
++
++void RegisterSensorLocationPrefs(PrefRegistrySimple* registry);
++
++}  // namespace helium_noise
++
++#endif  // CHROME_BROWSER_HELIUM_NOISE_HELIUM_SENSOR_LOCATION_H_
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -3251,6 +3251,25 @@ inline constexpr char kImportDialogExten
+ // Whether Helium Noise is enabled globally.
+ inline constexpr char kHeliumNoiseEnabled[] = "helium.noise.enabled";
+ 
++// Fixed location for the regular profile.
++inline constexpr char kHeliumNoiseSensorLocationEnabled[] =
++    "helium.noise.sensor_location.enabled";
++inline constexpr char kHeliumNoiseSensorLocationLatitude[] =
++    "helium.noise.sensor_location.latitude";
++inline constexpr char kHeliumNoiseSensorLocationLongitude[] =
++    "helium.noise.sensor_location.longitude";
++inline constexpr char kHeliumNoiseSensorLocationAccuracy[] =
++    "helium.noise.sensor_location.accuracy";
++inline constexpr char kHeliumNoiseSensorLocationTimezone[] =
++    "helium.noise.sensor_location.timezone";
++inline constexpr char kHeliumNoiseSensorLocationLocale[] =
++    "helium.noise.sensor_location.locale";
++// Named presets and the current selection.
++inline constexpr char kHeliumNoiseSensorLocationProfiles[] =
++    "helium.noise.sensor_location.profiles";
++inline constexpr char kHeliumNoiseSensorLocationSelected[] =
++    "helium.noise.sensor_location.selected";
++
+ // Boolean indicating whether clearing window.name when the navigation is
+ // top-level, cross-site and swaps BrowsingContextGroup is allowed or not.
+ inline constexpr char kClearWindowNameForNewBrowsingContextGroup[] =
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -190,6 +190,7 @@
+ #include "net/http/http_util.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "partition_alloc/buildflags.h"
++#include "services/device/public/mojom/geoposition.mojom.h"
+ #include "services/device/public/mojom/wake_lock.mojom.h"
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/request_destination.h"
+@@ -8623,6 +8624,33 @@
+   }
+ }
+ 
++void WebContentsImpl::UpdateHeliumLocation(const GURL& origin) {
++  const auto settings =
++      GetContentClient()->browser()->GetHeliumSensorLocationSettings(
++          GetBrowserContext(), origin);
++  if (!settings.enabled && !has_helium_location_override_) {
++    return;
++  }
++
++  device::mojom::GeopositionResultPtr result;
++  if (settings.location) {
++    const auto& location = *settings.location;
++    auto position = device::mojom::Geoposition::New();
++    position->latitude = location.latitude;
++    position->longitude = location.longitude;
++    position->accuracy = location.accuracy_m;
++    position->timestamp = base::Time::Now();
++    result = device::mojom::GeopositionResult::NewPosition(std::move(position));
++  } else if (settings.enabled) {
++    // An incomplete override must not fall back to the device's location.
++    result = device::mojom::GeopositionResult::NewError(
++        device::mojom::GeopositionError::New(
++            device::mojom::GeopositionErrorCode::kPositionUnavailable, "", ""));
++  }
++  GetGeolocationContext()->SetProfileOverride(std::move(result));
++  has_helium_location_override_ = settings.enabled;
++}
++
+ void WebContentsImpl::DidNavigateMainFramePostCommit(
+     RenderFrameHostImpl* render_frame_host,
+     const LoadCommittedDetails& details) {
+@@ -8633,6 +8661,10 @@ void WebContentsImpl::DidNavigateMainFra
+                         "render_frame_host", render_frame_host);
+   const bool is_primary_main_frame = render_frame_host->IsInPrimaryMainFrame();
+ 
++  if (is_primary_main_frame) {
++    UpdateHeliumLocation(render_frame_host->GetLastCommittedOrigin().GetURL());
++  }
++
+   auto* rwhvb = static_cast<RenderWidgetHostViewBase*>(
+       render_frame_host->GetMainFrame()->GetView());
+ 
+--- a/content/browser/web_contents/web_contents_impl.h
++++ b/content/browser/web_contents/web_contents_impl.h
+@@ -2387,6 +2387,7 @@
+ 
+   void UpdateVisibilityPreFocus();
++  void UpdateHeliumLocation(const GURL& origin);
+ 
+   // Data for core operation ---------------------------------------------------
+ 
+   // Delegate for notifying our owner about stuff. Not owned by us.
+@@ -2684,6 +2685,7 @@
+   // Whether the last JavaScript dialog shown was suppressed. Used for testing.
+   bool last_dialog_suppressed_;
+ 
++  bool has_helium_location_override_ = false;
+   mojo::Remote<device::mojom::GeolocationContext> geolocation_context_;
+ 
+   mojo::AssociatedRemote<blink::mojom::ContextMenuClient> context_menu_client_;
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -2066,6 +2066,13 @@ bool ContentBrowserClient::HeliumNoiseEn
+   return base::FeatureList::IsEnabled(blink::features::kHeliumNoise);
+ }
+ 
++HeliumSensorLocationSettings
++ContentBrowserClient::GetHeliumSensorLocationSettings(
++    BrowserContext* browser_context,
++    const GURL& origin) {
++  return HeliumSensorLocationSettings();
++}
++
+ bool ContentBrowserClient::UsePrefetchPrerenderIntegration() {
+   return false;
+ }
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -44,6 +44,7 @@
+ #include "content/public/browser/file_system_access_permission_context.h"
+ #include "content/public/browser/frame_tree_node_id.h"
+ #include "content/public/browser/generated_code_cache_settings.h"
++#include "content/public/browser/helium_sensor_location_settings.h"
+ #include "content/public/browser/keep_alive_request_tracker.h"
+ #include "content/public/browser/legacy_tech_cookie_issue_details.h"
+ #include "content/public/browser/login_delegate.h"
+@@ -3369,6 +3370,11 @@ class CONTENT_EXPORT ContentBrowserClien
+   virtual bool HeliumNoiseEnabled(BrowserContext* browser_context,
+                                   const GURL& origin);
+ 
++  // Returns the effective overrides for a top-level origin.
++  virtual HeliumSensorLocationSettings GetHeliumSensorLocationSettings(
++      BrowserContext* browser_context,
++      const GURL& origin);
++
+   // Returns true if PrefetchPrerenderIntegration should be allowed, this
+   // allows a prerender fall back to prefetch if available.
+   virtual bool UsePrefetchPrerenderIntegration();
+--- a/third_party/blink/common/features.cc
++++ b/third_party/blink/common/features.cc
+@@ -67,6 +67,8 @@ BASE_FEATURE(kHeliumNoiseAudio,
+ // navigator.hardwareConcurrency noising for fingerprint protection.
+ BASE_FEATURE(kHeliumNoiseCpuCores, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++BASE_FEATURE(kHeliumNoiseSensorLocation, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
+ BASE_FEATURE(kAIPageContentIncludePopupWindows,
+--- a/third_party/blink/public/common/features.h
++++ b/third_party/blink/public/common/features.h
+@@ -50,6 +50,7 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCanvas);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseAudio);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCpuCores);
++BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseSensorLocation);
+ 
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -1250,6 +1250,10 @@ class ChromeContentBrowserClient : publi
+   bool HeliumNoiseEnabled(content::BrowserContext* browser_context,
+                           const GURL& origin) override;
+ 
++  content::HeliumSensorLocationSettings GetHeliumSensorLocationSettings(
++      content::BrowserContext* browser_context,
++      const GURL& origin) override;
++
+   bool UsePrefetchPrerenderIntegration() override;
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -216,6 +216,7 @@ source_set("browser_sources") {
+     "gpu_utils.cc",
+     "gpu_utils.h",
+     "guest_page_holder.h",
++    "helium_sensor_location_settings.h",
+     "hid_chooser.h",
+     "hid_delegate.cc",
+     "hid_delegate.h",
+--- /dev/null
++++ b/content/public/browser/helium_sensor_location_settings.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CONTENT_PUBLIC_BROWSER_HELIUM_SENSOR_LOCATION_SETTINGS_H_
++#define CONTENT_PUBLIC_BROWSER_HELIUM_SENSOR_LOCATION_SETTINGS_H_
++
++#include <optional>
++#include <string>
++
++namespace content {
++
++// Per-document settings. Enabled without a position means unavailable, not system.
++struct HeliumSensorLocationSettings {
++  struct Location {
++    double latitude = 0.0;
++    double longitude = 0.0;
++    double accuracy_m = 0.0;
++  };
++
++  bool enabled = false;
++  std::optional<Location> location;
++  // Empty fields leave the corresponding renderer setting untouched.
++  std::string timezone;
++  std::string locale;
++};
++
++}  // namespace content
++
++#endif  // CONTENT_PUBLIC_BROWSER_HELIUM_SENSOR_LOCATION_SETTINGS_H_

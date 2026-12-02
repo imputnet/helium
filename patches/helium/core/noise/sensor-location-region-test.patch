@@ -1,0 +1,151 @@
+--- a/chrome/browser/geolocation/geolocation_browsertest.cc
++++ b/chrome/browser/geolocation/geolocation_browsertest.cc
+@@ -14,7 +14,9 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/test/run_until.h"
+ #include "base/test/simple_test_clock.h"
++#include "base/test/test_timeouts.h"
+ #include "base/test/with_feature_override.h"
+ #include "base/time/clock.h"
+ #include "build/build_config.h"
+@@ -37,6 +39,7 @@
+ #include "components/permissions/permission_request_manager.h"
+ #include "components/permissions/test/permission_request_observer.h"
+ #include "components/prefs/pref_service.h"
++#include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+@@ -57,6 +60,24 @@ std::string GetErrorCodePermissionDenied() {
+       static_cast<int>(device::mojom::GeopositionErrorCode::kPermissionDenied));
+ }
+ 
++// Read all three independently. CDP acknowledges the renderer asynchronously,
++// so wait for the requested state, returning the last observed value on timeout.
++content::EvalJsResult ReadPageRegion(content::WebContents* contents,
++                                     const std::string& expected = {}) {
++  return content::EvalJs(contents, content::JsReplace(R"JS(
++    (async () => {
++      const deadline = performance.now() + $2;
++      for (;;) {
++        const {timeZone, locale} = Intl.DateTimeFormat().resolvedOptions();
++        const observed = [timeZone, locale, navigator.language].join('|');
++        if (!$1 || observed === $1 || performance.now() >= deadline)
++          return observed;
++        await new Promise(resolve => setTimeout(resolve, 25));
++      }
++    })()
++  )JS", expected, TestTimeouts::action_timeout().InMillisecondsF() / 2));
++}
++
+ std::string RunScript(content::RenderFrameHost* render_frame_host,
+                       const std::string& script) {
+   return content::EvalJs(render_frame_host, script).ExtractString();
+@@ -480,6 +501,105 @@ IN_PROC_BROWSER_TEST_P(GeolocationBrowserTest,
+   ExpectPosition(48.0, 11.0);
+ }
+ 
++IN_PROC_BROWSER_TEST_P(GeolocationBrowserTest, SavedRegionYieldsToInspector) {
++  auto* store = browser()->GetProfile()->GetPrefs();
++  ASSERT_TRUE(
++      store->GetString(prefs::kHeliumNoiseSensorLocationTimezone).empty());
++  ASSERT_TRUE(
++      store->GetString(prefs::kHeliumNoiseSensorLocationLocale).empty());
++  store->SetBoolean(prefs::kHeliumNoiseSensorLocationEnabled, true);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 48.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, 11.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 50.0);
++
++  ASSERT_NO_FATAL_FAILURE(Initialize(INITIALIZATION_DEFAULT));
++  const auto initial = ReadPageRegion(web_contents());
++  ASSERT_TRUE(initial.is_string()) << initial;
++  const std::string& native = initial.ExtractString();
++  EXPECT_FALSE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++  const auto separator = native.find('|');
++  ASSERT_NE(std::string::npos, separator);
++  const std::string zone =
++      native.starts_with("Europe/Paris|") ? "Asia/Tokyo" : "Europe/Paris";
++  const std::string locale =
++      native.ends_with("|fr-FR|fr-FR") ? "ja-JP" : "fr-FR";
++  const std::string locale_suffix = "|" + locale + "|" + locale;
++  const std::string expected = zone + locale_suffix;
++  store->SetString(prefs::kHeliumNoiseSensorLocationTimezone, zone);
++  const std::string zone_only = zone + native.substr(separator);
++  ASSERT_EQ(zone_only, ReadPageRegion(web_contents(), zone_only));
++  EXPECT_TRUE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++  store->SetString(prefs::kHeliumNoiseSensorLocationLocale, locale);
++
++  ASSERT_NO_FATAL_FAILURE(
++      Initialize(INITIALIZATION_NEWTAB, GetTestURLForHostname("a.test")));
++  ASSERT_EQ(expected, ReadPageRegion(web_contents(), expected));
++  EXPECT_TRUE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++
++  content::TestDevToolsProtocolClient inspector;
++  inspector.AttachToWebContents(web_contents());
++  base::ScopedClosureRunner detach(base::BindOnce(
++      &content::TestDevToolsProtocolClient::DetachProtocolClient,
++      base::Unretained(&inspector)));
++  EXPECT_EQ(native, ReadPageRegion(web_contents(), native));
++  ASSERT_TRUE(inspector.SendCommandSync(
++      "Emulation.setTimezoneOverride",
++      base::DictValue().Set("timezoneId", "Europe/Berlin")));
++  ASSERT_NO_FATAL_FAILURE(Initialize(
++      INITIALIZATION_DEFAULT, GetTestURLForHostname("a.test").Resolve("?manual")));
++  EXPECT_EQ("Europe/Berlin",
++            content::EvalJs(web_contents(),
++                            "Intl.DateTimeFormat().resolvedOptions().timeZone"));
++  detach.RunAndReset();
++  EXPECT_FALSE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++  EXPECT_EQ(native, ReadPageRegion(web_contents(), native));
++
++  ASSERT_NO_FATAL_FAILURE(
++      Initialize(INITIALIZATION_NEWTAB, GetTestURLForHostname("b.test")));
++  EXPECT_EQ(expected, ReadPageRegion(web_contents(), expected));
++  EXPECT_TRUE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++
++  store->ClearPref(prefs::kHeliumNoiseSensorLocationTimezone);
++  const std::string locale_only = native.substr(0, separator) + locale_suffix;
++  ASSERT_EQ(locale_only, ReadPageRegion(web_contents(), locale_only));
++  EXPECT_TRUE(content::DevToolsAgentHost::IsDebuggerAttached(web_contents()));
++  store->ClearPref(prefs::kHeliumNoiseSensorLocationLocale);
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    return !content::DevToolsAgentHost::IsDebuggerAttached(web_contents());
++  }));
++  EXPECT_EQ(native, ReadPageRegion(web_contents(), native));
++}
++
++IN_PROC_BROWSER_TEST_P(GeolocationBrowserTest, SavedAccuracyReachesWebAPI) {
++  auto* store = browser()->GetProfile()->GetPrefs();
++  store->SetBoolean(prefs::kHeliumNoiseSensorLocationEnabled, true);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 48.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, 11.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 43.5);
++  ASSERT_NO_FATAL_FAILURE(Initialize(INITIALIZATION_DEFAULT));
++  auto* manager =
++      permissions::PermissionRequestManager::FromWebContents(web_contents());
++  manager->set_auto_response_for_test(
++      permissions::PermissionRequestManager::ACCEPT_ALL);
++  if (IsParamFeatureEnabled()) {
++    manager->set_auto_response_prompt_options_for_test(GeolocationPromptOptions{
++        .selected_accuracy = GeolocationAccuracy::kPrecise});
++  }
++
++  for (const bool high_accuracy : {false, true}) {
++    for (const double metres : {43.5, 27.25}) {
++      SCOPED_TRACE(testing::Message() << "high accuracy: " << high_accuracy
++                                      << ", metres: " << metres);
++      store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, metres);
++      EXPECT_EQ(metres, content::EvalJs(web_contents(), content::JsReplace(R"JS(
++        new Promise((resolve, reject) => navigator.geolocation.getCurrentPosition(
++          p => resolve(p.coords.accuracy), e => reject(Error(e.message)),
++          {maximumAge: 0, enableHighAccuracy: $1}))
++      )JS", high_accuracy)));
++    }
++  }
++}
++
+ IN_PROC_BROWSER_TEST_P(GeolocationBrowserTest, DisplaysPrompt) {
+   ASSERT_NO_FATAL_FAILURE(Initialize(INITIALIZATION_DEFAULT));
+   ASSERT_TRUE(WatchPositionAndGrantPermission());

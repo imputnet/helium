@@ -1,0 +1,202 @@
+--- a/chrome/browser/chrome_content_browser_client_unittest.cc
++++ b/chrome/browser/chrome_content_browser_client_unittest.cc
+@@ -145,6 +145,7 @@
+ #include "services/network/test/test_url_loader_factory.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/loader/url_loader_throttle.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ #include "third_party/blink/public/common/switches.h"
+@@ -233,7 +234,6 @@
+ #include "extensions/browser/mime_handler/mime_handler_stream_manager.h"
+ #include "extensions/browser/mime_handler/mime_handler_test_helpers.h"
+ #include "extensions/browser/mime_handler/stream_container.h"
+-#include "third_party/blink/public/common/features.h"
+ #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+@@ -312,7 +312,183 @@
+   content::BrowserTaskEnvironment task_environment_;
+   TestingProfile profile_;
+ };
+ 
++namespace {
++
++class HeliumSensorLocationTest : public ChromeContentBrowserClientTest {
++ protected:
++  void SetUp() override {
++    ChromeContentBrowserClientTest::SetUp();
++    features_.InitWithFeatures({blink::features::kHeliumNoise,
++                                blink::features::kHeliumNoiseSensorLocation},
++                               {});
++  }
++
++  auto Read(Profile* context,
++            const GURL& url = GURL("https://location.test/")) {
++    return client_.GetHeliumSensorLocationSettings(context, url);
++  }
++
++  void EnableOverride() {
++    profile()->GetPrefs()->SetBoolean(prefs::kHeliumNoiseSensorLocationEnabled,
++                                      true);
++  }
++
++  void SetRegion() {
++    auto* store = profile()->GetPrefs();
++    store->SetString(prefs::kHeliumNoiseSensorLocationTimezone, "Europe/Paris");
++    store->SetString(prefs::kHeliumNoiseSensorLocationLocale, "fr-FR");
++  }
++
++ private:
++  base::test::ScopedFeatureList features_;
++  ChromeContentBrowserClient client_;
++};
++
++TEST_F(HeliumSensorLocationTest, DefaultUsesSystemEvenWithStoredCoordinates) {
++  auto* store = profile()->GetPrefs();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 20.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, -40.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 10.0);
++
++  const auto settings = Read(profile());
++  EXPECT_FALSE(settings.enabled);
++  EXPECT_FALSE(settings.location);
++}
++
++TEST_F(HeliumSensorLocationTest, ZeroCoordinateIsNotAnUnsetCoordinate) {
++  EnableOverride();
++  auto* store = profile()->GetPrefs();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 10.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 0.0);
++  const auto incomplete = Read(profile());
++  EXPECT_TRUE(incomplete.enabled);
++  EXPECT_FALSE(incomplete.location);
++
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, 0.0);
++  const auto complete = Read(profile());
++  ASSERT_TRUE(complete.location);
++  EXPECT_DOUBLE_EQ(0.0, complete.location->latitude);
++  EXPECT_DOUBLE_EQ(0.0, complete.location->longitude);
++  EXPECT_DOUBLE_EQ(10.0, complete.location->accuracy_m);
++
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 91.0);
++  EXPECT_FALSE(Read(profile()).location);
++}
++
++TEST_F(HeliumSensorLocationTest, RegionFieldsRequireAnActiveWebLocation) {
++  auto* store = profile()->GetPrefs();
++  EXPECT_TRUE(
++      store->GetString(prefs::kHeliumNoiseSensorLocationTimezone).empty());
++  EXPECT_TRUE(
++      store->GetString(prefs::kHeliumNoiseSensorLocationLocale).empty());
++  SetRegion();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 0.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, 0.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 1.0);
++  auto settings = Read(profile());
++  EXPECT_TRUE(settings.timezone.empty());
++  EXPECT_TRUE(settings.locale.empty());
++
++  EnableOverride();
++  settings = Read(profile());
++  EXPECT_EQ("Europe/Paris", settings.timezone);
++  EXPECT_EQ("fr-FR", settings.locale);
++
++  settings = Read(profile(), GURL("chrome://settings/"));
++  EXPECT_TRUE(settings.timezone.empty());
++  EXPECT_TRUE(settings.locale.empty());
++
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, -1.0);
++  settings = Read(profile());
++  EXPECT_TRUE(settings.enabled);
++  EXPECT_FALSE(settings.location);
++  EXPECT_TRUE(settings.timezone.empty());
++  EXPECT_TRUE(settings.locale.empty());
++
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 0.0);
++  store->ClearPref(prefs::kHeliumNoiseSensorLocationTimezone);
++  settings = Read(profile());
++  EXPECT_TRUE(settings.location);
++  EXPECT_TRUE(settings.timezone.empty());
++  EXPECT_EQ("fr-FR", settings.locale);
++  store->ClearPref(prefs::kHeliumNoiseSensorLocationLocale);
++  settings = Read(profile());
++  EXPECT_TRUE(settings.location);
++  EXPECT_TRUE(settings.timezone.empty());
++  EXPECT_TRUE(settings.locale.empty());
++}
++
++TEST_F(HeliumSensorLocationTest, RejectsInvalidRegionFieldsIndependently) {
++  EnableOverride();
++  SetRegion();
++  auto* store = profile()->GetPrefs();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 0.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, 0.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 0.0);
++
++  for (const char* invalid : {"Outside/Nowhere", "GMT+05:30", "Etc/Unknown",
++                              ""}) {
++    store->SetString(prefs::kHeliumNoiseSensorLocationTimezone, invalid);
++    const auto settings = Read(profile());
++    EXPECT_TRUE(settings.location);
++    EXPECT_TRUE(settings.timezone.empty()) << invalid;
++    EXPECT_EQ("fr-FR", settings.locale);
++  }
++  store->SetString(prefs::kHeliumNoiseSensorLocationTimezone, "UTC");
++  for (const char* invalid : {"en-US-", "fr-FR\r\nInvalid", "en_US", ""}) {
++    store->SetString(prefs::kHeliumNoiseSensorLocationLocale, invalid);
++    const auto settings = Read(profile());
++    EXPECT_EQ("UTC", settings.timezone);
++    EXPECT_TRUE(settings.locale.empty()) << invalid;
++  }
++}
++
++TEST_F(HeliumSensorLocationTest, PrivateWindowIgnoresRegularProfileAnswers) {
++  EnableOverride();
++  SetRegion();
++  auto* store = profile()->GetPrefs();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 10.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, -20.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 8.0);
++  ASSERT_TRUE(Read(profile()).location);
++
++  auto* private_profile =
++      profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true);
++  ASSERT_NE(nullptr, private_profile);
++  const auto private_settings = Read(private_profile);
++  EXPECT_FALSE(private_settings.enabled);
++  EXPECT_FALSE(private_settings.location);
++  EXPECT_TRUE(private_settings.timezone.empty());
++  EXPECT_TRUE(private_settings.locale.empty());
++}
++
++TEST_F(HeliumSensorLocationTest, SiteExceptionKeepsSavedLocationPrivate) {
++  EnableOverride();
++  SetRegion();
++  auto* store = profile()->GetPrefs();
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLatitude, 10.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationLongitude, -20.0);
++  store->SetDouble(prefs::kHeliumNoiseSensorLocationAccuracy, 8.0);
++  ASSERT_TRUE(Read(profile()).location);
++
++  HostContentSettingsMapFactory::GetForProfile(profile())
++      ->SetContentSettingDefaultScope(GURL("https://location.test/"), GURL(),
++                                      ContentSettingsType::HELIUM_NOISE,
++                                      CONTENT_SETTING_BLOCK);
++  const auto excepted = Read(profile());
++  EXPECT_FALSE(excepted.enabled);
++  EXPECT_FALSE(excepted.location);
++  EXPECT_TRUE(excepted.timezone.empty());
++  EXPECT_TRUE(excepted.locale.empty());
++  const auto other = Read(profile(), GURL("https://other.test/"));
++  EXPECT_TRUE(other.location);
++  EXPECT_EQ("Europe/Paris", other.timezone);
++  EXPECT_EQ("fr-FR", other.locale);
++}
++
++}  // namespace
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
+ using ChromeContentBrowserClientIsPopupBypassAllowedTest =
+     ChromeRenderViewHostTestHarness;

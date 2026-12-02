@@ -1,0 +1,90 @@
+--- a/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -7,9 +7,11 @@
+ #include <memory>
+ #include <string>
+ #include <utility>
+-
++#include <vector>
++
+ #include "base/check.h"
+ #include "base/functional/bind.h"
+ #include "base/no_destructor.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+@@ -27,4 +29,5 @@
+ #include "components/universal_optout/prefs.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/web_contents.h"
+ #include "extensions/buildflags/buildflags.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -178,3 +181,17 @@
++  if (!profile_->IsOffTheRecord()) {
++    const auto location_changed = base::BindRepeating(
++        &PrefWatcher::ScheduleLocationRefresh, base::Unretained(this));
++    for (const char* key :
++         {prefs::kHeliumNoiseEnabled, prefs::kHeliumNoiseSensorLocationEnabled,
++          prefs::kHeliumNoiseSensorLocationLatitude,
++          prefs::kHeliumNoiseSensorLocationLongitude,
++          prefs::kHeliumNoiseSensorLocationAccuracy,
++          prefs::kHeliumNoiseSensorLocationTimezone,
++          prefs::kHeliumNoiseSensorLocationLocale}) {
++      profile_pref_change_registrar_.Add(key, location_changed);
++    }
++  }
++
+   PrefChangeRegistrar::NamedChangeCallback webkit_callback =
+       base::BindRepeating(&PrefWatcher::OnWebPrefChanged,
+                           base::Unretained(this));
+@@ -209,3 +226,4 @@
+ void PrefWatcher::Shutdown() {
++  pending_location_refresh_.Cancel();
+   profile_pref_change_registrar_.RemoveAll();
+   local_state_pref_change_registrar_.RemoveAll();
+@@ -230,3 +248,27 @@
++void PrefWatcher::ScheduleLocationRefresh() {
++  if (!pending_location_refresh_.IsCancelled() || tab_helpers_.empty()) {
++    return;
++  }
++  pending_location_refresh_.Reset(base::BindOnce(
++      &PrefWatcher::RefreshLocations, base::Unretained(this)));
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, pending_location_refresh_.callback());
++}
++
++void PrefWatcher::RefreshLocations() {
++  // Attaching or releasing a session can call observers that close a tab.
++  std::vector<base::WeakPtr<content::WebContents>> tabs;
++  tabs.reserve(tab_helpers_.size());
++  for (PrefsTabHelper* helper : tab_helpers_) {
++    tabs.push_back(helper->GetWebContents().GetWeakPtr());
++  }
++  for (const auto& tab : tabs) {
++    if (tab && !tab->IsBeingDestroyed()) {
++      tab->RefreshHeliumSensorLocation();
++    }
++  }
++}
++
+ void PrefWatcher::OnWebPrefChanged(const std::string& pref_name) {
+   for (PrefsTabHelper* helper : tab_helpers_) {
+     helper->OnWebPrefChanged(pref_name);
+--- a/chrome/browser/ui/prefs/pref_watcher.h
++++ b/chrome/browser/ui/prefs/pref_watcher.h
+@@ -8,3 +8,4 @@
++#include "base/cancelable_callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/scoped_observation.h"
+@@ -44,3 +45,5 @@
++  void ScheduleLocationRefresh();
++  void RefreshLocations();
+   void UpdateRendererPreferences();
+   void OnWebPrefChanged(const std::string& pref_name);
+   void OnLiveCaptionEnabledPrefChanged(const std::string& pref_name);
+@@ -48,3 +51,4 @@
+   raw_ptr<Profile> profile_;
++  base::CancelableOnceClosure pending_location_refresh_;
+   PrefChangeRegistrar profile_pref_change_registrar_;
+   PrefChangeRegistrar local_state_pref_change_registrar_;
