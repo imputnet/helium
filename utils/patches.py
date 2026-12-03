@@ -176,44 +176,6 @@ def generate_patches_from_series(patches_dir, resolve=False):
             yield patch_path
 
 
-def _copy_files(path_iter, source, destination):
-    """Copy files from source to destination with relative paths from path_iter"""
-    for path in path_iter:
-        (destination / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(source / path), str(destination / path))
-
-
-def merge_patches(source_iter, destination, prepend=False):
-    """
-    Merges GNU quilt-formatted patches directories from sources into destination
-
-    destination must not already exist, unless prepend is True. If prepend is True, then
-    the source patches will be prepended to the destination.
-    """
-    series = []
-    known_paths = set()
-    if destination.exists():
-        if prepend:
-            if not (destination / 'series').exists():
-                raise FileNotFoundError(
-                    f"Could not find series file in existing destination: {destination / 'series'}")
-            known_paths.update(generate_patches_from_series(destination))
-        else:
-            raise FileExistsError(f'destination already exists: {destination}')
-    for source_dir in source_iter:
-        patch_paths = tuple(generate_patches_from_series(source_dir))
-        patch_intersection = known_paths.intersection(patch_paths)
-        if patch_intersection:
-            raise FileExistsError(f'Patches from {source_dir} have conflicting paths '
-                                  f'with other sources: {patch_intersection}')
-        series.extend(patch_paths)
-        _copy_files(patch_paths, source_dir, destination)
-    if prepend and (destination / 'series').exists():
-        series.extend(generate_patches_from_series(destination))
-    with (destination / 'series').open('w') as series_file:
-        series_file.write('\n'.join(map(str, series)))
-
-
 def _apply_callback(args, parser_error):
     logger = get_logger()
     patch_bin_path = None
@@ -232,10 +194,6 @@ def _apply_callback(args, parser_error):
                       args.target,
                       patch_bin_path=patch_bin_path,
                       fuzz=args.fuzz)
-
-
-def _merge_callback(args, _):
-    merge_patches(args.source, args.destination, args.prepend)
 
 
 def main():
@@ -262,28 +220,9 @@ def main():
                               help='Enable or disable applying with fuzz (default: enabled)')
     apply_parser.set_defaults(callback=_apply_callback)
 
-    merge_parser = subparsers.add_parser('merge',
-                                         help='Merges patches directories in GNU quilt format')
-    merge_parser.add_argument(
-        '--prepend',
-        '-p',
-        action='store_true',
-        help=('If "destination" exists, prepend patches from sources into it.'
-              ' By default, merging will fail if the destination already exists.'))
-    merge_parser.add_argument(
-        'destination',
-        type=Path,
-        help=('The directory to write the merged patches to. '
-              'The destination must not exist unless --prepend is specified.'))
-    merge_parser.add_argument('source',
-                              type=Path,
-                              nargs='+',
-                              help='The GNU quilt patches to merge.')
-    merge_parser.set_defaults(callback=_merge_callback)
-
     args = parser.parse_args()
     if 'callback' not in args:
-        parser.error('Must specify subcommand apply or merge')
+        parser.error('Must specify subcommand apply')
     args.callback(args, parser.error)
 
 
