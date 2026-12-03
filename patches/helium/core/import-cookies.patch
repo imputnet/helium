@@ -1,0 +1,1916 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -3237,6 +3237,7 @@ inline constexpr char kSharedWorkerExten
+ 
+ inline constexpr char kImportDialogExtensions[] =
+     "import_dialog_extensions";
++inline constexpr char kImportDialogCookies[] = "import_dialog_cookies";
+ 
+ // Boolean indicating whether clearing window.name when the navigation is
+ // top-level, cross-site and swaps BrowsingContextGroup is allowed or not.
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -59,6 +59,7 @@ static_library("utility") {
+     "//content/public/child",
+     "//content/public/common",
+     "//content/public/utility",
++    "//crypto",
+     "//extensions/buildflags",
+     "//ipc",
+     "//media",
+@@ -104,6 +105,8 @@ static_library("utility") {
+       "importer/arc_sidebar_importer.h",
+       "importer/chrome_importer.cc",
+       "importer/chrome_importer.h",
++      "importer/cookie_importer.cc",
++      "importer/cookie_importer.h",
+       "importer/external_process_importer_bridge.cc",
+       "importer/external_process_importer_bridge.h",
+       "importer/importer.cc",
+@@ -112,6 +115,8 @@ static_library("utility") {
+       "importer/importer_creator.h",
+       "importer/profile_import_impl.cc",
+       "importer/profile_import_impl.h",
++      "importer/source_decryptor.cc",
++      "importer/source_decryptor.h",
+     ]
+     if (!is_chromeos) {
+       sources += [
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -50,6 +50,8 @@ source_set("impl") {
+     "importer_uma.cc",
+     "in_process_importer_bridge.cc",
+     "profile_writer.cc",
++    "source_encryption_keys.cc",
++    "source_encryption_keys.h",
+   ]
+ 
+   deps = [
+@@ -69,8 +71,33 @@ source_set("impl") {
+     "//components/favicon/core",
+     "//components/password_manager/core/browser:password_form",
+     "//components/password_manager/core/browser/password_store:password_store_interface",
++    "//content/public/browser",
++    "//net",
++    "//services/network/public/mojom:cookies_mojom",
+   ]
+ 
++  if (is_mac) {
++    sources += [ "source_encryption_keys_mac.mm" ]
++    deps += [
++      "//components/os_crypt/common:switches",
++      "//crypto",
++      "//crypto:mock_apple_keychain",
++      "//third_party/boringssl",
++    ]
++  } else if (is_win) {
++    sources += [ "source_encryption_keys_win.cc" ]
++    libs = [ "crypt32.lib" ]
++  } else if (is_linux) {
++    sources += [ "source_encryption_keys_linux.cc" ]
++    deps += [
++      "//chrome/app:branded_strings",
++      "//components/dbus",
++      "//dbus",
++      "//third_party/boringssl",
++      "//ui/base",
++    ]
++  }
++
+   if (is_win) {
+     sources += [ "firefox_profile_lock_win.cc" ]
+   } else {
+--- a/chrome/browser/importer/external_process_importer_client.cc
++++ b/chrome/browser/importer/external_process_importer_client.cc
+@@ -257,6 +257,15 @@ void ExternalProcessImporterClient::OnAu
+     bridge_->SetAutofillFormData(autofill_form_data_);
+ }
+ 
++void ExternalProcessImporterClient::OnCookiesImportGroup(
++    const std::vector<net::CanonicalCookie>& cookies_group) {
++  if (cancelled_) {
++    return;
++  }
++
++  bridge_->SetCookies(cookies_group);
++}
++
+ ExternalProcessImporterClient::~ExternalProcessImporterClient() = default;
+ 
+ void ExternalProcessImporterClient::Cleanup() {
+--- a/chrome/browser/importer/external_process_importer_client.h
++++ b/chrome/browser/importer/external_process_importer_client.h
+@@ -81,6 +81,8 @@ class ExternalProcessImporterClient
+   void OnAutofillFormDataImportGroup(
+       const std::vector<ImporterAutofillFormDataEntry>&
+           autofill_form_data_entry_group) override;
++  void OnCookiesImportGroup(
++      const std::vector<net::CanonicalCookie>& cookies_group) override;
+ 
+  friend class BraveExternalProcessImporterClient;
+ 
+--- a/chrome/browser/importer/external_process_importer_host.cc
++++ b/chrome/browser/importer/external_process_importer_host.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/importer/external_process_importer_host.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+@@ -15,6 +16,7 @@
+ #include "chrome/browser/importer/importer_lock_dialog.h"
+ #include "chrome/browser/importer/importer_progress_observer.h"
+ #include "chrome/browser/importer/in_process_importer_bridge.h"
++#include "chrome/browser/importer/source_encryption_keys.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "components/bookmarks/browser/bookmark_model.h"
+@@ -63,6 +65,27 @@ void ExternalProcessImporterHost::StartI
+ 
+   CheckForLoadedModels(items);
+ 
++  // Chromium-based browsers encrypt their cookies, so read their key first.
++  // This can show a prompt, so it's only done once the user starts the import.
++  if ((items_ & user_data_importer::COOKIES) &&
++      importer::CanFetchSourceEncryptionKeys(source_profile_)) {
++    waiting_for_encryption_keys_ = true;
++    importer::FetchSourceEncryptionKeys(
++        source_profile_,
++        base::BindOnce(&ExternalProcessImporterHost::OnEncryptionKeysFetched,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
++
++  LaunchImportIfReady();
++}
++
++void ExternalProcessImporterHost::OnEncryptionKeysFetched(
++    std::vector<user_data_importer::SourceEncryptionKey> keys) {
++  waiting_for_encryption_keys_ = false;
++  if (keys.empty()) {
++    items_ &= ~user_data_importer::COOKIES;
++  }
++  source_profile_.encryption_keys = std::move(keys);
+   LaunchImportIfReady();
+ }
+ 
+@@ -95,7 +118,8 @@ ExternalProcessImporterHost::~ExternalPr
+ 
+ void ExternalProcessImporterHost::LaunchImportIfReady() {
+   if (bookmark_model_observation_for_loading_.IsObserving() ||
+-      template_service_subscription_ || !is_source_readable_ || cancelled_) {
++      template_service_subscription_ || !is_source_readable_ || cancelled_ ||
++      waiting_for_encryption_keys_) {
+     return;
+   }
+ 
+--- a/chrome/browser/importer/external_process_importer_host.h
++++ b/chrome/browser/importer/external_process_importer_host.h
+@@ -104,6 +104,11 @@ class ExternalProcessImporterHost
+   // Called when TemplateURLService has been loaded.
+   void OnTemplateURLServiceLoaded();
+ 
++  // Called with the keys for decrypting the source's cookies, or none if the
++  // user declined to share them.
++  void OnEncryptionKeysFetched(
++      std::vector<user_data_importer::SourceEncryptionKey> keys);
++
+   // ShowWarningDialog() asks user to close the application that is owning the
+   // lock. They can retry or skip the importing process.
+   // This method should not be called if the importer is in headless mode.
+@@ -155,6 +160,9 @@ class ExternalProcessImporterHost
+   // True if source profile is readable.
+   bool is_source_readable_;
+ 
++  // True while reading the keys the source encrypts its cookies with.
++  bool waiting_for_encryption_keys_ = false;
++
+   // Writes data from the importer back to the profile.
+   scoped_refptr<ProfileWriter> writer_;
+ 
+--- a/chrome/browser/importer/importer_list.cc
++++ b/chrome/browser/importer/importer_list.cc
+@@ -6,11 +6,13 @@
+ 
+ #include <stdint.h>
+ 
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/task/task_traits.h"
+ #include "base/task/thread_pool.h"
+ #include "base/threading/scoped_blocking_call.h"
+ #include "build/build_config.h"
++#include "chrome/browser/importer/source_encryption_keys.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/common/importer/firefox_importer_utils.h"
+ #include "chrome/common/importer/importer_bridge.h"
+@@ -31,6 +33,22 @@
+ 
+ namespace {
+ 
++// Cookies come from Firefox and Zen, which store them unencrypted, and from
++// Chromium-based browsers whose cookie key Helium can read.
++bool CanImportCookies(const user_data_importer::SourceProfile& profile) {
++  const base::FilePath& path = profile.source_path;
++  switch (profile.importer_type) {
++    case user_data_importer::TYPE_FIREFOX:
++    case user_data_importer::TYPE_ZEN:
++      return base::PathExists(path.AppendASCII("cookies.sqlite"));
++    default:
++      return importer::CanFetchSourceEncryptionKeys(profile) &&
++             (base::PathExists(
++                  path.AppendASCII("Network").AppendASCII("Cookies")) ||
++              base::PathExists(path.AppendASCII("Cookies")));
++  }
++}
++
+ #if BUILDFLAG(IS_WIN)
+ void DetectIEProfiles(
+     std::vector<user_data_importer::SourceProfile>* profiles) {
+@@ -257,6 +275,9 @@ std::vector<user_data_importer::SourcePr
+   for (auto& profile : profiles) {
+     profile.services_supported &= ~(user_data_importer::PASSWORDS
+                                     | user_data_importer::AUTOFILL_FORM_DATA);
++    if (CanImportCookies(profile)) {
++      profile.services_supported |= user_data_importer::COOKIES;
++    }
+   }
+ 
+   return profiles;
+--- a/chrome/browser/importer/in_process_importer_bridge.cc
++++ b/chrome/browser/importer/in_process_importer_bridge.cc
+@@ -174,6 +174,11 @@ void InProcessImporterBridge::SetAutofil
+   writer_->AddAutocompleteFormDataEntries(autocomplete_entries);
+ }
+ 
++void InProcessImporterBridge::SetCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  writer_->AddCookies(cookies);
++}
++
+ void InProcessImporterBridge::NotifyStarted() {
+   host_->NotifyImportStarted();
+ }
+--- a/chrome/browser/importer/in_process_importer_bridge.h
++++ b/chrome/browser/importer/in_process_importer_bridge.h
+@@ -52,6 +52,8 @@ class InProcessImporterBridge : public I
+   void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) override;
+ 
++  void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/chrome/browser/importer/profile_writer.cc
++++ b/chrome/browser/importer/profile_writer.cc
+@@ -11,6 +11,7 @@
+ #include <set>
+ #include <string>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -38,6 +39,12 @@
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "content/public/browser/storage_partition.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_options.h"
++#include "net/cookies/cookie_util.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "url/url_constants.h"
+ 
+ using bookmarks::BookmarkModel;
+ using bookmarks::BookmarkNode;
+@@ -338,4 +345,23 @@ void ProfileWriter::AddAutocompleteFormD
+     web_data_service->UpdateAutocompleteEntries(autocomplete_entries);
+ }
+ 
++void ProfileWriter::AddCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  network::mojom::CookieManager* cookie_manager =
++      profile_->GetDefaultStoragePartition()
++          ->GetCookieManagerForBrowserProcess();
++  for (const net::CanonicalCookie& cookie : cookies) {
++    // Pretend each cookie was set by its own site, over a secure connection
++    // if it was originally set over one.
++    const bool secure =
++        cookie.SecureAttribute() ||
++        cookie.SourceScheme() == net::CookieSourceScheme::kSecure;
++    cookie_manager->SetCanonicalCookie(
++        cookie,
++        net::cookie_util::SimulatedCookieSource(
++            cookie, secure ? url::kHttpsScheme : url::kHttpScheme),
++        net::CookieOptions::MakeAllInclusive(), base::DoNothing());
++  }
++}
++
+ ProfileWriter::~ProfileWriter() = default;
+--- a/chrome/browser/importer/profile_writer.h
++++ b/chrome/browser/importer/profile_writer.h
+@@ -22,6 +22,10 @@ namespace autofill {
+ class AutocompleteEntry;
+ }
+ 
++namespace net {
++class CanonicalCookie;
++}  // namespace net
++
+ namespace password_manager {
+ struct PasswordForm;
+ }  // namespace password_manager
+@@ -92,6 +96,9 @@ class ProfileWriter : public base::RefCo
+   virtual void AddAutocompleteFormDataEntries(
+       const std::vector<autofill::AutocompleteEntry>& autocomplete_entries);
+ 
++  // Adds the imported cookies to the profile's cookie store.
++  virtual void AddCookies(const std::vector<net::CanonicalCookie>& cookies);
++
+  protected:
+   friend class base::RefCountedThreadSafe<ProfileWriter>;
+ 
+--- /dev/null
++++ b/chrome/browser/importer/source_encryption_keys.cc
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/importer/source_encryption_keys.h"
++
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "build/build_config.h"
++
++namespace importer {
++
++bool IsChromiumBasedSource(const user_data_importer::SourceProfile& source) {
++  switch (source.importer_type) {
++    case user_data_importer::TYPE_CHROME:
++    case user_data_importer::TYPE_EDGE_CHROMIUM:
++    case user_data_importer::TYPE_VIVALDI:
++    case user_data_importer::TYPE_OPERA:
++    case user_data_importer::TYPE_YANDEX:
++    case user_data_importer::TYPE_WHALE:
++    case user_data_importer::TYPE_ARC:
++    case user_data_importer::TYPE_BRAVE:
++    case user_data_importer::TYPE_DIA:
++    case user_data_importer::TYPE_PERPLEXITY_COMET:
++      return true;
++    default:
++      return false;
++  }
++}
++
++#if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX)
++bool CanFetchSourceEncryptionKeys(
++    const user_data_importer::SourceProfile& source) {
++  return false;
++}
++
++void FetchSourceEncryptionKeys(const user_data_importer::SourceProfile& source,
++                               SourceEncryptionKeysCallback callback) {
++  std::move(callback).Run({});
++}
++#endif
++
++}  // namespace importer
+--- /dev/null
++++ b/chrome/browser/importer/source_encryption_keys.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_IMPORTER_SOURCE_ENCRYPTION_KEYS_H_
++#define CHROME_BROWSER_IMPORTER_SOURCE_ENCRYPTION_KEYS_H_
++
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++
++namespace importer {
++
++using SourceEncryptionKeysCallback = base::OnceCallback<void(
++    std::vector<user_data_importer::SourceEncryptionKey>)>;
++
++// Whether Helium knows where |source|, a Chromium-based browser, keeps the key
++// it encrypts its cookies with.
++bool CanFetchSourceEncryptionKeys(
++    const user_data_importer::SourceProfile& source);
++
++// Reads the keys |source| encrypts its cookies with, and passes them to
++// |callback|, or no keys if reading them fails or the user declines. This may
++// ask the user for permission first, through a keychain or keyring prompt.
++void FetchSourceEncryptionKeys(const user_data_importer::SourceProfile& source,
++                               SourceEncryptionKeysCallback callback);
++
++// Whether |source| is a Chromium-based browser.
++bool IsChromiumBasedSource(const user_data_importer::SourceProfile& source);
++
++}  // namespace importer
++
++#endif  // CHROME_BROWSER_IMPORTER_SOURCE_ENCRYPTION_KEYS_H_
+--- /dev/null
++++ b/chrome/browser/importer/source_encryption_keys_mac.mm
+@@ -0,0 +1,135 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/importer/source_encryption_keys.h"
++
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/task/thread_pool.h"
++#include "chrome/common/importer/chrome_importer_utils.h"
++#include "components/os_crypt/common/os_crypt_switches.h"
++#include "crypto/apple/fake_keychain_v2.h"
++#include "crypto/apple/keychain_v2.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++
++namespace importer {
++
++namespace {
++
++using user_data_importer::SourceEncryptionKey;
++using user_data_importer::SourceProfile;
++
++struct KeychainItem {
++  std::string_view service;
++  std::string_view account;
++};
++
++// The login keychain item each browser keeps its "Safe Storage" password in.
++std::optional<KeychainItem> GetKeychainItem(const SourceProfile& source) {
++  switch (source.importer_type) {
++    case user_data_importer::TYPE_CHROME:
++      // Chromium is imported with the same type as Chrome.
++      if (GetChromiumUserDataFolder().IsParent(source.source_path)) {
++        return KeychainItem{"Chromium Safe Storage", "Chromium"};
++      }
++      return KeychainItem{"Chrome Safe Storage", "Chrome"};
++    case user_data_importer::TYPE_EDGE_CHROMIUM:
++      return KeychainItem{"Microsoft Edge Safe Storage", "Microsoft Edge"};
++    case user_data_importer::TYPE_BRAVE:
++      return KeychainItem{"Brave Safe Storage", "Brave"};
++    case user_data_importer::TYPE_ARC:
++      return KeychainItem{"Arc Safe Storage", "Arc"};
++    case user_data_importer::TYPE_VIVALDI:
++      return KeychainItem{"Vivaldi Safe Storage", "Vivaldi"};
++    case user_data_importer::TYPE_OPERA:
++      return KeychainItem{"Opera Safe Storage", "Opera"};
++    case user_data_importer::TYPE_YANDEX:
++      return KeychainItem{"Yandex Safe Storage", "Yandex"};
++    case user_data_importer::TYPE_WHALE:
++      return KeychainItem{"Whale Safe Storage", "Whale"};
++    case user_data_importer::TYPE_DIA:
++      return KeychainItem{"Dia Safe Storage", "Dia"};
++    case user_data_importer::TYPE_PERPLEXITY_COMET:
++      return KeychainItem{"Comet Safe Storage", "Comet"};
++    default:
++      return std::nullopt;
++  }
++}
++
++}  // namespace
++
++bool CanFetchSourceEncryptionKeys(const SourceProfile& source) {
++  return GetKeychainItem(source).has_value();
++}
++
++namespace {
++
++// Reads |source|'s keychain item, which blocks and may show a prompt.
++std::vector<SourceEncryptionKey> FetchKeychainKeys(
++    const SourceProfile& source) {
++  std::optional<KeychainItem> item = GetKeychainItem(source);
++  if (!item) {
++    return {};
++  }
++
++  // Like OSCrypt, use a fake keychain with a fixed password in tests.
++  std::unique_ptr<crypto::apple::FakeKeychainV2> fake_keychain;
++  crypto::apple::KeychainV2* keychain =
++      &crypto::apple::KeychainV2::GetInstance();
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          os_crypt::switches::kUseMockKeychain)) {
++    fake_keychain =
++        std::make_unique<crypto::apple::FakeKeychainV2>("test-access-group");
++    keychain = fake_keychain.get();
++  }
++
++  auto password = keychain->FindGenericPassword(item->service, item->account);
++  if (!password.has_value() || password->empty()) {
++    return {};
++  }
++
++  // Chromium derives its cookie key from the password like this, with another
++  // salt and prefix for profiles outside the default user data directory. See
++  // the KeychainKeyProviders in chrome/browser/browser_process_impl.cc.
++  constexpr struct {
++    std::string_view prefix;
++    std::string_view salt;
++  } kDerivations[] = {{"v10", "saltysalt"}, {"v11", "pepper"}};
++  constexpr uint32_t kIterations = 1003;
++
++  std::vector<SourceEncryptionKey> keys;
++  for (const auto& derivation : kDerivations) {
++    SourceEncryptionKey key{
++        .prefix = std::string(derivation.prefix),
++        .algorithm = SourceEncryptionKey::Algorithm::kAes128Cbc,
++        .key = std::vector<uint8_t>(16),
++    };
++    if (!PKCS5_PBKDF2_HMAC_SHA1(
++            reinterpret_cast<const char*>(password->data()), password->size(),
++            reinterpret_cast<const uint8_t*>(derivation.salt.data()),
++            derivation.salt.size(), kIterations, key.key.size(),
++            key.key.data())) {
++      return {};
++    }
++    keys.push_back(std::move(key));
++  }
++  return keys;
++}
++
++}  // namespace
++
++void FetchSourceEncryptionKeys(const SourceProfile& source,
++                               SourceEncryptionKeysCallback callback) {
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(&FetchKeychainKeys, source), std::move(callback));
++}
++
++}  // namespace importer
+--- a/chrome/common/importer/BUILD.gn
++++ b/chrome/common/importer/BUILD.gn
+@@ -17,6 +17,7 @@ mojom("interfaces") {
+     "//components/user_data_importer/mojom",
+     "//mojo/public/mojom/base",
+     "//sandbox/policy/mojom",
++    "//services/network/public/mojom:cookies_mojom",
+     "//url/mojom:url_mojom_gurl",
+   ]
+ 
+--- a/chrome/common/importer/importer_bridge.h
++++ b/chrome/common/importer/importer_bridge.h
+@@ -17,6 +17,10 @@
+ class GURL;
+ struct ImporterAutofillFormDataEntry;
+ 
++namespace net {
++class CanonicalCookie;
++}  // namespace net
++
+ namespace user_data_importer {
+ struct ImportedBookmarkEntry;
+ }  // namespace user_data_importer
+@@ -51,6 +55,8 @@ class ImporterBridge : public base::RefC
+   virtual void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) = 0;
+ 
++  virtual void SetCookies(const std::vector<net::CanonicalCookie>& cookies) = 0;
++
+   // Notifies the coordinator that the import operation has begun.
+   virtual void NotifyStarted() = 0;
+ 
+--- a/chrome/common/importer/profile_import.mojom
++++ b/chrome/common/importer/profile_import.mojom
+@@ -7,6 +7,7 @@ module chrome.mojom;
+ import "components/user_data_importer/mojom/bookmark_html_parser.mojom";
+ import "mojo/public/mojom/base/string16.mojom";
+ import "sandbox/policy/mojom/sandbox.mojom";
++import "services/network/public/mojom/cookie_manager.mojom";
+ import "url/mojom/url.mojom";
+ 
+ [Native]
+@@ -83,6 +84,7 @@ interface ProfileImportObserver {
+   OnAutofillFormDataImportStart(uint32 total_autofill_form_data_entry_count);
+   OnAutofillFormDataImportGroup(
+       array<ImporterAutofillFormDataEntry> autofill_form_data_entry_group);
++  OnCookiesImportGroup(array<network.mojom.CanonicalCookie> cookies_group);
+ };
+ 
+ // This interface is used to control the import process.
+--- a/chrome/common/importer/profile_import_process_param_traits_macros.h
++++ b/chrome/common/importer/profile_import_process_param_traits_macros.h
+@@ -34,6 +34,16 @@ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_
+                               user_data_importer::NONE,
+                               user_data_importer::ALL)
+ 
++IPC_ENUM_TRAITS_MAX_VALUE(
++    user_data_importer::SourceEncryptionKey::Algorithm,
++    user_data_importer::SourceEncryptionKey::Algorithm::kMaxValue)
++
++IPC_STRUCT_TRAITS_BEGIN(user_data_importer::SourceEncryptionKey)
++  IPC_STRUCT_TRAITS_MEMBER(prefix)
++  IPC_STRUCT_TRAITS_MEMBER(algorithm)
++  IPC_STRUCT_TRAITS_MEMBER(key)
++IPC_STRUCT_TRAITS_END()
++
+ IPC_STRUCT_TRAITS_BEGIN(user_data_importer::SourceProfile)
+   IPC_STRUCT_TRAITS_MEMBER(importer_name)
+   IPC_STRUCT_TRAITS_MEMBER(importer_type)
+@@ -41,6 +51,7 @@ IPC_STRUCT_TRAITS_BEGIN(user_data_import
+   IPC_STRUCT_TRAITS_MEMBER(app_path)
+   IPC_STRUCT_TRAITS_MEMBER(services_supported)
+   IPC_STRUCT_TRAITS_MEMBER(locale)
++  IPC_STRUCT_TRAITS_MEMBER(encryption_keys)
+ IPC_STRUCT_TRAITS_END()
+ 
+ IPC_STRUCT_TRAITS_BEGIN(user_data_importer::ImporterURLRow)
+--- a/chrome/utility/importer/chrome_importer.cc
++++ b/chrome/utility/importer/chrome_importer.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "chrome/common/importer/scoped_copy_file.h"
+ #include "chrome/grit/generated_resources.h"
++#include "chrome/utility/importer/cookie_importer.h"
+ #include "components/user_data_importer/content/favicon_reencode.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+@@ -51,6 +52,12 @@ void ChromeImporter::StartImport(
+     bridge_->NotifyItemEnded(user_data_importer::FAVORITES);
+   }
+ 
++  if ((items & user_data_importer::COOKIES) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::COOKIES);
++    ImportChromiumCookies(source_profile, *bridge_, *this);
++    bridge_->NotifyItemEnded(user_data_importer::COOKIES);
++  }
++
+   bridge_->NotifyEnded();
+ }
+ 
+--- /dev/null
++++ b/chrome/utility/importer/cookie_importer.cc
+@@ -0,0 +1,380 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/utility/importer/cookie_importer.h"
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/containers/flat_set.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/strings/cstring_view.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/time/time.h"
++#include "chrome/common/importer/importer_bridge.h"
++#include "chrome/common/importer/scoped_copy_file.h"
++#include "chrome/utility/importer/importer.h"
++#include "chrome/utility/importer/source_decryptor.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "crypto/sha2.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_constants.h"
++#include "net/cookies/cookie_partition_key.h"
++#include "sql/database.h"
++#include "sql/statement.h"
++#include "url/gurl.h"
++#include "url/third_party/mozilla/url_parse.h"
++
++namespace {
++
++// The registrable domain ("example.co.uk") of |host|, which may start with a
++// dot like the domain of a cookie that applies to subdomains.
++std::string GetSite(std::string_view host) {
++  host = base::TrimString(host, ".", base::TRIM_LEADING);
++  std::string site = net::registry_controlled_domains::GetDomainAndRegistry(
++      host, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  return site.empty() ? std::string(host) : site;
++}
++
++// Returns the sites of the pages that |query| lists from the history database
++// at |path|.
++base::flat_set<std::string> ReadVisitedSites(const base::FilePath& path,
++                                             base::cstring_view query) {
++  if (!base::PathExists(path)) {
++    return {};
++  }
++
++  ScopedCopyFile copy(path);
++  if (!copy.copy_success()) {
++    return {};
++  }
++
++  sql::Database db(sql::Database::Tag("History"));
++  if (!db.Open(copy.copied_file_path())) {
++    return {};
++  }
++
++  std::vector<std::string> sites;
++  sql::Statement statement(db.GetUniqueStatement(query));
++  while (statement.Step()) {
++    GURL url(statement.ColumnStringView(0));
++    if (url.SchemeIsHTTPOrHTTPS()) {
++      sites.push_back(GetSite(url.host()));
++    }
++  }
++  return base::flat_set<std::string>(std::move(sites));
++}
++
++// These convert the values of Chromium's cookie database columns, see
++// net/extras/sqlite/sqlite_persistent_cookie_store.cc.
++
++net::CookiePriority ChromiumPriority(int value) {
++  switch (value) {
++    case 0:
++      return net::COOKIE_PRIORITY_LOW;
++    case 2:
++      return net::COOKIE_PRIORITY_HIGH;
++    default:
++      return net::COOKIE_PRIORITY_MEDIUM;
++  }
++}
++
++net::CookieSameSite ChromiumSameSite(int value) {
++  switch (value) {
++    case 0:
++      return net::CookieSameSite::NO_RESTRICTION;
++    case 1:
++      return net::CookieSameSite::LAX_MODE;
++    case 2:
++      return net::CookieSameSite::STRICT_MODE;
++    default:
++      return net::CookieSameSite::UNSPECIFIED;
++  }
++}
++
++net::CookieSourceScheme ChromiumSourceScheme(int value) {
++  switch (value) {
++    case 1:
++      return net::CookieSourceScheme::kNonSecure;
++    case 2:
++      return net::CookieSourceScheme::kSecure;
++    default:
++      return net::CookieSourceScheme::kUnset;
++  }
++}
++
++net::CookieSourceType ChromiumSourceType(int value) {
++  switch (value) {
++    case 1:
++      return net::CookieSourceType::kHTTP;
++    case 2:
++      return net::CookieSourceType::kScript;
++    default:
++      return net::CookieSourceType::kOther;
++  }
++}
++
++// Firefox uses 0 for SameSite=None and, since cookie schema 15, 256 for a
++// missing attribute. Older versions used 0 for both, so only trust 0 for
++// secure cookies, which are the only ones Chromium accepts SameSite=None on.
++net::CookieSameSite FirefoxSameSite(int value, bool secure) {
++  switch (value) {
++    case 0:
++      return secure ? net::CookieSameSite::NO_RESTRICTION
++                    : net::CookieSameSite::UNSPECIFIED;
++    case 1:
++      return net::CookieSameSite::LAX_MODE;
++    case 2:
++      return net::CookieSameSite::STRICT_MODE;
++    default:
++      return net::CookieSameSite::UNSPECIFIED;
++  }
++}
++
++// Firefox records every scheme that set or read a cookie.
++net::CookieSourceScheme FirefoxSourceScheme(int scheme_map) {
++  constexpr int kHttp = 1 << 0;
++  constexpr int kHttps = 1 << 1;
++  switch (scheme_map & (kHttp | kHttps)) {
++    case kHttp:
++      return net::CookieSourceScheme::kNonSecure;
++    case kHttps:
++      return net::CookieSourceScheme::kSecure;
++    default:
++      return net::CookieSourceScheme::kUnset;
++  }
++}
++
++base::Time FirefoxMicroseconds(int64_t value) {
++  return base::Time::UnixEpoch() + base::Microseconds(value);
++}
++
++}  // namespace
++
++void ImportChromiumCookies(const user_data_importer::SourceProfile& source,
++                           ImporterBridge& bridge,
++                           const Importer& importer) {
++  base::flat_set<std::string> visited_sites =
++      ReadVisitedSites(source.source_path.AppendASCII("History"),
++                       "SELECT url FROM urls WHERE hidden = 0");
++  if (visited_sites.empty()) {
++    return;
++  }
++
++  // Newer versions keep cookies in Network/, older ones next to History.
++  base::FilePath path =
++      source.source_path.AppendASCII("Network").AppendASCII("Cookies");
++  if (!base::PathExists(path)) {
++    path = source.source_path.AppendASCII("Cookies");
++    if (!base::PathExists(path)) {
++      return;
++    }
++  }
++
++  ScopedCopyFile copy(path);
++  if (!copy.copy_success()) {
++    return;
++  }
++
++  sql::Database db(sql::Database::Tag("Cookie"));
++  if (!db.Open(copy.copied_file_path())) {
++    return;
++  }
++
++  // Since version 24, values start with a hash of the cookie's domain.
++  bool has_domain_hash = false;
++  {
++    sql::Statement version(
++        db.GetUniqueStatement("SELECT value FROM meta WHERE key = 'version'"));
++    has_domain_hash = version.Step() && version.ColumnInt(0) >= 24;
++  }
++
++  // Columns that older Chromium versions don't have yet, and the values the
++  // cookie store assumes when they're missing.
++  static constexpr std::pair<base::cstring_view, base::cstring_view>
++      kOptionalColumns[] = {
++          {"top_frame_site_key", "''"}, {"has_cross_site_ancestor", "0"},
++          {"source_scheme", "0"},       {"source_port", "-1"},
++          {"last_update_utc", "0"},     {"source_type", "0"},
++      };
++  std::string query =
++      "SELECT host_key, name, value, encrypted_value, path, creation_utc, "
++      "expires_utc, last_access_utc, is_secure, is_httponly, is_persistent, "
++      "priority, samesite";
++  for (const auto& [column, fallback] : kOptionalColumns) {
++    base::StrAppend(
++        &query,
++        {", ", db.DoesColumnExist("cookies", column) ? column : fallback});
++  }
++  query += " FROM cookies";
++  sql::Statement statement(db.GetUniqueStatement(query));
++
++  const base::Time now = base::Time::Now();
++  std::vector<net::CanonicalCookie> cookies;
++  while (statement.Step() && !importer.cancelled()) {
++    std::string domain = statement.ColumnString(0);
++    const bool persistent = statement.ColumnBool(10);
++    const base::Time expiry = statement.ColumnTime(6);
++    if (persistent && expiry <= now) {
++      continue;
++    }
++
++    auto partition_key = net::CookiePartitionKey::FromStorage(
++        statement.ColumnString(13), statement.ColumnBool(14));
++    if (!partition_key.has_value()) {
++      continue;
++    }
++
++    // A partitioned cookie belongs to the site the user visited, rather than
++    // to the embedded site that set it.
++    const std::string site =
++        partition_key.value()
++            ? GetSite(partition_key.value()->site().GetURL().host())
++            : GetSite(domain);
++    if (!visited_sites.contains(site)) {
++      continue;
++    }
++
++    std::string value = statement.ColumnString(2);
++    const std::string encrypted = statement.ColumnBlobAsString(3);
++    if (!encrypted.empty()) {
++      std::optional<std::string> decrypted =
++          DecryptSourceValue(encrypted, source.encryption_keys);
++      if (!decrypted) {
++        continue;
++      }
++      value = std::move(*decrypted);
++
++      if (has_domain_hash) {
++        const std::string hash = crypto::SHA256HashString(domain);
++        if (!value.starts_with(hash)) {
++          continue;
++        }
++        value.erase(0, hash.size());
++      }
++    }
++
++    std::unique_ptr<net::CanonicalCookie> cookie =
++        net::CanonicalCookie::FromStorage(
++            /*name=*/statement.ColumnString(1), std::move(value),
++            std::move(domain), /*path=*/statement.ColumnString(4),
++            /*creation=*/statement.ColumnTime(5),
++            /*expiration=*/persistent ? expiry : base::Time(),
++            /*last_access=*/statement.ColumnTime(7),
++            /*last_update=*/statement.ColumnTime(17),
++            /*secure=*/statement.ColumnBool(8),
++            /*httponly=*/statement.ColumnBool(9),
++            ChromiumSameSite(statement.ColumnInt(12)),
++            ChromiumPriority(statement.ColumnInt(11)),
++            std::move(partition_key.value()),
++            ChromiumSourceScheme(statement.ColumnInt(15)),
++            /*source_port=*/statement.ColumnInt(16),
++            ChromiumSourceType(statement.ColumnInt(18)),
++            net::CanonicalCookieFromStorageCallSite::
++                kSqlitePersistentCookieStore);
++    if (cookie) {
++      cookies.push_back(std::move(*cookie));
++    }
++  }
++
++  if (!cookies.empty() && !importer.cancelled()) {
++    bridge.SetCookies(cookies);
++  }
++}
++
++void ImportFirefoxCookies(const base::FilePath& profile_dir,
++                          ImporterBridge& bridge,
++                          const Importer& importer) {
++  base::flat_set<std::string> visited_sites =
++      ReadVisitedSites(profile_dir.AppendASCII("places.sqlite"),
++                       "SELECT url FROM moz_places WHERE hidden = 0");
++  if (visited_sites.empty()) {
++    return;
++  }
++
++  const base::FilePath path = profile_dir.AppendASCII("cookies.sqlite");
++  if (!base::PathExists(path)) {
++    return;
++  }
++
++  ScopedCopyFile copy(path);
++  if (!copy.copy_success()) {
++    return;
++  }
++
++  sql::Database db(sql::Database::Tag("Cookie"));
++  if (!db.Open(copy.copied_file_path())) {
++    return;
++  }
++
++  // Cookie schema 16 (Firefox 142) stores expiry in milliseconds, not seconds.
++  bool expiry_in_milliseconds = false;
++  {
++    sql::Statement version(db.GetUniqueStatement("PRAGMA user_version"));
++    expiry_in_milliseconds = version.Step() && version.ColumnInt(0) >= 16;
++  }
++
++  const std::string query = base::StrCat({
++      "SELECT host, name, value, path, expiry, lastAccessed, creationTime, "
++      "isSecure, isHttpOnly, sameSite, originAttributes, ",
++      db.DoesColumnExist("moz_cookies", "schemeMap") ? "schemeMap" : "0",
++      " FROM moz_cookies",
++  });
++  sql::Statement statement(db.GetUniqueStatement(query));
++
++  const base::Time now = base::Time::Now();
++  std::vector<net::CanonicalCookie> cookies;
++  while (statement.Step() && !importer.cancelled()) {
++    // Skip cookies from containers and private windows, and third-party
++    // cookies that Firefox keeps partitioned by the site they were set on.
++    if (!statement.ColumnStringView(10).empty()) {
++      continue;
++    }
++
++    std::string domain = statement.ColumnString(0);
++    if (!visited_sites.contains(GetSite(domain))) {
++      continue;
++    }
++
++    const int64_t raw_expiry = statement.ColumnInt64(4);
++    const base::Time expiry =
++        expiry_in_milliseconds
++            ? base::Time::FromMillisecondsSinceUnixEpoch(raw_expiry)
++            : base::Time::FromSecondsSinceUnixEpoch(raw_expiry);
++    if (expiry <= now) {
++      continue;
++    }
++
++    const bool secure = statement.ColumnBool(7);
++    const base::Time creation = FirefoxMicroseconds(statement.ColumnInt64(6));
++    std::unique_ptr<net::CanonicalCookie> cookie =
++        net::CanonicalCookie::FromStorage(
++            /*name=*/statement.ColumnString(1),
++            /*value=*/statement.ColumnString(2), std::move(domain),
++            /*path=*/statement.ColumnString(3), creation, expiry,
++            /*last_access=*/FirefoxMicroseconds(statement.ColumnInt64(5)),
++            /*last_update=*/creation, secure,
++            /*httponly=*/statement.ColumnBool(8),
++            FirefoxSameSite(statement.ColumnInt(9), secure),
++            net::COOKIE_PRIORITY_DEFAULT, /*partition_key=*/std::nullopt,
++            FirefoxSourceScheme(statement.ColumnInt(11)), url::PORT_UNSPECIFIED,
++            net::CookieSourceType::kOther,
++            net::CanonicalCookieFromStorageCallSite::
++                kSqlitePersistentCookieStore);
++    if (cookie) {
++      cookies.push_back(std::move(*cookie));
++    }
++  }
++
++  if (!cookies.empty() && !importer.cancelled()) {
++    bridge.SetCookies(cookies);
++  }
++}
+--- /dev/null
++++ b/chrome/utility/importer/cookie_importer.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_UTILITY_IMPORTER_COOKIE_IMPORTER_H_
++#define CHROME_UTILITY_IMPORTER_COOKIE_IMPORTER_H_
++
++class Importer;
++class ImporterBridge;
++
++namespace base {
++class FilePath;
++}  // namespace base
++
++namespace user_data_importer {
++struct SourceProfile;
++}  // namespace user_data_importer
++
++// Both import only the cookies of sites in the source's history, so that the
++// user stays signed in to the sites they use without bringing over every
++// tracker that ever set a cookie.
++
++// Imports the cookies of |source|, a Chromium-based browser, decrypting them
++// with |source.encryption_keys|.
++void ImportChromiumCookies(const user_data_importer::SourceProfile& source,
++                           ImporterBridge& bridge,
++                           const Importer& importer);
++
++// Imports the cookies of the Firefox profile in |profile_dir|.
++void ImportFirefoxCookies(const base::FilePath& profile_dir,
++                          ImporterBridge& bridge,
++                          const Importer& importer);
++
++#endif  // CHROME_UTILITY_IMPORTER_COOKIE_IMPORTER_H_
+--- a/chrome/utility/importer/external_process_importer_bridge.cc
++++ b/chrome/utility/importer/external_process_importer_bridge.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/common/importer/importer_autofill_form_data_entry.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
++#include "net/cookies/canonical_cookie.h"
+ 
+ namespace {
+ 
+@@ -27,6 +28,7 @@ const int kNumBookmarksToSend = 100;
+ const int kNumHistoryRowsToSend = 100;
+ const int kNumFaviconsToSend = 100;
+ const int kNumAutofillFormDataToSend = 100;
++const size_t kNumCookiesToSend = 100;
+ 
+ } // namespace
+ 
+@@ -135,6 +137,16 @@ void ExternalProcessImporterBridge::SetA
+   DCHECK_EQ(0, autofill_form_data_entries_left);
+ }
+ 
++void ExternalProcessImporterBridge::SetCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  base::span<const net::CanonicalCookie> remaining(cookies);
++  while (!remaining.empty()) {
++    auto group =
++        remaining.take_first(std::min(remaining.size(), kNumCookiesToSend));
++    observer_->OnCookiesImportGroup({group.begin(), group.end()});
++  }
++}
++
+ void ExternalProcessImporterBridge::NotifyStarted() {
+   observer_->OnImportStart();
+ }
+--- a/chrome/utility/importer/external_process_importer_bridge.h
++++ b/chrome/utility/importer/external_process_importer_bridge.h
+@@ -65,6 +65,8 @@ class ExternalProcessImporterBridge : pu
+   void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) override;
+ 
++  void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/chrome/utility/importer/firefox_importer.cc
++++ b/chrome/utility/importer/firefox_importer.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/common/importer/importer_autofill_form_data_entry.h"
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "chrome/grit/generated_resources.h"
++#include "chrome/utility/importer/cookie_importer.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+ #include "components/user_data_importer/common/importer_url_row.h"
+@@ -168,6 +169,11 @@ void FirefoxImporter::ImportRemainingIte
+     ImportAutofillFormData();
+     bridge_->NotifyItemEnded(user_data_importer::AUTOFILL_FORM_DATA);
+   }
++  if ((items_ & user_data_importer::COOKIES) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::COOKIES);
++    ImportFirefoxCookies(source_path_, *bridge_, *this);
++    bridge_->NotifyItemEnded(user_data_importer::COOKIES);
++  }
+ 
+   bridge_->NotifyEnded();
+ }
+--- a/components/user_data_importer/common/importer_data_types.h
++++ b/components/user_data_importer/common/importer_data_types.h
+@@ -24,7 +24,7 @@ enum ImportItem {
+   NONE = 0,
+   HISTORY = 1 << 0,
+   FAVORITES = 1 << 1,
+-  COOKIES = 1 << 2,  // Not supported yet.
++  COOKIES = 1 << 2,
+   PASSWORDS = 1 << 3,
+   SEARCH_ENGINES = 1 << 4,
+   HOME_PAGE = 1 << 5,
+@@ -33,6 +33,20 @@ enum ImportItem {
+   ALL = (1 << 8) - 1  // All the bits should be 1, hence the -1.
+ };
+ 
++// A key that a Chromium-based browser encrypts its profile data with. Values
++// encrypted with it start with |prefix|, such as "v10".
++struct SourceEncryptionKey {
++  enum class Algorithm {
++    kAes128Cbc,
++    kAes256Gcm,
++    kMaxValue = kAes256Gcm,
++  };
++
++  std::string prefix;
++  Algorithm algorithm;
++  std::vector<uint8_t> key;
++};
++
+ // Information about a profile needed by an importer to do import work.
+ struct SourceProfile {
+   SourceProfile();
+@@ -48,6 +62,9 @@ struct SourceProfile {
+   // thread on the browser process. This is only used by the Firefox importer.
+   std::string locale;
+   std::u16string profile;
++  // Keys for decrypting a Chromium-based source's cookies. The browser process
++  // fills them in just before it starts the import.
++  std::vector<SourceEncryptionKey> encryption_keys;
+ };
+ 
+ // Contains information needed for importing search engine urls.
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -1242,6 +1242,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kImportDialogExtensions] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kImportDialogCookies] =
++      settings_api::PrefType::kBoolean;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   // Supervised Users.  This setting is queried in our Tast tests (b/241943380).
+--- a/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
+@@ -20,6 +20,7 @@ export interface BrowserProfile {
+   search: boolean;
+   autofillFormData: boolean;
+   extensions: boolean;
++  cookies: boolean;
+ }
+ 
+ /**
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
+@@ -75,6 +75,11 @@ export function getHtml(this: SettingsIm
+                 pref-key="import_dialog_extensions"
+                 label="$i18n{importExtensions}" no-set-pref>
+             </settings-checkbox>
++            <settings-checkbox id="importDialogCookies"
++                ?hidden="${!this.selected_.cookies}"
++                pref-key="import_dialog_cookies"
++                label="$i18n{importCookies}" no-set-pref>
++            </settings-checkbox>
+           </div>
+         </div>
+       </div>
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.ts
+@@ -79,6 +79,7 @@ export class SettingsImportDataDialogEle
+     search: false,
+     autofillFormData: false,
+     extensions: false,
++    cookies: false,
+   };
+   protected accessor noImportDataTypeSelected_: boolean = false;
+   protected accessor importStatus_: ImportDataStatus = ImportDataStatus.INITIAL;
+--- a/chrome/browser/ui/webui/settings/import_data_handler.cc
++++ b/chrome/browser/ui/webui/settings/import_data_handler.cc
+@@ -158,6 +158,10 @@ void ImportDataHandler::HandleImportData
+   if (*type_dict.FindBool(prefs::kImportDialogExtensions)) {
+     selected_items |= user_data_importer::EXTENSIONS;
+   }
++  // Callers other than the settings dialog may not know about cookies yet.
++  if (type_dict.FindBool(prefs::kImportDialogCookies).value_or(false)) {
++    selected_items |= user_data_importer::COOKIES;
++  }
+ 
+   const user_data_importer::SourceProfile& source_profile =
+       importer_list_->GetSourceProfileAt(browser_index);
+@@ -241,6 +245,8 @@ void ImportDataHandler::SendBrowserProfi
+         (browser_services & user_data_importer::AUTOFILL_FORM_DATA) != 0);
+     browser_profile.Set("extensions",
+                         (browser_services & user_data_importer::EXTENSIONS) != 0);
++    browser_profile.Set("cookies",
++                        (browser_services & user_data_importer::COOKIES) != 0);
+ 
+     browser_profiles.Append(std::move(browser_profile));
+   }
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1272,6 +1272,7 @@ void AddImportDataStrings(content::WebUI
+       {"importPasswords", IDS_SETTINGS_IMPORT_PASSWORDS_CHECKBOX},
+       // abusing some strings here so _we_ don't have to localize them
+       {"importExtensions", IDS_EXTENSIONS_TOOLBAR_TITLE},
++      {"importCookies", IDS_COOKIES_COOKIES},
+       {"importSearch", IDS_SETTINGS_IMPORT_SEARCH_ENGINES_CHECKBOX},
+       {"importAutofillFormData",
+        IDS_SETTINGS_IMPORT_AUTOFILL_FORM_DATA_CHECKBOX},
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -257,6 +257,8 @@ void SettingsUI::RegisterProfilePrefs(
+   registry->RegisterBooleanPref(prefs::kImportDialogSavedPasswords, true);
+   registry->RegisterBooleanPref(prefs::kImportDialogSearchEngine, true);
+   registry->RegisterBooleanPref(prefs::kImportDialogExtensions, true);
++  // Copying sign-ins over is opt-in.
++  registry->RegisterBooleanPref(prefs::kImportDialogCookies, false);
+   registry->RegisterDictionaryPref(prefs::kDeviceTabVisibilityHiddenSessions);
+ }
+ 
+--- /dev/null
++++ b/chrome/browser/importer/source_encryption_keys_linux.cc
+@@ -0,0 +1,433 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/importer/source_encryption_keys.h"
++
++#include <map>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "base/environment.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/weak_ptr.h"
++#include "base/nix/xdg_util.h"
++#include "base/sequence_checker.h"
++#include "chrome/common/importer/chrome_importer_utils.h"
++#include "chrome/grit/branded_strings.h"
++#include "components/dbus/thread_linux/dbus_thread_linux.h"
++#include "components/dbus/utils/call_method.h"
++#include "components/dbus/utils/check_for_service_and_start.h"
++#include "components/dbus/utils/connect_to_signal.h"
++#include "components/dbus/utils/variant.h"
++#include "dbus/bus.h"
++#include "dbus/object_path.h"
++#include "dbus/object_proxy.h"
++#include "third_party/boringssl/src/include/openssl/evp.h"
++#include "ui/base/l10n/l10n_util.h"
++
++namespace importer {
++
++namespace {
++
++using user_data_importer::SourceEncryptionKey;
++using user_data_importer::SourceProfile;
++
++constexpr char kSecretServiceName[] = "org.freedesktop.secrets";
++constexpr char kSecretServicePath[] = "/org/freedesktop/secrets";
++constexpr char kSecretServiceInterface[] = "org.freedesktop.Secret.Service";
++constexpr char kSecretSessionInterface[] = "org.freedesktop.Secret.Session";
++constexpr char kSecretPromptInterface[] = "org.freedesktop.Secret.Prompt";
++constexpr char kKWalletInterface[] = "org.kde.KWallet";
++
++// Where a browser keeps the password that its "v11" cookie key is derived
++// from: a Secret Service item, or a KWallet entry.
++struct KeyringItem {
++  const char* app_name;  // The Secret Service item's "application" attribute.
++  const char* kwallet_folder;
++  const char* kwallet_key;
++};
++
++// The names that each browser's Linux build uses. Vivaldi shares Chrome's
++// item, and Edge, Opera and Yandex share Chromium's.
++std::optional<KeyringItem> GetKeyringItem(const SourceProfile& source) {
++  static constexpr KeyringItem kChrome{"chrome", "Chrome Keys",
++                                       "Chrome Safe Storage"};
++  static constexpr KeyringItem kChromium{"chromium", "Chromium Keys",
++                                         "Chromium Safe Storage"};
++  static constexpr KeyringItem kBrave{"brave", "Brave Keys",
++                                      "Brave Safe Storage"};
++  switch (source.importer_type) {
++    case user_data_importer::TYPE_CHROME:
++      return GetChromiumUserDataFolder().IsParent(source.source_path)
++                 ? kChromium
++                 : kChrome;
++    case user_data_importer::TYPE_VIVALDI:
++      return kChrome;
++    case user_data_importer::TYPE_BRAVE:
++      return kBrave;
++    case user_data_importer::TYPE_EDGE_CHROMIUM:
++    case user_data_importer::TYPE_OPERA:
++    case user_data_importer::TYPE_YANDEX:
++      return kChromium;
++    default:
++      return std::nullopt;
++  }
++}
++
++std::optional<SourceEncryptionKey> DeriveKey(std::string prefix,
++                                             std::string_view password) {
++  constexpr std::string_view kSalt = "saltysalt";
++  SourceEncryptionKey key{
++      .prefix = std::move(prefix),
++      .algorithm = SourceEncryptionKey::Algorithm::kAes128Cbc,
++      .key = std::vector<uint8_t>(16),
++  };
++  if (!PKCS5_PBKDF2_HMAC_SHA1(
++          password.data(), password.size(),
++          reinterpret_cast<const uint8_t*>(kSalt.data()), kSalt.size(),
++          /*iterations=*/1, key.key.size(), key.key.data())) {
++    return std::nullopt;
++  }
++  return key;
++}
++
++// Reads a browser's password from the Secret Service or KWallet, whichever
++// the desktop uses, as FreedesktopSecretKeyProvider does. Unlike it, this
++// never creates the password when it's missing, since it isn't Helium's.
++class KeyringReader : public base::RefCounted<KeyringReader> {
++ public:
++  using Callback = base::OnceCallback<void(std::optional<std::string>)>;
++
++  static void Read(const KeyringItem& item, Callback callback) {
++    base::MakeRefCounted<KeyringReader>(item, std::move(callback))->Start();
++  }
++
++  KeyringReader(const KeyringItem& item, Callback callback)
++      : item_(item),
++        callback_(std::move(callback)),
++        bus_(dbus_thread_linux::GetSharedSessionBus()),
++        app_id_(l10n_util::GetStringUTF8(IDS_PRODUCT_NAME)) {}
++
++  KeyringReader(const KeyringReader&) = delete;
++  KeyringReader& operator=(const KeyringReader&) = delete;
++
++ private:
++  friend class base::RefCounted<KeyringReader>;
++
++  ~KeyringReader() { Finish(std::nullopt); }
++
++  void Start() {
++    auto env = base::Environment::Create();
++    switch (base::nix::GetDesktopEnvironment(env.get())) {
++      case base::nix::DESKTOP_ENVIRONMENT_KDE3:
++      case base::nix::DESKTOP_ENVIRONMENT_KDE4:
++        ReadKWallet("org.kde.kwalletd", "/modules/kwalletd");
++        break;
++      case base::nix::DESKTOP_ENVIRONMENT_KDE5:
++        ReadKWallet("org.kde.kwalletd5", "/modules/kwalletd5");
++        break;
++      case base::nix::DESKTOP_ENVIRONMENT_KDE6:
++        ReadKWallet("org.kde.kwalletd6", "/modules/kwalletd6");
++        break;
++      default:
++        ReadSecretService();
++        break;
++    }
++  }
++
++  void Finish(std::optional<std::string> password) {
++    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++    if (session_proxy_) {
++      dbus_utils::CallMethod<"", "">(session_proxy_, kSecretSessionInterface,
++                                     "Close", base::DoNothing());
++      session_proxy_ = nullptr;
++    }
++    if (callback_) {
++      std::move(callback_).Run(std::move(password));
++    }
++    // Let go of the reference taken while waiting for a signal, which may
++    // destroy |this| once the function returns.
++    scoped_refptr<KeyringReader> keep_alive = std::move(keep_alive_);
++  }
++
++  // Secret Service: open a session, find the browser's item, unlock it if
++  // needed (which may show a prompt) and read its secret.
++
++  dbus::ObjectProxy* service_proxy() {
++    return bus_->GetObjectProxy(kSecretServiceName,
++                                dbus::ObjectPath(kSecretServicePath));
++  }
++
++  void ReadSecretService() {
++    dbus_utils::CheckForServiceAndStart(
++        bus_, kSecretServiceName,
++        base::BindOnce(&KeyringReader::OnSecretServiceStarted, this));
++  }
++
++  void OnSecretServiceStarted(std::optional<bool> started) {
++    if (!started.value_or(false)) {
++      Finish(std::nullopt);
++      return;
++    }
++    dbus_utils::CallMethod<"sv", "vo">(
++        service_proxy(), kSecretServiceInterface, "OpenSession",
++        base::BindOnce(&KeyringReader::OnOpenSession, this), "plain",
++        dbus_utils::Variant::Wrap<"s">(""));
++  }
++
++  void OnOpenSession(dbus_utils::CallMethodResultSig<"vo"> reply) {
++    if (!reply.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    session_proxy_ =
++        bus_->GetObjectProxy(kSecretServiceName, std::get<1>(reply.value()));
++    std::map<std::string, std::string> attributes{
++        {"application", item_.app_name}};
++    dbus_utils::CallMethod<"a{ss}", "aoao">(
++        service_proxy(), kSecretServiceInterface, "SearchItems",
++        base::BindOnce(&KeyringReader::OnSearchItems, this), attributes);
++  }
++
++  void OnSearchItems(dbus_utils::CallMethodResultSig<"aoao"> reply) {
++    if (!reply.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    const auto& [unlocked, locked] = reply.value();
++    if (!unlocked.empty()) {
++      GetSecret(unlocked.front());
++    } else if (!locked.empty()) {
++      item_path_ = locked.front();
++      dbus_utils::CallMethod<"ao", "aoo">(
++          service_proxy(), kSecretServiceInterface, "Unlock",
++          base::BindOnce(&KeyringReader::OnUnlock, this),
++          std::vector<dbus::ObjectPath>{item_path_});
++    } else {
++      Finish(std::nullopt);
++    }
++  }
++
++  void OnUnlock(dbus_utils::CallMethodResultSig<"aoo"> reply) {
++    if (!reply.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    const auto& [unlocked, prompt] = reply.value();
++    if (prompt.value() == "/") {
++      if (unlocked.empty()) {
++        Finish(std::nullopt);
++      } else {
++        GetSecret(item_path_);
++      }
++      return;
++    }
++
++    // Nothing else holds a reference while the prompt is up.
++    keep_alive_ = this;
++    auto* prompt_proxy = bus_->GetObjectProxy(kSecretServiceName, prompt);
++    dbus_utils::ConnectToSignal<"bv">(
++        prompt_proxy, kSecretPromptInterface, "Completed",
++        base::BindRepeating(&KeyringReader::OnPromptCompleted,
++                            weak_factory_.GetWeakPtr()),
++        base::BindOnce(&KeyringReader::OnSignalConnected, this));
++    dbus_utils::CallMethod<"s", "">(
++        prompt_proxy, kSecretPromptInterface, "Prompt",
++        base::BindOnce(&KeyringReader::OnPromptShown, this), "");
++  }
++
++  void OnPromptShown(dbus_utils::CallMethodResultSig<""> reply) {
++    if (!reply.has_value()) {
++      Finish(std::nullopt);
++    }
++  }
++
++  void OnPromptCompleted(dbus_utils::ConnectToSignalResultSig<"bv"> result) {
++    if (!result.has_value() || std::get<0>(result.value())) {
++      // The user dismissed the prompt.
++      Finish(std::nullopt);
++      return;
++    }
++    GetSecret(item_path_);
++  }
++
++  void GetSecret(const dbus::ObjectPath& item) {
++    dbus_utils::CallMethod<"aoo", "a{o(oayays)}">(
++        service_proxy(), kSecretServiceInterface, "GetSecrets",
++        base::BindOnce(&KeyringReader::OnGetSecrets, this, item),
++        std::vector<dbus::ObjectPath>{item}, session_proxy_->object_path());
++  }
++
++  void OnGetSecrets(dbus::ObjectPath item,
++                    dbus_utils::CallMethodResultSig<"a{o(oayays)}"> reply) {
++    if (!reply.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    const auto& secrets = std::get<0>(reply.value());
++    auto it = secrets.find(item);
++    if (it == secrets.end()) {
++      Finish(std::nullopt);
++      return;
++    }
++    const auto& value = std::get<2>(it->second);
++    Finish(value.empty()
++               ? std::nullopt
++               : std::make_optional<std::string>(value.begin(), value.end()));
++  }
++
++  // KWallet: open the network wallet (which may show a prompt) and read the
++  // browser's entry.
++
++  void ReadKWallet(const char* service, const char* path) {
++    kwallet_proxy_ = bus_->GetObjectProxy(service, dbus::ObjectPath(path));
++    dbus_utils::CheckForServiceAndStart(
++        bus_, service, base::BindOnce(&KeyringReader::OnKWalletStarted, this));
++  }
++
++  void OnKWalletStarted(std::optional<bool> started) {
++    if (!started.value_or(false)) {
++      Finish(std::nullopt);
++      return;
++    }
++    dbus_utils::CallMethod<"", "b">(
++        kwallet_proxy_, kKWalletInterface, "isEnabled",
++        base::BindOnce(&KeyringReader::OnKWalletIsEnabled, this));
++  }
++
++  void OnKWalletIsEnabled(dbus_utils::CallMethodResultSig<"b"> enabled) {
++    if (!enabled.has_value() || !std::get<0>(enabled.value())) {
++      Finish(std::nullopt);
++      return;
++    }
++    dbus_utils::CallMethod<"", "s">(
++        kwallet_proxy_, kKWalletInterface, "networkWallet",
++        base::BindOnce(&KeyringReader::OnKWalletNetworkWallet, this));
++  }
++
++  void OnKWalletNetworkWallet(dbus_utils::CallMethodResultSig<"s"> wallet) {
++    if (!wallet.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    // Nothing else holds a reference while KWallet opens the wallet, which
++    // may show a prompt.
++    keep_alive_ = this;
++    dbus_utils::ConnectToSignal<"ii">(
++        kwallet_proxy_, kKWalletInterface, "walletAsyncOpened",
++        base::BindRepeating(&KeyringReader::OnKWalletOpened,
++                            weak_factory_.GetWeakPtr()),
++        base::BindOnce(&KeyringReader::OnSignalConnected, this));
++    // Let KWallet close the wallet again when Helium exits.
++    constexpr bool kHandleSession = true;
++    dbus_utils::CallMethod<"sxsb", "i">(
++        kwallet_proxy_, kKWalletInterface, "openAsync",
++        base::BindOnce(&KeyringReader::OnKWalletOpenAsync, this),
++        std::get<0>(wallet.value()), int64_t{0}, app_id_, kHandleSession);
++  }
++
++  void OnKWalletOpenAsync(dbus_utils::CallMethodResultSig<"i"> transaction) {
++    if (!transaction.has_value()) {
++      Finish(std::nullopt);
++      return;
++    }
++    kwallet_transaction_ = std::get<0>(transaction.value());
++  }
++
++  void OnKWalletOpened(dbus_utils::ConnectToSignalResultSig<"ii"> result) {
++    if (!kwallet_transaction_ || !result.has_value()) {
++      return;
++    }
++    const auto& [transaction, handle] = result.value();
++    if (transaction != *kwallet_transaction_) {
++      return;
++    }
++    kwallet_transaction_.reset();
++    if (handle < 0) {
++      Finish(std::nullopt);
++      return;
++    }
++    dbus_utils::CallMethod<"isss", "s">(
++        kwallet_proxy_, kKWalletInterface, "readPassword",
++        base::BindOnce(&KeyringReader::OnKWalletReadPassword, this), handle,
++        item_.kwallet_folder, item_.kwallet_key, app_id_);
++  }
++
++  void OnKWalletReadPassword(dbus_utils::CallMethodResultSig<"s"> password) {
++    if (!password.has_value() || std::get<0>(password.value()).empty()) {
++      Finish(std::nullopt);
++      return;
++    }
++    Finish(std::get<0>(password.value()));
++  }
++
++  void OnSignalConnected(const std::string& interface_name,
++                         const std::string& signal_name,
++                         bool connected) {
++    if (!connected) {
++      Finish(std::nullopt);
++    }
++  }
++
++  const KeyringItem item_;
++  Callback callback_;
++  scoped_refptr<dbus::Bus> bus_;
++  const std::string app_id_;
++
++  raw_ptr<dbus::ObjectProxy> session_proxy_ = nullptr;
++  dbus::ObjectPath item_path_;
++  raw_ptr<dbus::ObjectProxy> kwallet_proxy_ = nullptr;
++  std::optional<int32_t> kwallet_transaction_;
++  scoped_refptr<KeyringReader> keep_alive_;
++
++  SEQUENCE_CHECKER(sequence_checker_);
++  base::WeakPtrFactory<KeyringReader> weak_factory_{this};
++};
++
++void OnKeyringPassword(std::vector<SourceEncryptionKey> keys,
++                       SourceEncryptionKeysCallback callback,
++                       std::optional<std::string> password) {
++  if (password) {
++    if (std::optional<SourceEncryptionKey> key = DeriveKey("v11", *password)) {
++      keys.push_back(std::move(*key));
++    }
++  }
++  std::move(callback).Run(std::move(keys));
++}
++
++}  // namespace
++
++bool CanFetchSourceEncryptionKeys(const SourceProfile& source) {
++  // Whale encrypts its cookies with a scheme of its own ("w12").
++  return IsChromiumBasedSource(source) &&
++         source.importer_type != user_data_importer::TYPE_WHALE;
++}
++
++void FetchSourceEncryptionKeys(const SourceProfile& source,
++                               SourceEncryptionKeysCallback callback) {
++  // Without a keyring, Chromium derives its "v10" key from a fixed password,
++  // see components/os_crypt/async/browser/posix_key_provider.cc.
++  std::vector<SourceEncryptionKey> keys;
++  if (std::optional<SourceEncryptionKey> key = DeriveKey("v10", "peanuts")) {
++    keys.push_back(std::move(*key));
++  }
++
++  std::optional<KeyringItem> item = GetKeyringItem(source);
++  if (!item) {
++    std::move(callback).Run(std::move(keys));
++    return;
++  }
++  KeyringReader::Read(*item, base::BindOnce(&OnKeyringPassword, std::move(keys),
++                                            std::move(callback)));
++}
++
++}  // namespace importer
+--- /dev/null
++++ b/chrome/browser/importer/source_encryption_keys_win.cc
+@@ -0,0 +1,100 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/importer/source_encryption_keys.h"
++
++#include <windows.h>
++
++#include <wincrypt.h>
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "base/base64.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/json/json_reader.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "base/win/scoped_localalloc.h"
++
++namespace importer {
++
++namespace {
++
++using user_data_importer::SourceEncryptionKey;
++using user_data_importer::SourceProfile;
++
++// Chromium keeps its AES-256 key in Local State, encrypted with DPAPI for the
++// current user. Browsers that use App-Bound Encryption encrypt cookies with
++// another key that only their own elevation service can unwrap, so their
++// "v20" cookies don't match this key and are skipped.
++std::vector<SourceEncryptionKey> FetchDpapiKey(const SourceProfile& source) {
++  std::string local_state;
++  if (!base::ReadFileToString(
++          source.source_path.DirName().AppendASCII("Local State"),
++          &local_state)) {
++    return {};
++  }
++
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(local_state, base::JSON_PARSE_RFC);
++  const std::string* encoded =
++      dict ? dict->FindStringByDottedPath("os_crypt.encrypted_key") : nullptr;
++  if (!encoded) {
++    return {};
++  }
++
++  std::optional<std::vector<uint8_t>> wrapped = base::Base64Decode(*encoded);
++  constexpr std::string_view kDpapiPrefix = "DPAPI";
++  if (!wrapped || !base::as_string_view(*wrapped).starts_with(kDpapiPrefix)) {
++    return {};
++  }
++
++  base::span<uint8_t> ciphertext =
++      base::span(*wrapped).subspan(kDpapiPrefix.size());
++  DATA_BLOB input = {};
++  input.pbData = ciphertext.data();
++  input.cbData = static_cast<DWORD>(ciphertext.size());
++  DATA_BLOB output = {};
++  if (!::CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, 0,
++                            &output)) {
++    return {};
++  }
++  auto local_alloc = base::win::TakeLocalAlloc(output.pbData);
++
++  SourceEncryptionKey key{
++      .prefix = "v10",
++      .algorithm = SourceEncryptionKey::Algorithm::kAes256Gcm,
++      .key = std::vector<uint8_t>(
++          local_alloc.get(), UNSAFE_TODO(local_alloc.get() + output.cbData)),
++  };
++  if (key.key.size() != 32) {
++    return {};
++  }
++
++  std::vector<SourceEncryptionKey> keys;
++  keys.push_back(std::move(key));
++  return keys;
++}
++
++}  // namespace
++
++bool CanFetchSourceEncryptionKeys(const SourceProfile& source) {
++  return IsChromiumBasedSource(source);
++}
++
++void FetchSourceEncryptionKeys(const SourceProfile& source,
++                               SourceEncryptionKeysCallback callback) {
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(&FetchDpapiKey, source), std::move(callback));
++}
++
++}  // namespace importer
+--- /dev/null
++++ b/chrome/utility/importer/source_decryptor.cc
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/utility/importer/source_decryptor.h"
++
++#include <array>
++
++#include "base/containers/span.h"
++#include "base/strings/string_view_util.h"
++#include "crypto/aead.h"
++#include "crypto/aes_cbc.h"
++
++using user_data_importer::SourceEncryptionKey;
++
++std::optional<std::string> DecryptSourceValue(
++    std::string_view encrypted,
++    const std::vector<SourceEncryptionKey>& keys) {
++  for (const SourceEncryptionKey& key : keys) {
++    if (!encrypted.starts_with(key.prefix)) {
++      continue;
++    }
++
++    base::span<const uint8_t> ciphertext =
++        base::as_byte_span(encrypted).subspan(key.prefix.size());
++    std::optional<std::vector<uint8_t>> plaintext;
++    switch (key.algorithm) {
++      case SourceEncryptionKey::Algorithm::kAes128Cbc: {
++        // Chromium uses a fixed IV of 16 spaces with these keys.
++        std::array<uint8_t, crypto::aes_cbc::kBlockSize> iv;
++        iv.fill(' ');
++        plaintext = crypto::aes_cbc::Decrypt(key.key, iv, ciphertext);
++        break;
++      }
++      case SourceEncryptionKey::Algorithm::kAes256Gcm: {
++        // The nonce comes first, then the ciphertext and its tag.
++        const size_t nonce_size =
++            crypto::aead::NonceSizeFor(crypto::aead::AES_256_GCM);
++        if (ciphertext.size() < nonce_size) {
++          return std::nullopt;
++        }
++        auto [nonce, sealed] = ciphertext.split_at(nonce_size);
++        plaintext = crypto::aead::Open(crypto::aead::AES_256_GCM, key.key,
++                                       sealed, nonce, {});
++        break;
++      }
++    }
++
++    if (!plaintext) {
++      return std::nullopt;
++    }
++    return std::string(base::as_string_view(*plaintext));
++  }
++  return std::nullopt;
++}
+--- /dev/null
++++ b/chrome/utility/importer/source_decryptor.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_UTILITY_IMPORTER_SOURCE_DECRYPTOR_H_
++#define CHROME_UTILITY_IMPORTER_SOURCE_DECRYPTOR_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "components/user_data_importer/common/importer_data_types.h"
++
++// Decrypts |encrypted|, which another Chromium-based browser encrypted with
++// OSCrypt, using the key whose prefix it starts with. Returns nullopt if no
++// key matches or the value doesn't decrypt.
++std::optional<std::string> DecryptSourceValue(
++    std::string_view encrypted,
++    const std::vector<user_data_importer::SourceEncryptionKey>& keys);
++
++#endif  // CHROME_UTILITY_IMPORTER_SOURCE_DECRYPTOR_H_
+--- a/chrome/common/importer/mock_importer_bridge.h
++++ b/chrome/common/importer/mock_importer_bridge.h
+@@ -11,6 +11,7 @@
+ #include "chrome/common/importer/importer_autofill_form_data_entry.h"
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "net/cookies/canonical_cookie.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ 
+ class MockImporterBridge : public ImporterBridge {
+@@ -33,6 +34,7 @@ class MockImporterBridge : public Import
+                void(const user_data_importer::ImportedPasswordForm&));
+   MOCK_METHOD1(SetAutofillFormData,
+                void(const std::vector<ImporterAutofillFormDataEntry>&));
++  MOCK_METHOD1(SetCookies, void(const std::vector<net::CanonicalCookie>&));
+   MOCK_METHOD0(NotifyStarted, void());
+   MOCK_METHOD1(NotifyItemStarted, void(user_data_importer::ImportItem));
+   MOCK_METHOD1(NotifyItemEnded, void(user_data_importer::ImportItem));
