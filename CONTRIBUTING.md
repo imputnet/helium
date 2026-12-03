@@ -47,14 +47,21 @@ can be applied there too.
 
 ## Working with patches
 
-Most code changes in this repository are maintained as quilt patches
-applied on top of Chromium.
+Changes to existing Chromium files are maintained as quilt patches
+applied on top of Chromium. Files that Helium adds live in `chromium/`
+instead, at the same path they have in the Chromium source tree.
 
 - Don't edit files in `patches/` directly unless you know exactly what
   you're doing.
 - Make code changes in the Chromium source tree, then refresh the
   affected patch.
 - Keep patch ordering and ownership intact.
+- Edit files in `chromium/` directly. Patches in this repository must not touch
+  them, and new Helium-authored files go to `chromium/`, not into a patch.
+- Files added by ungoogled-chromium patches stay in their patches.
+- Code vendored from brave-core lives in `chromium/brave/`, with Helium's
+  changes applied. Update it with `devutils/import_brave.py`, which merges
+  upstream changes into each file.
 - Follow the existing vendor grouping under `patches/` unless maintainers
   ask for something different.
 
@@ -63,6 +70,7 @@ When working in a platform repository, the usual workflow is:
 1. Load the development environment.
 1. Merge the patch series and push all patches.
 1. Use `quilt` in `build/src` to create or edit a patch.
+1. Run `he mount` after adding or removing files in `chromium/`.
 1. Refresh patches after your changes.
 1. Unmerge the series, verify, commit.
 
@@ -73,7 +81,7 @@ When working in a platform repository, the usual workflow is:
 - Keep changes focused and minimal.
 - Proofread surrounding code before submitting.
 - When adding new Helium-authored files to the Chromium tree, include the Helium
-  copyright header used in other patches.
+  copyright header used in other files in `chromium/`.
 - Refer to existing Helium patches for guidance if necessary.
 
 ## Git style
