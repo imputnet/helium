@@ -10,7 +10,7 @@ from fnmatch import fnmatchcase
 from sys import argv
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] /
+sys.path.insert(0, str(Path(os.path.abspath(__file__)).parents[2] /
                        'ui/webui/resources/tools'))
 import generate_grd
 
