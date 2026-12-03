@@ -74,10 +74,13 @@ def get_relevant_patches(repo_root, platforms_dir):
                 yield file
 
 
-def extract_strings_from_hunk(hunk, clean=False):
+def extract_grit_strings(text, clean=False):
     """
-    Parse a diff hunk and generate (name, desc, meaning, message)
+    Parse grit text and generate (name, desc, meaning, message)
     for added GRD message elements.
+
+    The text is a diff hunk, or a whole file if clean is set.
+    Every message in a whole file counts as added.
 
     What we want:
     - any completely new unit
@@ -91,7 +94,7 @@ def extract_strings_from_hunk(hunk, clean=False):
     meta_acc = ''
     had_any_additive = False
 
-    for line in str(hunk).split('\n'):
+    for line in str(text).split('\n'):
         is_additive = line.startswith('+') or clean
         is_subtractive = line.startswith('-')
         line = line.lstrip('+')
@@ -137,16 +140,21 @@ def to_source_format(path, name, desc, meaning, message):
 
 
 def extract_strings(repo_root, platforms_dir):
-    """Generate strings to be translated for all grit strings in patches."""
+    """Generate strings to be translated for all grit strings in patches and chromium/."""
     for patch in get_relevant_patches(repo_root, platforms_dir):
         for hunk in patch:
-            for source in extract_strings_from_hunk(hunk):
+            for source in extract_grit_strings(hunk):
                 yield from to_source_format(patch.path, *source)
+
+    sources_dir = repo_root / "chromium"
+    for path in sorted(sources_dir.rglob('*.grd*')):
+        for source in extract_grit_strings(path.read_text(), True):
+            yield from to_source_format(path.relative_to(sources_dir).as_posix(), *source)
 
     onboarding_path = platforms_dir / "onboarding" / "helium_onboarding_strings.grdp"
     if onboarding_path.exists():
         onboarding_text = onboarding_path.read_text()
-        for source in extract_strings_from_hunk(onboarding_text, True):
+        for source in extract_grit_strings(onboarding_text, True):
             yield from to_source_format(
                 'components/helium_onboarding/helium_onboarding_strings.grdp', *source)
 
