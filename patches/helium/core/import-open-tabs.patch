@@ -1,0 +1,1704 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -3238,6 +3238,7 @@ inline constexpr char kSharedWorkerExten
+ inline constexpr char kImportDialogExtensions[] =
+     "import_dialog_extensions";
+ inline constexpr char kImportDialogCookies[] = "import_dialog_cookies";
++inline constexpr char kImportDialogOpenTabs[] = "import_dialog_open_tabs";
+ 
+ // Boolean indicating whether clearing window.name when the navigation is
+ // top-level, cross-site and swaps BrowsingContextGroup is allowed or not.
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -115,6 +115,8 @@ static_library("utility") {
+       "importer/importer_creator.h",
+       "importer/profile_import_impl.cc",
+       "importer/profile_import_impl.h",
++      "importer/session_importer.cc",
++      "importer/session_importer.h",
+       "importer/source_decryptor.cc",
+       "importer/source_decryptor.h",
+     ]
+@@ -163,6 +165,7 @@ static_library("utility") {
+       "//components/user_data_importer/content",
+       "//components/user_data_importer/utility:bookmarks",
+       "//services/proxy_resolver:lib",
++      "//ui/gfx/geometry",
+     ]
+   }
+ 
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -46,6 +46,8 @@ source_set("impl") {
+     "external_process_importer_client.cc",
+     "external_process_importer_host.cc",
+     "firefox_profile_lock.cc",
++    "imported_session_restorer.cc",
++    "imported_session_restorer.h",
+     "importer_list.cc",
+     "importer_uma.cc",
+     "in_process_importer_bridge.cc",
+@@ -64,6 +66,7 @@ source_set("impl") {
+     "//chrome/browser/password_manager/factories",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/search_engines",
++    "//chrome/browser/sessions",
+     "//chrome/browser/webdata_services",
+     "//chrome/common/importer:interfaces",
+     "//components/bookmarks/browser",
+@@ -71,9 +74,13 @@ source_set("impl") {
+     "//components/favicon/core",
+     "//components/password_manager/core/browser:password_form",
+     "//components/password_manager/core/browser/password_store:password_store_interface",
++    "//components/sessions",
++    "//components/tab_groups",
+     "//content/public/browser",
+     "//net",
+     "//services/network/public/mojom:cookies_mojom",
++    "//ui/base/mojom:ui_base_types",
++    "//url",
+   ]
+ 
+   if (is_mac) {
+--- a/chrome/browser/importer/external_process_importer_client.cc
++++ b/chrome/browser/importer/external_process_importer_client.cc
+@@ -266,6 +266,15 @@ void ExternalProcessImporterClient::OnCo
+   bridge_->SetCookies(cookies_group);
+ }
+ 
++void ExternalProcessImporterClient::OnSessionImportReady(
++    const ImportedSession& session) {
++  if (cancelled_) {
++    return;
++  }
++
++  bridge_->SetSession(session);
++}
++
+ ExternalProcessImporterClient::~ExternalProcessImporterClient() = default;
+ 
+ void ExternalProcessImporterClient::Cleanup() {
+--- a/chrome/browser/importer/external_process_importer_client.h
++++ b/chrome/browser/importer/external_process_importer_client.h
+@@ -83,6 +83,7 @@ class ExternalProcessImporterClient
+           autofill_form_data_entry_group) override;
+   void OnCookiesImportGroup(
+       const std::vector<net::CanonicalCookie>& cookies_group) override;
++  void OnSessionImportReady(const ImportedSession& session) override;
+ 
+  friend class BraveExternalProcessImporterClient;
+ 
+--- a/chrome/browser/importer/external_process_importer_host.cc
++++ b/chrome/browser/importer/external_process_importer_host.cc
+@@ -67,11 +67,12 @@ void ExternalProcessImporterHost::StartI
+ 
+   // Chromium-based browsers encrypt their cookies, so read their key first.
+   // This can show a prompt, so it's only done once the user starts the import.
+-  if ((items_ & user_data_importer::COOKIES) &&
++  if ((items_ &
++       (user_data_importer::COOKIES | user_data_importer::OPEN_TABS)) &&
+       importer::CanFetchSourceEncryptionKeys(source_profile_)) {
+     waiting_for_encryption_keys_ = true;
+-    importer::FetchSourceEncryptionKeys(
+-        source_profile_,
++    importer::FetchSourceEncryptionKeysForItems(
++        source_profile_, items_,
+         base::BindOnce(&ExternalProcessImporterHost::OnEncryptionKeysFetched,
+                        weak_ptr_factory_.GetWeakPtr()));
+   }
+--- /dev/null
++++ b/chrome/browser/importer/imported_session_restorer.cc
+@@ -0,0 +1,259 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/importer/imported_session_restorer.h"
++
++#include <algorithm>
++#include <limits>
++#include <memory>
++#include <set>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/containers/fixed_flat_map.h"
++#include "base/containers/flat_map.h"
++#include "base/functional/callback_helpers.h"
++#include "chrome/browser/sessions/session_restore.h"
++#include "chrome/common/importer/imported_session.h"
++#include "components/sessions/core/serialized_navigation_entry.h"
++#include "components/sessions/core/session_command.h"
++#include "components/sessions/core/session_id.h"
++#include "components/sessions/core/session_service_commands.h"
++#include "components/sessions/core/session_types.h"
++#include "components/tab_groups/tab_group_color.h"
++#include "components/tab_groups/tab_group_id.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "ui/base/mojom/window_show_state.mojom.h"
++#include "url/gurl.h"
++
++namespace importer {
++
++namespace {
++
++constexpr auto kTabGroupColors =
++    base::MakeFixedFlatMap<std::string_view, tab_groups::TabGroupColorId>({
++        {"blue", tab_groups::TabGroupColorId::kBlue},
++        {"cyan", tab_groups::TabGroupColorId::kCyan},
++        {"green", tab_groups::TabGroupColorId::kGreen},
++        {"grey", tab_groups::TabGroupColorId::kGrey},
++        {"orange", tab_groups::TabGroupColorId::kOrange},
++        {"pink", tab_groups::TabGroupColorId::kPink},
++        {"purple", tab_groups::TabGroupColorId::kPurple},
++        {"red", tab_groups::TabGroupColorId::kRed},
++        {"yellow", tab_groups::TabGroupColorId::kYellow},
++    });
++
++std::string GetColorName(tab_groups::TabGroupColorId color) {
++  for (const auto& [name, id] : kTabGroupColors) {
++    if (id == color) {
++      return std::string(name);
++    }
++  }
++  return std::string();
++}
++
++tab_groups::TabGroupColorId GetColor(std::string_view name) {
++  auto it = kTabGroupColors.find(name);
++  return it != kTabGroupColors.end() ? it->second
++                                     : tab_groups::TabGroupColorId::kGrey;
++}
++
++// Only web pages and files carry over. Pages of the other browser itself, of
++// its extensions and the like either don't exist in Helium or are different.
++bool CanRestoreURL(const GURL& url) {
++  return url.is_valid() && (url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile());
++}
++
++// Replays the records of a Chromium session file into its windows, with the
++// session's active window last.
++std::vector<ImportedWindow> ReplayChromiumSession(
++    const std::vector<ImportedSessionCommand>& commands) {
++  if (commands.empty()) {
++    return {};
++  }
++
++  std::vector<std::unique_ptr<sessions::SessionCommand>> session_commands;
++  for (const ImportedSessionCommand& command : commands) {
++    if (command.contents.size() >
++        std::numeric_limits<sessions::SessionCommand::size_type>::max()) {
++      continue;
++    }
++    auto session_command = std::make_unique<sessions::SessionCommand>(
++        command.id, static_cast<sessions::SessionCommand::size_type>(
++                        command.contents.size()));
++    session_command->contents().copy_from(command.contents);
++    session_commands.push_back(std::move(session_command));
++  }
++
++  std::vector<std::unique_ptr<sessions::SessionWindow>> session_windows;
++  SessionID active_window_id = SessionID::InvalidValue();
++  std::string platform_session_id;
++  std::set<SessionID> discarded_window_ids;
++  sessions::RestoreSessionFromCommands(session_commands, &session_windows,
++                                       &active_window_id, &platform_session_id,
++                                       &discarded_window_ids);
++  std::ranges::stable_partition(
++      session_windows,
++      [&](const std::unique_ptr<sessions::SessionWindow>& window) {
++        return window->window_id != active_window_id;
++      });
++
++  std::vector<ImportedWindow> windows;
++  for (const std::unique_ptr<sessions::SessionWindow>& session_window :
++       session_windows) {
++    if (session_window->type != sessions::SessionWindow::TYPE_NORMAL) {
++      continue;
++    }
++
++    ImportedWindow& window = windows.emplace_back();
++    window.bounds = session_window->bounds;
++    window.maximized =
++        session_window->show_state == ui::mojom::WindowShowState::kMaximized;
++    window.selected_tab = session_window->selected_tab_index;
++    for (const std::unique_ptr<sessions::SessionTabGroup>& group :
++         session_window->tab_groups) {
++      window.groups.push_back({
++          .id = group->id.ToString(),
++          .title = group->visual_data.title(),
++          .color = GetColorName(group->visual_data.color()),
++          .collapsed = group->visual_data.is_collapsed(),
++      });
++    }
++    for (const std::unique_ptr<sessions::SessionTab>& session_tab :
++         session_window->tabs) {
++      ImportedTab& tab = window.tabs.emplace_back();
++      for (const sessions::SerializedNavigationEntry& navigation :
++           session_tab->navigations) {
++        tab.navigations.push_back(
++            {.url = navigation.virtual_url(), .title = navigation.title()});
++      }
++      tab.current_navigation = session_tab->current_navigation_index;
++      tab.pinned = session_tab->pinned;
++      if (session_tab->group) {
++        tab.group_id = session_tab->group->ToString();
++      }
++      tab.last_active_time = session_tab->last_active_time;
++    }
++  }
++  return windows;
++}
++
++// Builds the window that session restore opens for |imported|, or returns
++// null if none of its tabs can be restored.
++std::unique_ptr<sessions::SessionWindow> CreateSessionWindow(
++    const ImportedWindow& imported) {
++  auto window = std::make_unique<sessions::SessionWindow>();
++  window->window_id = SessionID::NewUnique();
++  window->type = sessions::SessionWindow::TYPE_NORMAL;
++  window->bounds = imported.bounds;
++  window->show_state = imported.maximized
++                           ? ui::mojom::WindowShowState::kMaximized
++                           : ui::mojom::WindowShowState::kNormal;
++
++  base::flat_map<std::string, tab_groups::TabGroupId> group_ids;
++  std::string previous_group_id;
++  for (size_t i = 0; i < imported.tabs.size(); ++i) {
++    const ImportedTab& imported_tab = imported.tabs[i];
++    if (static_cast<int>(i) == imported.selected_tab) {
++      window->selected_tab_index = static_cast<int>(window->tabs.size());
++    }
++
++    auto tab = std::make_unique<sessions::SessionTab>();
++    for (size_t j = 0; j < imported_tab.navigations.size(); ++j) {
++      const ImportedNavigation& navigation = imported_tab.navigations[j];
++      if (!CanRestoreURL(navigation.url)) {
++        continue;
++      }
++      if (static_cast<int>(j) <= imported_tab.current_navigation ||
++          tab->navigations.empty()) {
++        tab->current_navigation_index =
++            static_cast<int>(tab->navigations.size());
++      }
++      sessions::SerializedNavigationEntry& entry =
++          tab->navigations.emplace_back();
++      entry.set_index(static_cast<int>(tab->navigations.size() - 1));
++      entry.set_virtual_url(navigation.url);
++      entry.set_title(navigation.title);
++    }
++    if (tab->navigations.empty()) {
++      continue;
++    }
++
++    tab->window_id = window->window_id;
++    tab->tab_id = SessionID::NewUnique();
++    tab->tab_visual_index = static_cast<int>(window->tabs.size());
++    tab->pinned = imported_tab.pinned;
++    tab->last_active_time = imported_tab.last_active_time;
++
++    // Pinned tabs can't be in groups, and the tabs of a group must be next to
++    // each other.
++    const std::string group_id =
++        imported_tab.pinned ? std::string() : imported_tab.group_id;
++    if (!group_id.empty()) {
++      auto it = group_ids.find(group_id);
++      if (it == group_ids.end()) {
++        tab->group =
++            group_ids.emplace(group_id, tab_groups::TabGroupId::GenerateNew())
++                .first->second;
++      } else if (group_id == previous_group_id) {
++        tab->group = it->second;
++      }
++    }
++    previous_group_id = tab->group ? group_id : std::string();
++
++    window->tabs.push_back(std::move(tab));
++  }
++
++  if (window->tabs.empty()) {
++    return nullptr;
++  }
++  window->selected_tab_index = std::clamp(
++      window->selected_tab_index, 0, static_cast<int>(window->tabs.size()) - 1);
++
++  for (const ImportedTabGroup& imported_group : imported.groups) {
++    auto it = group_ids.find(imported_group.id);
++    if (it == group_ids.end()) {
++      continue;
++    }
++    auto group = std::make_unique<sessions::SessionTabGroup>(it->second);
++    group->visual_data = tab_groups::TabGroupVisualData(
++        imported_group.title, GetColor(imported_group.color),
++        imported_group.collapsed);
++    window->tab_groups.push_back(std::move(group));
++    // A window lists each of its groups once.
++    group_ids.erase(it);
++  }
++  return window;
++}
++
++}  // namespace
++
++void RestoreImportedSession(Profile* profile, const ImportedSession& session) {
++  std::vector<ImportedWindow> imported_windows =
++      ReplayChromiumSession(session.commands);
++  imported_windows.insert(imported_windows.end(), session.windows.begin(),
++                          session.windows.end());
++
++  std::vector<std::unique_ptr<sessions::SessionWindow>> windows;
++  for (const ImportedWindow& imported_window : imported_windows) {
++    if (std::unique_ptr<sessions::SessionWindow> window =
++            CreateSessionWindow(imported_window)) {
++      windows.push_back(std::move(window));
++    }
++  }
++  if (windows.empty()) {
++    return;
++  }
++
++  std::vector<const sessions::SessionWindow*> window_ptrs;
++  for (const std::unique_ptr<sessions::SessionWindow>& window : windows) {
++    window_ptrs.push_back(window.get());
++  }
++  SessionRestore::RestoreForeignSessionWindows(
++      profile, window_ptrs.begin(), window_ptrs.end(), base::DoNothing());
++}
++
++}  // namespace importer
+--- /dev/null
++++ b/chrome/browser/importer/imported_session_restorer.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_IMPORTER_IMPORTED_SESSION_RESTORER_H_
++#define CHROME_BROWSER_IMPORTER_IMPORTED_SESSION_RESTORER_H_
++
++class Profile;
++struct ImportedSession;
++
++namespace importer {
++
++// Opens the windows and tabs of another browser's |session| in new windows of
++// |profile|. The last window of the session ends up in front.
++void RestoreImportedSession(Profile* profile, const ImportedSession& session);
++
++}  // namespace importer
++
++#endif  // CHROME_BROWSER_IMPORTER_IMPORTED_SESSION_RESTORER_H_
+--- a/chrome/browser/importer/importer_list.cc
++++ b/chrome/browser/importer/importer_list.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/importer/source_encryption_keys.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/common/importer/firefox_importer_utils.h"
++#include "chrome/common/importer/imported_session.h"
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+@@ -49,6 +50,28 @@ bool CanImportCookies(const user_data_im
+   }
+ }
+ 
++// Open tabs come from the session files of Firefox, Zen and Chromium-based
++// browsers, which encrypt them when they're done moving to encrypted sessions.
++bool CanImportOpenTabs(const user_data_importer::SourceProfile& profile) {
++  switch (profile.importer_type) {
++    case user_data_importer::TYPE_FIREFOX:
++    case user_data_importer::TYPE_ZEN:
++      return !importer::FindFirefoxSessionFile(profile.source_path).empty();
++    default:
++      if (!importer::IsChromiumBasedSource(profile)) {
++        return false;
++      }
++      for (const importer::ChromiumSessionFile& file :
++           importer::FindChromiumSessionFiles(profile.source_path)) {
++        if (!file.encrypted ||
++            importer::CanFetchSourceEncryptionKeys(profile)) {
++          return true;
++        }
++      }
++      return false;
++  }
++}
++
+ #if BUILDFLAG(IS_WIN)
+ void DetectIEProfiles(
+     std::vector<user_data_importer::SourceProfile>* profiles) {
+@@ -278,6 +301,9 @@ std::vector<user_data_importer::SourcePr
+     if (CanImportCookies(profile)) {
+       profile.services_supported |= user_data_importer::COOKIES;
+     }
++    if (CanImportOpenTabs(profile)) {
++      profile.services_supported |= user_data_importer::OPEN_TABS;
++    }
+   }
+ 
+   return profiles;
+--- a/chrome/browser/importer/in_process_importer_bridge.cc
++++ b/chrome/browser/importer/in_process_importer_bridge.cc
+@@ -179,6 +179,10 @@ void InProcessImporterBridge::SetCookies
+   writer_->AddCookies(cookies);
+ }
+ 
++void InProcessImporterBridge::SetSession(const ImportedSession& session) {
++  writer_->AddSession(session);
++}
++
+ void InProcessImporterBridge::NotifyStarted() {
+   host_->NotifyImportStarted();
+ }
+--- a/chrome/browser/importer/in_process_importer_bridge.h
++++ b/chrome/browser/importer/in_process_importer_bridge.h
+@@ -54,6 +54,8 @@ class InProcessImporterBridge : public I
+ 
+   void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
+ 
++  void SetSession(const ImportedSession& session) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/chrome/browser/importer/profile_writer.cc
++++ b/chrome/browser/importer/profile_writer.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/first_run/first_run.h"
+ #include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/importer/imported_session_restorer.h"
+ #include "chrome/browser/password_manager/factories/profile_password_store_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+@@ -364,4 +365,8 @@ void ProfileWriter::AddCookies(
+   }
+ }
+ 
++void ProfileWriter::AddSession(const ImportedSession& session) {
++  importer::RestoreImportedSession(profile_, session);
++}
++
+ ProfileWriter::~ProfileWriter() = default;
+--- a/chrome/browser/importer/profile_writer.h
++++ b/chrome/browser/importer/profile_writer.h
+@@ -17,6 +17,7 @@
+ #include "url/gurl.h"
+ 
+ class Profile;
++struct ImportedSession;
+ 
+ namespace autofill {
+ class AutocompleteEntry;
+@@ -99,6 +100,9 @@ class ProfileWriter : public base::RefCo
+   // Adds the imported cookies to the profile's cookie store.
+   virtual void AddCookies(const std::vector<net::CanonicalCookie>& cookies);
+ 
++  // Opens the imported windows and tabs.
++  virtual void AddSession(const ImportedSession& session);
++
+  protected:
+   friend class base::RefCountedThreadSafe<ProfileWriter>;
+ 
+--- a/chrome/browser/importer/source_encryption_keys.cc
++++ b/chrome/browser/importer/source_encryption_keys.cc
+@@ -6,8 +6,12 @@
+ 
+ #include <utility>
+ 
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/task/thread_pool.h"
+ #include "build/build_config.h"
++#include "chrome/common/importer/imported_session.h"
+ 
+ namespace importer {
+ 
+@@ -29,6 +33,40 @@ bool IsChromiumBasedSource(const user_da
+   }
+ }
+ 
++void FetchSourceEncryptionKeysForItems(
++    const user_data_importer::SourceProfile& source,
++    uint16_t items,
++    SourceEncryptionKeysCallback callback) {
++  if (items & user_data_importer::COOKIES) {
++    FetchSourceEncryptionKeys(source, std::move(callback));
++    return;
++  }
++  if (!(items & user_data_importer::OPEN_TABS)) {
++    std::move(callback).Run({});
++    return;
++  }
++
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(
++          [](const base::FilePath& profile_dir) {
++            std::vector<ChromiumSessionFile> files =
++                FindChromiumSessionFiles(profile_dir);
++            return !files.empty() && files.front().encrypted;
++          },
++          source.source_path),
++      base::BindOnce(
++          [](const user_data_importer::SourceProfile& source,
++             SourceEncryptionKeysCallback callback, bool encrypted) {
++            if (encrypted) {
++              FetchSourceEncryptionKeys(source, std::move(callback));
++            } else {
++              std::move(callback).Run({});
++            }
++          },
++          source, std::move(callback)));
++}
++
+ #if !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN) && !BUILDFLAG(IS_LINUX)
+ bool CanFetchSourceEncryptionKeys(
+     const user_data_importer::SourceProfile& source) {
+--- a/chrome/browser/importer/source_encryption_keys.h
++++ b/chrome/browser/importer/source_encryption_keys.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_IMPORTER_SOURCE_ENCRYPTION_KEYS_H_
+ #define CHROME_BROWSER_IMPORTER_SOURCE_ENCRYPTION_KEYS_H_
+ 
++#include <stdint.h>
++
+ #include <vector>
+ 
+ #include "base/functional/callback_forward.h"
+@@ -26,6 +28,14 @@ bool CanFetchSourceEncryptionKeys(
+ void FetchSourceEncryptionKeys(const user_data_importer::SourceProfile& source,
+                                SourceEncryptionKeysCallback callback);
+ 
++// Fetches the keys like FetchSourceEncryptionKeys(), but only when importing
++// |items| needs them: for cookies, or for open tabs when |source| only keeps
++// its session in encrypted files. Otherwise, passes no keys to |callback|.
++void FetchSourceEncryptionKeysForItems(
++    const user_data_importer::SourceProfile& source,
++    uint16_t items,
++    SourceEncryptionKeysCallback callback);
++
+ // Whether |source| is a Chromium-based browser.
+ bool IsChromiumBasedSource(const user_data_importer::SourceProfile& source);
+ 
+--- a/chrome/browser/sessions/session_restore.cc
++++ b/chrome/browser/sessions/session_restore.cc
+@@ -447,6 +447,10 @@ class SessionRestoreImpl : public Browse
+       RestoreTabsToBrowser(*(*i), window, initial_tab_count,
+                            /*is_active_browser=*/false, restored_tabs,
+                            &new_group_ids, did_show_browser);
++      // Windows imported from other browsers can have tab groups.
++      if (!(*i)->tab_groups.empty()) {
++        RestoreTabGroupMetadata(window, new_group_ids, (*i)->tab_groups);
++      }
+       NotifySessionServiceOfRestoredTabs(window, initial_tab_count);
+     }
+ 
+--- a/chrome/common/importer/BUILD.gn
++++ b/chrome/common/importer/BUILD.gn
+@@ -18,6 +18,7 @@ mojom("interfaces") {
+     "//mojo/public/mojom/base",
+     "//sandbox/policy/mojom",
+     "//services/network/public/mojom:cookies_mojom",
++    "//ui/gfx/geometry/mojom",
+     "//url/mojom:url_mojom_gurl",
+   ]
+ 
+@@ -81,6 +82,45 @@ mojom("interfaces") {
+         "//ipc",
+       ]
+     },
++    {
++      types = [
++        {
++          mojom = "chrome.mojom.ImportedNavigation"
++          cpp = "::ImportedNavigation"
++        },
++        {
++          mojom = "chrome.mojom.ImportedSession"
++          cpp = "::ImportedSession"
++        },
++        {
++          mojom = "chrome.mojom.ImportedSessionCommand"
++          cpp = "::ImportedSessionCommand"
++        },
++        {
++          mojom = "chrome.mojom.ImportedTab"
++          cpp = "::ImportedTab"
++        },
++        {
++          mojom = "chrome.mojom.ImportedTabGroup"
++          cpp = "::ImportedTabGroup"
++        },
++        {
++          mojom = "chrome.mojom.ImportedWindow"
++          cpp = "::ImportedWindow"
++        },
++      ]
++      traits_headers = [ "imported_session_mojom_traits.h" ]
++      traits_sources = [ "imported_session_mojom_traits.cc" ]
++      traits_public_deps = [
++        "//chrome/common",
++        "//mojo/public/cpp/base:shared_typemap_traits",
++        "//mojo/public/cpp/base:typemap_traits",
++        "//ui/gfx/geometry",
++        "//ui/gfx/geometry/mojom:mojom_traits",
++        "//url",
++        "//url/mojom:mojom_traits",
++      ]
++    },
+   ]
+ }
+ 
+@@ -88,6 +128,8 @@ source_set("importer") {
+   sources = [
+     "firefox_importer_utils.cc",
+     "firefox_importer_utils.h",
++    "imported_session.cc",
++    "imported_session.h",
+     "chrome_importer_constants.h",
+     "chrome_importer_utils.cc",
+     "chrome_importer_utils.h",
+@@ -133,6 +175,7 @@ source_set("importer") {
+     "//content/public/common",
+     "//extensions/buildflags",
+     "//ui/base",
++    "//ui/gfx/geometry",
+     "//url",
+     "//sql",
+   ]
+--- /dev/null
++++ b/chrome/common/importer/imported_session.cc
+@@ -0,0 +1,100 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/common/importer/imported_session.h"
++
++#include <algorithm>
++
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++
++namespace importer {
++
++namespace {
++
++struct SessionFileInfo {
++  ChromiumSessionFile file;
++  base::Time timestamp;
++};
++
++// Chromium names its session files "Session_<timestamp>", with the time in
++// microseconds since the Windows epoch, see
++// components/sessions/core/command_storage_backend.cc.
++std::vector<SessionFileInfo> GetSessionFiles(const base::FilePath& dir,
++                                             bool encrypted) {
++  constexpr base::FilePath::StringViewType kPrefix =
++      FILE_PATH_LITERAL("Session_");
++
++  std::vector<SessionFileInfo> files;
++  base::FileEnumerator enumerator(
++      dir, /*recursive=*/false, base::FileEnumerator::FILES,
++      base::StrCat({kPrefix, FILE_PATH_LITERAL("*")}));
++  for (base::FilePath path = enumerator.Next(); !path.empty();
++       path = enumerator.Next()) {
++    const base::FilePath::StringType name = path.BaseName().value();
++    int64_t microseconds = 0;
++    if (!base::StringToInt64(
++            base::FilePath::StringViewType(name).substr(kPrefix.size()),
++            &microseconds)) {
++      continue;
++    }
++    files.push_back({{path, encrypted},
++                     base::Time::FromDeltaSinceWindowsEpoch(
++                         base::Microseconds(microseconds))});
++  }
++  std::ranges::sort(files, std::ranges::greater(), &SessionFileInfo::timestamp);
++  return files;
++}
++
++}  // namespace
++
++std::vector<ChromiumSessionFile> FindChromiumSessionFiles(
++    const base::FilePath& profile_dir) {
++  std::vector<SessionFileInfo> clear =
++      GetSessionFiles(profile_dir.AppendASCII("Sessions"), false);
++  std::vector<SessionFileInfo> encrypted =
++      GetSessionFiles(profile_dir.AppendASCII("Sessions_Encrypted"), true);
++
++  // While Chromium moves to encrypted sessions, it writes each session to
++  // files in both directories, which open within moments of each other. The
++  // unencrypted ones only fall behind once it stops writing them.
++  constexpr base::TimeDelta kTolerance = base::Minutes(1);
++  const bool prefer_clear =
++      !clear.empty() &&
++      (encrypted.empty() ||
++       clear.front().timestamp >= encrypted.front().timestamp - kTolerance);
++
++  std::vector<ChromiumSessionFile> files;
++  for (const std::vector<SessionFileInfo>* list :
++       {prefer_clear ? &clear : &encrypted,
++        prefer_clear ? &encrypted : &clear}) {
++    for (const SessionFileInfo& info : *list) {
++      files.push_back(info.file);
++    }
++  }
++  return files;
++}
++
++base::FilePath FindFirefoxSessionFile(const base::FilePath& profile_dir) {
++  // Firefox writes sessionstore.jsonlz4 when it quits, and the recovery file
++  // while it runs.
++  base::FilePath newest;
++  base::Time newest_time;
++  for (const base::FilePath& path :
++       {profile_dir.AppendASCII("sessionstore.jsonlz4"),
++        profile_dir.AppendASCII("sessionstore-backups")
++            .AppendASCII("recovery.jsonlz4")}) {
++    base::File::Info info;
++    if (base::GetFileInfo(path, &info) && !info.is_directory &&
++        (newest.empty() || info.last_modified > newest_time)) {
++      newest = path;
++      newest_time = info.last_modified;
++    }
++  }
++  return newest;
++}
++
++}  // namespace importer
+--- /dev/null
++++ b/chrome/common/importer/imported_session.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_COMMON_IMPORTER_IMPORTED_SESSION_H_
++#define CHROME_COMMON_IMPORTER_IMPORTED_SESSION_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/time/time.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++// The open windows and tabs of another browser.
++
++struct ImportedTabGroup {
++  // Identifies the group among the groups of its window.
++  std::string id;
++  std::u16string title;
++  // A color name such as "blue", see tab_groups::TabGroupColorId.
++  std::string color;
++  bool collapsed = false;
++};
++
++struct ImportedNavigation {
++  GURL url;
++  std::u16string title;
++};
++
++struct ImportedTab {
++  // The tab's back/forward history, oldest first.
++  std::vector<ImportedNavigation> navigations;
++  int current_navigation = 0;
++  bool pinned = false;
++  // The id of the tab's group in its window, if any.
++  std::string group_id;
++  base::Time last_active_time;
++};
++
++struct ImportedWindow {
++  gfx::Rect bounds;
++  bool maximized = false;
++  std::vector<ImportedTab> tabs;
++  int selected_tab = 0;
++  std::vector<ImportedTabGroup> groups;
++};
++
++// A record of a Chromium session file.
++struct ImportedSessionCommand {
++  uint8_t id = 0;
++  std::vector<uint8_t> contents;
++};
++
++struct ImportedSession {
++  bool empty() const { return commands.empty() && windows.empty(); }
++
++  // The records of a Chromium-based browser's session, which only the browser
++  // process can replay into windows.
++  std::vector<ImportedSessionCommand> commands;
++  // The windows of other browsers.
++  std::vector<ImportedWindow> windows;
++};
++
++namespace importer {
++
++struct ChromiumSessionFile {
++  base::FilePath path;
++  // Whether the file's records are encrypted with the browser's OSCrypt key.
++  bool encrypted = false;
++};
++
++// Returns the session files of the Chromium-based browser profile at
++// |profile_dir|, the ones that are most likely to hold its current session
++// first. These are the unencrypted files when the browser writes both.
++std::vector<ChromiumSessionFile> FindChromiumSessionFiles(
++    const base::FilePath& profile_dir);
++
++// Returns the session file of the Firefox profile at |profile_dir|, or an
++// empty path if there's none.
++base::FilePath FindFirefoxSessionFile(const base::FilePath& profile_dir);
++
++}  // namespace importer
++
++#endif  // CHROME_COMMON_IMPORTER_IMPORTED_SESSION_H_
+--- a/chrome/common/importer/importer_bridge.h
++++ b/chrome/common/importer/importer_bridge.h
+@@ -15,6 +15,7 @@
+ #include "components/user_data_importer/common/importer_url_row.h"
+ 
+ class GURL;
++struct ImportedSession;
+ struct ImporterAutofillFormDataEntry;
+ 
+ namespace net {
+@@ -57,6 +58,8 @@ class ImporterBridge : public base::RefC
+ 
+   virtual void SetCookies(const std::vector<net::CanonicalCookie>& cookies) = 0;
+ 
++  virtual void SetSession(const ImportedSession& session) = 0;
++
+   // Notifies the coordinator that the import operation has begun.
+   virtual void NotifyStarted() = 0;
+ 
+--- a/chrome/common/importer/mock_importer_bridge.h
++++ b/chrome/common/importer/mock_importer_bridge.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "chrome/common/importer/imported_session.h"
+ #include "chrome/common/importer/importer_autofill_form_data_entry.h"
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+@@ -35,6 +36,7 @@ class MockImporterBridge : public Import
+   MOCK_METHOD1(SetAutofillFormData,
+                void(const std::vector<ImporterAutofillFormDataEntry>&));
+   MOCK_METHOD1(SetCookies, void(const std::vector<net::CanonicalCookie>&));
++  MOCK_METHOD1(SetSession, void(const ImportedSession&));
+   MOCK_METHOD0(NotifyStarted, void());
+   MOCK_METHOD1(NotifyItemStarted, void(user_data_importer::ImportItem));
+   MOCK_METHOD1(NotifyItemEnded, void(user_data_importer::ImportItem));
+--- a/chrome/common/importer/profile_import.mojom
++++ b/chrome/common/importer/profile_import.mojom
+@@ -7,7 +7,9 @@ module chrome.mojom;
+ import "components/user_data_importer/mojom/bookmark_html_parser.mojom";
+ import "mojo/public/mojom/base/string16.mojom";
+ import "sandbox/policy/mojom/sandbox.mojom";
++import "mojo/public/mojom/base/time.mojom";
+ import "services/network/public/mojom/cookie_manager.mojom";
++import "ui/gfx/geometry/mojom/geometry.mojom";
+ import "url/mojom/url.mojom";
+ 
+ [Native]
+@@ -58,6 +60,46 @@ struct ImportedPasswordForm {
+ // These are messages sent from the profile import process to the browser.
+ // These messages send information about the status of the import and individual
+ // import tasks.
++// The open windows and tabs of another browser, see
++// chrome/common/importer/imported_session.h.
++struct ImportedTabGroup {
++  string id;
++  mojo_base.mojom.String16 title;
++  string color;
++  bool collapsed;
++};
++
++struct ImportedNavigation {
++  url.mojom.Url url;
++  mojo_base.mojom.String16 title;
++};
++
++struct ImportedTab {
++  array<ImportedNavigation> navigations;
++  int32 current_navigation;
++  bool pinned;
++  string group_id;
++  mojo_base.mojom.Time last_active_time;
++};
++
++struct ImportedWindow {
++  gfx.mojom.Rect bounds;
++  bool maximized;
++  array<ImportedTab> tabs;
++  int32 selected_tab;
++  array<ImportedTabGroup> groups;
++};
++
++struct ImportedSessionCommand {
++  uint8 id;
++  array<uint8> contents;
++};
++
++struct ImportedSession {
++  array<ImportedSessionCommand> commands;
++  array<ImportedWindow> windows;
++};
++
+ interface ProfileImportObserver {
+   OnImportStart();
+   OnImportFinished(bool succeeded, string error_msg);
+@@ -85,6 +127,7 @@ interface ProfileImportObserver {
+   OnAutofillFormDataImportGroup(
+       array<ImporterAutofillFormDataEntry> autofill_form_data_entry_group);
+   OnCookiesImportGroup(array<network.mojom.CanonicalCookie> cookies_group);
++  OnSessionImportReady(ImportedSession session);
+ };
+ 
+ // This interface is used to control the import process.
+--- a/chrome/utility/importer/chrome_importer.cc
++++ b/chrome/utility/importer/chrome_importer.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/common/importer/scoped_copy_file.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/utility/importer/cookie_importer.h"
++#include "chrome/utility/importer/session_importer.h"
+ #include "components/user_data_importer/content/favicon_reencode.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+@@ -58,6 +59,12 @@ void ChromeImporter::StartImport(
+     bridge_->NotifyItemEnded(user_data_importer::COOKIES);
+   }
+ 
++  if ((items & user_data_importer::OPEN_TABS) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::OPEN_TABS);
++    ImportChromiumSession(source_profile, *bridge_);
++    bridge_->NotifyItemEnded(user_data_importer::OPEN_TABS);
++  }
++
+   bridge_->NotifyEnded();
+ }
+ 
+--- a/chrome/utility/importer/external_process_importer_bridge.cc
++++ b/chrome/utility/importer/external_process_importer_bridge.cc
+@@ -147,6 +147,10 @@ void ExternalProcessImporterBridge::SetC
+   }
+ }
+ 
++void ExternalProcessImporterBridge::SetSession(const ImportedSession& session) {
++  observer_->OnSessionImportReady(session);
++}
++
+ void ExternalProcessImporterBridge::NotifyStarted() {
+   observer_->OnImportStart();
+ }
+--- a/chrome/utility/importer/external_process_importer_bridge.h
++++ b/chrome/utility/importer/external_process_importer_bridge.h
+@@ -67,6 +67,8 @@ class ExternalProcessImporterBridge : pu
+ 
+   void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
+ 
++  void SetSession(const ImportedSession& session) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/chrome/utility/importer/firefox_importer.cc
++++ b/chrome/utility/importer/firefox_importer.cc
+@@ -21,6 +21,7 @@
+ #include "chrome/common/importer/importer_bridge.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/utility/importer/cookie_importer.h"
++#include "chrome/utility/importer/session_importer.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+ #include "components/user_data_importer/common/importer_url_row.h"
+@@ -174,6 +175,11 @@ void FirefoxImporter::ImportRemainingIte
+     ImportFirefoxCookies(source_path_, *bridge_, *this);
+     bridge_->NotifyItemEnded(user_data_importer::COOKIES);
+   }
++  if ((items_ & user_data_importer::OPEN_TABS) && !cancelled()) {
++    bridge_->NotifyItemStarted(user_data_importer::OPEN_TABS);
++    ImportFirefoxSession(source_path_, *bridge_);
++    bridge_->NotifyItemEnded(user_data_importer::OPEN_TABS);
++  }
+ 
+   bridge_->NotifyEnded();
+ }
+--- /dev/null
++++ b/chrome/utility/importer/session_importer.cc
+@@ -0,0 +1,330 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/utility/importer/session_importer.h"
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/containers/span_reader.h"
++#include "base/containers/to_vector.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_view_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/common/importer/imported_session.h"
++#include "chrome/common/importer/importer_bridge.h"
++#include "chrome/utility/importer/source_decryptor.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++namespace {
++
++// Neither browser writes session files anywhere near this large.
++constexpr size_t kMaxSessionSize = 256 * 1024 * 1024;
++
++// See components/sessions/core/command_storage_backend.cc.
++constexpr uint32_t kChromiumFileSignature = 0x53534E53;
++constexpr uint32_t kChromiumFileVersion = 3;
++constexpr uint32_t kChromiumEncryptedFileVersion = 5;
++constexpr uint8_t kChromiumMarkerCommandId = 255;
++
++// Reads the records of a Chromium session file. Returns nullopt if the file
++// is incomplete, which it is until Chromium writes the marker record after the
++// session's initial state.
++std::optional<std::vector<ImportedSessionCommand>> ReadChromiumSessionFile(
++    const base::FilePath& path,
++    const std::vector<user_data_importer::SourceEncryptionKey>& keys) {
++  std::string data;
++  if (!base::ReadFileToStringWithMaxSize(path, &data, kMaxSessionSize)) {
++    return std::nullopt;
++  }
++
++  base::SpanReader reader(base::as_byte_span(data));
++  uint32_t signature = 0;
++  uint32_t version = 0;
++  if (!reader.ReadU32NativeEndian(signature) ||
++      !reader.ReadU32NativeEndian(version) ||
++      signature != kChromiumFileSignature ||
++      (version != kChromiumFileVersion &&
++       version != kChromiumEncryptedFileVersion)) {
++    return std::nullopt;
++  }
++
++  // Each record is its size, followed by its id and contents. Encrypted files
++  // encrypt the id and contents of each record on their own.
++  const bool encrypted = version == kChromiumEncryptedFileVersion;
++  std::vector<ImportedSessionCommand> commands;
++  bool found_marker = false;
++  while (reader.remaining() > 0) {
++    std::optional<base::span<const uint8_t>> record;
++    if (encrypted) {
++      uint32_t size = 0;
++      if (reader.ReadU32NativeEndian(size)) {
++        record = reader.Read(size);
++      }
++    } else {
++      uint16_t size = 0;
++      if (reader.ReadU16NativeEndian(size)) {
++        record = reader.Read(size);
++      }
++    }
++    // The last record can be cut off if Chromium is writing it.
++    if (!record) {
++      break;
++    }
++
++    std::optional<std::string> decrypted;
++    if (encrypted) {
++      decrypted = DecryptSourceValue(base::as_string_view(*record), keys);
++      if (!decrypted) {
++        break;
++      }
++      record = base::as_byte_span(*decrypted);
++    }
++    if (record->empty()) {
++      break;
++    }
++
++    const uint8_t id = record->front();
++    if (id == kChromiumMarkerCommandId) {
++      found_marker = true;
++      continue;
++    }
++    commands.push_back(
++        {.id = id, .contents = base::ToVector(record->subspan(1u))});
++  }
++
++  if (!found_marker) {
++    return std::nullopt;
++  }
++  return commands;
++}
++
++// Reads the length of an LZ4 sequence's literals or match, which continues in
++// the following bytes while they are 255.
++std::optional<size_t> ReadLz4Length(base::SpanReader<const uint8_t>& reader,
++                                    size_t length) {
++  if (length != 15) {
++    return length;
++  }
++  uint8_t byte = 0;
++  do {
++    if (!reader.ReadU8NativeEndian(byte)) {
++      return std::nullopt;
++    }
++    length += byte;
++  } while (byte == 255);
++  return length;
++}
++
++// Decompresses an LZ4 block into |size| bytes, see
++// https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md.
++std::optional<std::string> DecompressLz4Block(base::span<const uint8_t> input,
++                                              size_t size) {
++  std::string output;
++  output.reserve(size);
++  base::SpanReader reader(input);
++  while (true) {
++    uint8_t token = 0;
++    if (!reader.ReadU8NativeEndian(token)) {
++      return std::nullopt;
++    }
++
++    std::optional<size_t> literal_length = ReadLz4Length(reader, token >> 4);
++    std::optional<base::span<const uint8_t>> literals =
++        literal_length ? reader.Read(*literal_length) : std::nullopt;
++    if (!literals || literals->size() > size - output.size()) {
++      return std::nullopt;
++    }
++    output.append(base::as_string_view(*literals));
++
++    // The last sequence ends after its literals.
++    if (reader.remaining() == 0) {
++      break;
++    }
++
++    uint16_t offset = 0;
++    if (!reader.ReadU16LittleEndian(offset) || offset == 0 ||
++        offset > output.size()) {
++      return std::nullopt;
++    }
++    std::optional<size_t> match_length = ReadLz4Length(reader, token & 0xf);
++    if (!match_length || *match_length + 4 > size - output.size()) {
++      return std::nullopt;
++    }
++
++    // The match can overlap the bytes it repeats, so copy them one by one.
++    const size_t start = output.size() - offset;
++    for (size_t i = 0; i < *match_length + 4; ++i) {
++      output.push_back(output[start + i]);
++    }
++  }
++
++  if (output.size() != size) {
++    return std::nullopt;
++  }
++  return output;
++}
++
++// Firefox compresses its session files with LZ4, behind a magic number and
++// the decompressed size.
++std::optional<std::string> ReadMozLz4File(const base::FilePath& path) {
++  std::string data;
++  if (!base::ReadFileToStringWithMaxSize(path, &data, kMaxSessionSize)) {
++    return std::nullopt;
++  }
++
++  constexpr std::string_view kMagic("mozLz40\0", 8);
++  base::SpanReader reader(base::as_byte_span(data));
++  std::optional<base::span<const uint8_t>> magic = reader.Read(kMagic.size());
++  uint32_t size = 0;
++  if (!magic || base::as_string_view(*magic) != kMagic ||
++      !reader.ReadU32LittleEndian(size) || size > kMaxSessionSize) {
++    return std::nullopt;
++  }
++  return DecompressLz4Block(reader.remaining_span(), size);
++}
++
++std::u16string FindString16(const base::DictValue& dict, std::string_view key) {
++  const std::string* value = dict.FindString(key);
++  return value ? base::UTF8ToUTF16(*value) : std::u16string();
++}
++
++ImportedTab ReadFirefoxTab(const base::DictValue& dict) {
++  ImportedTab tab;
++  if (const base::ListValue* entries = dict.FindList("entries")) {
++    for (const base::Value& entry : *entries) {
++      if (const base::DictValue* entry_dict = entry.GetIfDict()) {
++        const std::string* url = entry_dict->FindString("url");
++        tab.navigations.push_back(
++            {.url = GURL(url ? *url : std::string()),
++             .title = FindString16(*entry_dict, "title")});
++      }
++    }
++  }
++  // |index| counts from 1, and is missing for tabs that haven't loaded.
++  tab.current_navigation =
++      dict.FindInt("index").value_or(static_cast<int>(tab.navigations.size())) -
++      1;
++  tab.pinned = dict.FindBool("pinned").value_or(false);
++  if (const std::string* group_id = dict.FindString("groupId")) {
++    tab.group_id = *group_id;
++  }
++  if (std::optional<double> last_accessed = dict.FindDouble("lastAccessed")) {
++    tab.last_active_time =
++        base::Time::FromMillisecondsSinceUnixEpoch(*last_accessed);
++  }
++  return tab;
++}
++
++ImportedWindow ReadFirefoxWindow(const base::DictValue& dict) {
++  ImportedWindow window;
++  const int width = dict.FindInt("width").value_or(0);
++  const int height = dict.FindInt("height").value_or(0);
++  if (width > 0 && height > 0) {
++    window.bounds =
++        gfx::Rect(dict.FindInt("screenX").value_or(0),
++                  dict.FindInt("screenY").value_or(0), width, height);
++  }
++  const std::string* size_mode = dict.FindString("sizemode");
++  window.maximized = size_mode && *size_mode == "maximized";
++
++  if (const base::ListValue* tabs = dict.FindList("tabs")) {
++    for (const base::Value& tab : *tabs) {
++      if (const base::DictValue* tab_dict = tab.GetIfDict()) {
++        window.tabs.push_back(ReadFirefoxTab(*tab_dict));
++      }
++    }
++  }
++  // |selected| counts from 1.
++  window.selected_tab = dict.FindInt("selected").value_or(1) - 1;
++
++  if (const base::ListValue* groups = dict.FindList("groups")) {
++    for (const base::Value& group : *groups) {
++      const base::DictValue* group_dict = group.GetIfDict();
++      const std::string* id =
++          group_dict ? group_dict->FindString("id") : nullptr;
++      if (!id) {
++        continue;
++      }
++      // Firefox has the same group colors as Chromium, but calls grey gray.
++      const std::string* color = group_dict->FindString("color");
++      window.groups.push_back({
++          .id = *id,
++          .title = FindString16(*group_dict, "name"),
++          .color = !color || *color == "gray" ? "grey" : *color,
++          .collapsed = group_dict->FindBool("collapsed").value_or(false),
++      });
++    }
++  }
++  return window;
++}
++
++}  // namespace
++
++void ImportChromiumSession(const user_data_importer::SourceProfile& source,
++                           ImporterBridge& bridge) {
++  for (const importer::ChromiumSessionFile& file :
++       importer::FindChromiumSessionFiles(source.source_path)) {
++    if (file.encrypted && source.encryption_keys.empty()) {
++      continue;
++    }
++    std::optional<std::vector<ImportedSessionCommand>> commands =
++        ReadChromiumSessionFile(file.path, source.encryption_keys);
++    if (commands && !commands->empty()) {
++      ImportedSession session;
++      session.commands = std::move(*commands);
++      bridge.SetSession(session);
++      return;
++    }
++  }
++}
++
++void ImportFirefoxSession(const base::FilePath& profile_dir,
++                          ImporterBridge& bridge) {
++  const base::FilePath path = importer::FindFirefoxSessionFile(profile_dir);
++  std::optional<std::string> json =
++      path.empty() ? std::nullopt : ReadMozLz4File(path);
++  std::optional<base::DictValue> dict =
++      json ? base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC)
++           : std::nullopt;
++  const base::ListValue* windows = dict ? dict->FindList("windows") : nullptr;
++  if (!windows) {
++    return;
++  }
++
++  // |selectedWindow| counts from 1.
++  const int selected_window = dict->FindInt("selectedWindow").value_or(0) - 1;
++  ImportedSession session;
++  std::optional<ImportedWindow> front_window;
++  for (size_t i = 0; i < windows->size(); ++i) {
++    const base::DictValue* window_dict = (*windows)[i].GetIfDict();
++    if (!window_dict || window_dict->FindBool("isPrivate").value_or(false) ||
++        window_dict->FindBool("isPopup").value_or(false)) {
++      continue;
++    }
++    if (static_cast<int>(i) == selected_window) {
++      front_window = ReadFirefoxWindow(*window_dict);
++    } else {
++      session.windows.push_back(ReadFirefoxWindow(*window_dict));
++    }
++  }
++  // The last window ends up in front.
++  if (front_window) {
++    session.windows.push_back(std::move(*front_window));
++  }
++
++  if (!session.empty()) {
++    bridge.SetSession(session);
++  }
++}
+--- /dev/null
++++ b/chrome/utility/importer/session_importer.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_UTILITY_IMPORTER_SESSION_IMPORTER_H_
++#define CHROME_UTILITY_IMPORTER_SESSION_IMPORTER_H_
++
++class ImporterBridge;
++
++namespace base {
++class FilePath;
++}  // namespace base
++
++namespace user_data_importer {
++struct SourceProfile;
++}  // namespace user_data_importer
++
++// Imports the open windows and tabs of a Chromium-based browser from its
++// session files.
++void ImportChromiumSession(const user_data_importer::SourceProfile& source,
++                           ImporterBridge& bridge);
++
++// Imports the open windows and tabs of the Firefox profile at |profile_dir|.
++void ImportFirefoxSession(const base::FilePath& profile_dir,
++                          ImporterBridge& bridge);
++
++#endif  // CHROME_UTILITY_IMPORTER_SESSION_IMPORTER_H_
+--- a/components/user_data_importer/common/importer_data_types.h
++++ b/components/user_data_importer/common/importer_data_types.h
+@@ -30,7 +30,8 @@ enum ImportItem {
+   HOME_PAGE = 1 << 5,
+   AUTOFILL_FORM_DATA = 1 << 6,
+   EXTENSIONS = 1 << 7,
+-  ALL = (1 << 8) - 1  // All the bits should be 1, hence the -1.
++  OPEN_TABS = 1 << 8,
++  ALL = (1 << 9) - 1  // All the bits should be 1, hence the -1.
+ };
+ 
+ // A key that a Chromium-based browser encrypts its profile data with. Values
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -1244,6 +1244,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kImportDialogCookies] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kImportDialogOpenTabs] =
++      settings_api::PrefType::kBoolean;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   // Supervised Users.  This setting is queried in our Tast tests (b/241943380).
+--- a/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
+@@ -21,6 +21,7 @@ export interface BrowserProfile {
+   autofillFormData: boolean;
+   extensions: boolean;
+   cookies: boolean;
++  openTabs: boolean;
+ }
+ 
+ /**
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
+@@ -80,6 +80,11 @@ export function getHtml(this: SettingsIm
+                 pref-key="import_dialog_cookies"
+                 label="$i18n{importCookies}" no-set-pref>
+             </settings-checkbox>
++            <settings-checkbox id="importDialogOpenTabs"
++                ?hidden="${!this.selected_.openTabs}"
++                pref-key="import_dialog_open_tabs"
++                label="$i18n{importOpenTabs}" no-set-pref>
++            </settings-checkbox>
+           </div>
+         </div>
+       </div>
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.ts
+@@ -80,6 +80,7 @@ export class SettingsImportDataDialogEle
+     autofillFormData: false,
+     extensions: false,
+     cookies: false,
++    openTabs: false,
+   };
+   protected accessor noImportDataTypeSelected_: boolean = false;
+   protected accessor importStatus_: ImportDataStatus = ImportDataStatus.INITIAL;
+--- a/chrome/browser/ui/webui/settings/import_data_handler.cc
++++ b/chrome/browser/ui/webui/settings/import_data_handler.cc
+@@ -158,10 +158,14 @@ void ImportDataHandler::HandleImportData
+   if (*type_dict.FindBool(prefs::kImportDialogExtensions)) {
+     selected_items |= user_data_importer::EXTENSIONS;
+   }
+-  // Callers other than the settings dialog may not know about cookies yet.
++  // Callers other than the settings dialog may not know about cookies or open
++  // tabs yet.
+   if (type_dict.FindBool(prefs::kImportDialogCookies).value_or(false)) {
+     selected_items |= user_data_importer::COOKIES;
+   }
++  if (type_dict.FindBool(prefs::kImportDialogOpenTabs).value_or(false)) {
++    selected_items |= user_data_importer::OPEN_TABS;
++  }
+ 
+   const user_data_importer::SourceProfile& source_profile =
+       importer_list_->GetSourceProfileAt(browser_index);
+@@ -247,6 +251,8 @@ void ImportDataHandler::SendBrowserProfi
+                         (browser_services & user_data_importer::EXTENSIONS) != 0);
+     browser_profile.Set("cookies",
+                         (browser_services & user_data_importer::COOKIES) != 0);
++    browser_profile.Set(
++        "openTabs", (browser_services & user_data_importer::OPEN_TABS) != 0);
+ 
+     browser_profiles.Append(std::move(browser_profile));
+   }
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1273,6 +1273,7 @@ void AddImportDataStrings(content::WebUI
+       // abusing some strings here so _we_ don't have to localize them
+       {"importExtensions", IDS_EXTENSIONS_TOOLBAR_TITLE},
+       {"importCookies", IDS_COOKIES_COOKIES},
++      {"importOpenTabs", IDS_SETTINGS_OPEN_TABS_CHECKBOX_LABEL},
+       {"importSearch", IDS_SETTINGS_IMPORT_SEARCH_ENGINES_CHECKBOX},
+       {"importAutofillFormData",
+        IDS_SETTINGS_IMPORT_AUTOFILL_FORM_DATA_CHECKBOX},
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -259,6 +259,9 @@ void SettingsUI::RegisterProfilePrefs(
+   registry->RegisterBooleanPref(prefs::kImportDialogExtensions, true);
+   // Copying sign-ins over is opt-in.
+   registry->RegisterBooleanPref(prefs::kImportDialogCookies, false);
++  // Opening the windows of another browser right away could come as a
++  // surprise, so it is opt-in too.
++  registry->RegisterBooleanPref(prefs::kImportDialogOpenTabs, false);
+   registry->RegisterDictionaryPref(prefs::kDeviceTabVisibilityHiddenSessions);
+ }
+ 
+--- /dev/null
++++ b/chrome/common/importer/imported_session_mojom_traits.cc
+@@ -0,0 +1,66 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/common/importer/imported_session_mojom_traits.h"
++
++#include "mojo/public/cpp/base/string16_mojom_traits.h"
++#include "mojo/public/cpp/base/time_mojom_traits.h"
++#include "ui/gfx/geometry/mojom/geometry_mojom_traits.h"
++#include "url/mojom/url_gurl_mojom_traits.h"
++
++namespace mojo {
++
++// static
++bool StructTraits<chrome::mojom::ImportedTabGroupDataView, ImportedTabGroup>::
++    Read(chrome::mojom::ImportedTabGroupDataView data, ImportedTabGroup* out) {
++  out->collapsed = data.collapsed();
++  return data.ReadId(&out->id) && data.ReadTitle(&out->title) &&
++         data.ReadColor(&out->color);
++}
++
++// static
++bool StructTraits<
++    chrome::mojom::ImportedNavigationDataView,
++    ImportedNavigation>::Read(chrome::mojom::ImportedNavigationDataView data,
++                              ImportedNavigation* out) {
++  return data.ReadUrl(&out->url) && data.ReadTitle(&out->title);
++}
++
++// static
++bool StructTraits<chrome::mojom::ImportedTabDataView, ImportedTab>::Read(
++    chrome::mojom::ImportedTabDataView data,
++    ImportedTab* out) {
++  out->current_navigation = data.current_navigation();
++  out->pinned = data.pinned();
++  return data.ReadNavigations(&out->navigations) &&
++         data.ReadGroupId(&out->group_id) &&
++         data.ReadLastActiveTime(&out->last_active_time);
++}
++
++// static
++bool StructTraits<chrome::mojom::ImportedWindowDataView, ImportedWindow>::Read(
++    chrome::mojom::ImportedWindowDataView data,
++    ImportedWindow* out) {
++  out->maximized = data.maximized();
++  out->selected_tab = data.selected_tab();
++  return data.ReadBounds(&out->bounds) && data.ReadTabs(&out->tabs) &&
++         data.ReadGroups(&out->groups);
++}
++
++// static
++bool StructTraits<chrome::mojom::ImportedSessionCommandDataView,
++                  ImportedSessionCommand>::
++    Read(chrome::mojom::ImportedSessionCommandDataView data,
++         ImportedSessionCommand* out) {
++  out->id = data.id();
++  return data.ReadContents(&out->contents);
++}
++
++// static
++bool StructTraits<chrome::mojom::ImportedSessionDataView, ImportedSession>::
++    Read(chrome::mojom::ImportedSessionDataView data, ImportedSession* out) {
++  return data.ReadCommands(&out->commands) && data.ReadWindows(&out->windows);
++}
++
++}  // namespace mojo
+--- /dev/null
++++ b/chrome/common/importer/imported_session_mojom_traits.h
+@@ -0,0 +1,124 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_COMMON_IMPORTER_IMPORTED_SESSION_MOJOM_TRAITS_H_
++#define CHROME_COMMON_IMPORTER_IMPORTED_SESSION_MOJOM_TRAITS_H_
++
++#include <stdint.h>
++
++#include <string>
++#include <vector>
++
++#include "base/time/time.h"
++#include "chrome/common/importer/imported_session.h"
++#include "chrome/common/importer/profile_import.mojom-shared.h"
++#include "mojo/public/cpp/bindings/struct_traits.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++namespace mojo {
++
++template <>
++struct StructTraits<chrome::mojom::ImportedTabGroupDataView, ImportedTabGroup> {
++  static const std::string& id(const ImportedTabGroup& group) {
++    return group.id;
++  }
++  static const std::u16string& title(const ImportedTabGroup& group) {
++    return group.title;
++  }
++  static const std::string& color(const ImportedTabGroup& group) {
++    return group.color;
++  }
++  static bool collapsed(const ImportedTabGroup& group) {
++    return group.collapsed;
++  }
++  static bool Read(chrome::mojom::ImportedTabGroupDataView data,
++                   ImportedTabGroup* out);
++};
++
++template <>
++struct StructTraits<chrome::mojom::ImportedNavigationDataView,
++                    ImportedNavigation> {
++  static const GURL& url(const ImportedNavigation& navigation) {
++    return navigation.url;
++  }
++  static const std::u16string& title(const ImportedNavigation& navigation) {
++    return navigation.title;
++  }
++  static bool Read(chrome::mojom::ImportedNavigationDataView data,
++                   ImportedNavigation* out);
++};
++
++template <>
++struct StructTraits<chrome::mojom::ImportedTabDataView, ImportedTab> {
++  static const std::vector<ImportedNavigation>& navigations(
++      const ImportedTab& tab) {
++    return tab.navigations;
++  }
++  static int32_t current_navigation(const ImportedTab& tab) {
++    return tab.current_navigation;
++  }
++  static bool pinned(const ImportedTab& tab) { return tab.pinned; }
++  static const std::string& group_id(const ImportedTab& tab) {
++    return tab.group_id;
++  }
++  static base::Time last_active_time(const ImportedTab& tab) {
++    return tab.last_active_time;
++  }
++  static bool Read(chrome::mojom::ImportedTabDataView data, ImportedTab* out);
++};
++
++template <>
++struct StructTraits<chrome::mojom::ImportedWindowDataView, ImportedWindow> {
++  static const gfx::Rect& bounds(const ImportedWindow& window) {
++    return window.bounds;
++  }
++  static bool maximized(const ImportedWindow& window) {
++    return window.maximized;
++  }
++  static const std::vector<ImportedTab>& tabs(const ImportedWindow& window) {
++    return window.tabs;
++  }
++  static int32_t selected_tab(const ImportedWindow& window) {
++    return window.selected_tab;
++  }
++  static const std::vector<ImportedTabGroup>& groups(
++      const ImportedWindow& window) {
++    return window.groups;
++  }
++  static bool Read(chrome::mojom::ImportedWindowDataView data,
++                   ImportedWindow* out);
++};
++
++template <>
++struct StructTraits<chrome::mojom::ImportedSessionCommandDataView,
++                    ImportedSessionCommand> {
++  static uint8_t id(const ImportedSessionCommand& command) {
++    return command.id;
++  }
++  static const std::vector<uint8_t>& contents(
++      const ImportedSessionCommand& command) {
++    return command.contents;
++  }
++  static bool Read(chrome::mojom::ImportedSessionCommandDataView data,
++                   ImportedSessionCommand* out);
++};
++
++template <>
++struct StructTraits<chrome::mojom::ImportedSessionDataView, ImportedSession> {
++  static const std::vector<ImportedSessionCommand>& commands(
++      const ImportedSession& session) {
++    return session.commands;
++  }
++  static const std::vector<ImportedWindow>& windows(
++      const ImportedSession& session) {
++    return session.windows;
++  }
++  static bool Read(chrome::mojom::ImportedSessionDataView data,
++                   ImportedSession* out);
++};
++
++}  // namespace mojo
++
++#endif  // CHROME_COMMON_IMPORTER_IMPORTED_SESSION_MOJOM_TRAITS_H_
