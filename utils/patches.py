@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from _common import get_logger, parse_series, add_common_params
+from mount import find_sources, mount_sources
 
 
 def _find_patch_from_env():
@@ -110,9 +111,22 @@ def dry_run_check(patch_path, tree_path, patch_bin_path=None):
     return result.returncode, result.stdout, result.stderr
 
 
+def _mount_sources_for(patch_paths, tree_path):
+    """Copies chromium/ into tree_path, if the patches' directory has one next to it"""
+    if not patch_paths:
+        return
+    for parent in patch_paths[0].parents:
+        if (parent / 'series').is_file():
+            sources_dir = find_sources(parent)
+            if sources_dir and mount_sources(sources_dir, tree_path):
+                raise RuntimeError(f'{tree_path} already has different files from {sources_dir}')
+            return
+
+
 def apply_patches(patch_path_iter, tree_path, reverse=False, patch_bin_path=None, fuzz=True):
     """
-    Applies or reverses a list of patches
+    Applies or reverses a list of patches. When applying, files from the
+    chromium/ directory next to the patches are copied into the tree first.
 
     tree_path is the pathlib.Path of the source tree to patch
     patch_path_iter is a list or tuple of pathlib.Path to patch files to apply
@@ -121,11 +135,14 @@ def apply_patches(patch_path_iter, tree_path, reverse=False, patch_bin_path=None
         See find_and_check_patch() for logic to find "patch"
 
     Raises ValueError if the patch binary could not be found.
+    Raises RuntimeError if the tree already has different files at those paths.
     """
     patch_paths = list(patch_path_iter)
     patch_bin_path = find_and_check_patch(patch_bin_path=patch_bin_path)
     if reverse:
         patch_paths.reverse()
+    else:
+        _mount_sources_for(patch_paths, tree_path)
 
     logger = get_logger()
     for patch_path, patch_num in zip(patch_paths, range(1, len(patch_paths) + 1)):
@@ -228,7 +245,9 @@ def main():
     subparsers = parser.add_subparsers()
 
     apply_parser = subparsers.add_parser(
-        'apply', help='Applies patches (in GNU Quilt format) to the specified source tree')
+        'apply',
+        help=('Applies patches (in GNU Quilt format) to the specified source tree. '
+              'A chromium directory next to a patches directory is copied in first.'))
     apply_parser.add_argument('--patch-bin',
                               help='The GNU patch command to use. Omit to find it automatically.')
     apply_parser.add_argument('target', type=Path, help='The directory tree to apply patches onto.')
