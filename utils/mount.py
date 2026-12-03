@@ -14,7 +14,7 @@ from pathlib import Path, PurePath
 
 from _common import ENCODING, get_logger, add_common_params
 from mount_manifest import digest_of, origin_of, read_manifest, write_manifest
-from patch_scan import patched_paths
+from patch_scan import has_series, scan_patches, stray_files
 
 SOURCES_DIR = 'chromium'
 
@@ -180,6 +180,19 @@ def mount_sources(sources_dir, tree, symlink=False, patched=frozenset()):
     return conflicts
 
 
+def mount_file(sources_dir, tree, path):
+    """Links one file of sources_dir into tree and adds it to the manifest"""
+    sources_dir = Path(os.path.realpath(sources_dir))
+    source = sources_dir / path
+    link = source.suffix not in _REWRITTEN_SUFFIXES
+    _place(source, tree / path, link)
+
+    sections = read_manifest(tree)
+    mounted = sections.setdefault(origin_of(sources_dir, tree), {})
+    mounted[path] = '' if link else digest_of(source.read_bytes())
+    write_manifest(tree, sections)
+
+
 def detach_paths(tree, paths):
     """Replaces mounted links in tree with copies, so that patches can change them"""
     sections = read_manifest(tree)
@@ -223,13 +236,24 @@ def _mount_callback(args, parser_error):
     if not args.dir.is_dir():
         parser_error(f'directory does not exist: {args.dir}')
 
-    patched = patched_paths(args.patches)
-    conflicts = mount_sources(args.dir, args.tree, symlink=args.symlink, patched=patched)
+    patches_dirs = list(args.patches)
+    own_patches = args.dir.resolve().parent / 'patches'
+    # Also scan the main repo's patches, args.patches lacks them when unmerged
+    if args.symlink and has_series(own_patches):
+        patches_dirs.append(own_patches)
+
+    scan = scan_patches(patches_dirs)
+    conflicts = mount_sources(args.dir, args.tree, symlink=args.symlink, patched=scan.touched)
     for path in conflicts:
         get_logger().error('Differs from the source, not linked: %s', path)
 
     if conflicts:
         sys.exit(1)
+
+    if args.symlink:
+        for path in stray_files(args.dir, source_files(args.dir), args.tree, scan):
+            get_logger().warning('Listed in a GN file but not in %s/, run new_source.py on it: %s',
+                                 SOURCES_DIR, path)
 
 
 def _detach_callback(args, parser_error):

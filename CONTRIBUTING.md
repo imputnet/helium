@@ -70,7 +70,9 @@ When working in a platform repository, the usual workflow is:
 1. Load the development environment.
 1. Merge the patch series and push all patches.
 1. Use `quilt` in `build/src` to create or edit a patch.
-1. Run `he mount` after adding or removing files in `chromium/`.
+1. Create new files with `he add <path>`, or run it on a file you already
+   created in `build/src`. Run `he mount` after removing or renaming files
+   in `chromium/`.
 1. Refresh patches after your changes.
 1. Unmerge the series, verify, commit.
 
