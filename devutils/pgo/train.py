@@ -63,6 +63,17 @@ def profile_env(work_dir):
     return dict(os.environ, LLVM_PROFILE_FILE=str(profraw_dir / 'default-%2m.profraw'))
 
 
+def driver_profiles(args):
+    """Returns how the names of the profiles that chromedriver writes start"""
+    work_dir = args.work_dir / 'chromedriver'
+    shutil.rmtree(work_dir, ignore_errors=True)
+    subprocess.run([args.build_dir / common.exe('chromedriver'), '--version'],
+                   env=profile_env(work_dir),
+                   check=True,
+                   capture_output=True)
+    return {path.name.rpartition('_')[0] for path in (work_dir / 'profraw').glob('*.profraw')}
+
+
 def run_attempt(name, args, browser_config, work_dir):
     """Runs a benchmark or the ui workload once, and returns its exit code"""
     shutil.rmtree(work_dir, ignore_errors=True)
@@ -127,7 +138,12 @@ def run_workload(name, args, browser_config):
         else:
             raise RuntimeError(f'{name} failed {args.retries} times')
 
-    if not any((work_dir / 'profraw').glob('*.profraw')):
+    profraw_dir = work_dir / 'profraw'
+    for prefix in args.driver_profiles:
+        for path in profraw_dir.glob(f'{prefix}_*.profraw'):
+            path.unlink()
+
+    if not any(profraw_dir.glob('*.profraw')):
         raise RuntimeError(f'{name} produced no profiles')
 
 
@@ -142,6 +158,7 @@ def run(args):
         args.archives = args.archives.resolve()
 
     (args.work_dir / 'chromium_version.txt').write_text(f'{CHROMIUM_VERSION}\n', encoding='utf-8')
+    args.driver_profiles = driver_profiles(args)
 
     browser_config = common.write_browser_config('helium', args.build_dir,
                                                  args.work_dir / 'browser.json')
