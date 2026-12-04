@@ -1,0 +1,213 @@
+--- a/components/viz/service/display/occlusion_culler.cc
++++ b/components/viz/service/display/occlusion_culler.cc
+@@ -8,6 +8,7 @@
+ #include <cstddef>
+ #include <cstdlib>
+ #include <limits>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/check.h"
+@@ -16,6 +17,7 @@
+ #include "cc/base/region.h"
+ #include "components/viz/common/display/renderer_settings.h"
+ #include "components/viz/common/features.h"
++#include "components/viz/common/quads/aggregated_render_pass.h"
+ #include "components/viz/common/quads/aggregated_render_pass_draw_quad.h"
+ #include "components/viz/common/quads/draw_quad.h"
+ #include "components/viz/common/quads/shared_quad_state.h"
+@@ -282,6 +284,62 @@ void MaybeReduceOccluderComplexity(cc::R
+   }
+ }
+ 
++// The rounded corner mask of a SharedQuadState, in the space of its quads.
++struct RoundedCornerMask {
++  // The boxes around the corners. Empty if the quads can't be split at them.
++  cc::Region corner_boxes;
++  // The pixels within the straight edges of the mask.
++  gfx::Rect interior;
++};
++
++RoundedCornerMask GetRoundedCornerMask(const SharedQuadState& sqs) {
++  const gfx::MaskFilterInfo& mask_filter_info = sqs.mask_filter_info;
++  const gfx::Transform& transform = sqs.quad_to_target_transform;
++  if (!mask_filter_info.HasRoundedCorners() ||
++      mask_filter_info.HasGradientMask() || sqs.sorting_context_id != 0 ||
++      !Is2dAndRightAngledRotationOrPositiveScaleOrTranslation(transform) ||
++      !transform.IsInvertible()) {
++    return {};
++  }
++
++  const gfx::Transform reverse_transform = transform.GetCheckedInverse();
++  const gfx::RRectF& bounds = mask_filter_info.rounded_corner_bounds();
++  RoundedCornerMask mask;
++  for (auto corner :
++       {gfx::RRectF::Corner::kUpperLeft, gfx::RRectF::Corner::kUpperRight,
++        gfx::RRectF::Corner::kLowerRight, gfx::RRectF::Corner::kLowerLeft}) {
++    mask.corner_boxes.Union(cc::MathUtil::MapEnclosingClippedRect(
++        reverse_transform,
++        gfx::ToEnclosingRect(bounds.CornerBoundingRect(corner))));
++  }
++  mask.interior = gfx::ToEnclosedRectIgnoringError(
++      reverse_transform.MapRect(bounds.rect()), 0.001f);
++  return mask;
++}
++
++// Appends a copy of `quad`, which is from `pass`, to the quads of `pass`.
++DrawQuad* AppendCopy(AggregatedRenderPass& pass, const DrawQuad& quad) {
++  DrawQuad* copy = quad.material == DrawQuad::Material::kAggregatedRenderPass
++                       ? pass.CopyFromAndAppendRenderPassDrawQuad(
++                             AggregatedRenderPassDrawQuad::MaterialCast(&quad))
++                       : pass.CopyFromAndAppendDrawQuad(&quad);
++  // Those give the copy the last shared quad state, as when building a pass.
++  copy->shared_quad_state = quad.shared_quad_state;
++  return copy;
++}
++
++// Maps `rects` from the space of the quads of `sqs` to their target.
++std::vector<gfx::Rect> MapToTarget(const SharedQuadState& sqs,
++                                   const std::vector<gfx::Rect>& rects) {
++  std::vector<gfx::Rect> mapped;
++  mapped.reserve(rects.size());
++  for (const gfx::Rect& rect : rects) {
++    mapped.push_back(cc::MathUtil::MapEnclosingClippedRect(
++        sqs.quad_to_target_transform, rect));
++  }
++  return mapped;
++}
++
+ }  // namespace
+ 
+ OcclusionCuller::OcclusionCuller(
+@@ -527,13 +585,119 @@ void OcclusionCuller::RemoveOverdrawQuad
+       ++quad;
+     }
+   }
++
++  // The pieces of a quad split at its corners all stay visible, so they must
++  // draw as seamlessly as the whole quad. CALayers would draw each piece as the
++  // whole quad, and SoftwareRenderer antialiases the edges between them.
++  if (!overlay_processor_->DisableSplittingQuads() &&
++      !resource_provider_->IsSoftware()) {
++    SplitQuadsAtRoundedCorners(frame);
++  }
++}
++
++void OcclusionCuller::SplitQuadsAtRoundedCorners(AggregatedFrame* frame) {
++  const size_t split_limit = settings_.quad_split_limit;
++  for (const auto& pass : frame->render_pass_list) {
++    // The quads to split and their pieces, in the order of the quads.
++    std::vector<std::pair<const DrawQuad*, std::vector<gfx::Rect>>> splits;
++    size_t num_quads = pass->quad_list.size();
++    const SharedQuadState* last_sqs = nullptr;
++    RoundedCornerMask mask;
++    for (auto quad = pass->quad_list.begin(); quad != pass->quad_list.end();) {
++      // The tiles of a layer share its state, so find its corners once and
++      // leave the tiles away from them alone.
++      if (quad->shared_quad_state != last_sqs) {
++        last_sqs = quad->shared_quad_state;
++        mask = GetRoundedCornerMask(*last_sqs);
++      }
++      if (!mask.corner_boxes.Intersects(quad->rect)) {
++        ++quad;
++        continue;
++      }
++
++      // Occlusion culling may already have split the quad into copies that
++      // differ only in their visible rects. All its pieces share one budget.
++      auto group_end = quad;
++      size_t group_size = 0;
++      while (group_end != pass->quad_list.end() &&
++             group_end->shared_quad_state == quad->shared_quad_state &&
++             group_end->rect == quad->rect) {
++        ++group_end;
++        ++group_size;
++      }
++
++      // Split each copy the renderer masks, as it touches a corner, into the
++      // pieces inside and outside the corner boxes, where that's worth it. The
++      // split limit counts every piece, masked or not, so the copies are only
++      // split if all their pieces fit. The renderer drops the mask from pieces
++      // outside the boxes, so a copy reaching past the straight edges of the
++      // mask, which may lie between pixels, stays whole.
++      const size_t group_start = splits.size();
++      size_t num_pieces = 0;
++      for (auto copy = quad; copy != group_end; ++copy) {
++        const gfx::RectF target_rect = cc::MathUtil::MapClippedRect(
++            last_sqs->quad_to_target_transform, gfx::RectF(copy->visible_rect));
++        cc::Region unmasked = copy->visible_rect;
++        unmasked.Subtract(mask.corner_boxes);
++        cc::Region masked = copy->visible_rect;
++        masked.Intersect(mask.corner_boxes);
++        std::vector<gfx::Rect> masked_pieces;
++        std::vector<gfx::Rect>& pieces =
++            splits.emplace_back(*copy, std::vector<gfx::Rect>()).second;
++        if (QuadRoundedCornersBoundsIntersects(*copy, target_rect) &&
++            mask.interior.Contains(copy->visible_rect) && !masked.IsEmpty() &&
++            !unmasked.IsEmpty() &&
++            ReduceComplexity(masked, split_limit, masked_pieces) &&
++            ReduceComplexity(unmasked, split_limit - masked_pieces.size(),
++                             pieces) &&
++            // Weigh the pixels left unmasked where they're drawn, as the
++            // layer may be scaled down.
++            CanSplitDrawQuad(*copy, gfx::ToEnclosingRect(target_rect).size(),
++                             MapToTarget(*last_sqs, masked_pieces))) {
++          pieces.insert(pieces.end(), masked_pieces.begin(),
++                        masked_pieces.end());
++          num_pieces += pieces.size();
++        } else {
++          splits.pop_back();
++          ++num_pieces;
++        }
++      }
++      if (num_pieces >= split_limit) {
++        splits.resize(group_start);
++      } else {
++        num_quads += num_pieces - group_size;
++      }
++      quad = group_end;
++    }
++    if (splits.empty()) {
++      continue;
++    }
++
++    // Inserting copies into a quad list reallocates its storage every time, so
++    // build the list again with all of them at once.
++    QuadList quads(num_quads);
++    quads.swap(pass->quad_list);
++    auto split = splits.begin();
++    for (const DrawQuad* quad : quads) {
++      if (split == splits.end() || split->first != quad) {
++        AppendCopy(*pass, *quad);
++        continue;
++      }
++      for (const gfx::Rect& rect : split->second) {
++        AppendCopy(*pass, *quad)->visible_rect = rect;
++      }
++      ++split;
++    }
++  }
+ }
+ 
+ bool OcclusionCuller::CanSplitDrawQuad(
+     const DrawQuad* quad,
+     const gfx::Size& visible_region_bounding_size,
+     const std::vector<gfx::Rect>& visible_region_rects) {
+-  if (quad->material == DrawQuad::Material::kDebugBorder ||
++  // Render pass quads can't be copied.
++  if (quad->material == DrawQuad::Material::kAggregatedRenderPass ||
++      quad->material == DrawQuad::Material::kDebugBorder ||
+       quad->material == DrawQuad::Material::kVideoHole) {
+     return false;
+   }
+--- a/components/viz/service/display/occlusion_culler.h
++++ b/components/viz/service/display/occlusion_culler.h
+@@ -33,6 +33,8 @@ class VIZ_SERVICE_EXPORT OcclusionCuller
+   void RemoveOverdrawQuads(AggregatedFrame* frame);
+ 
+  private:
++  void SplitQuadsAtRoundedCorners(AggregatedFrame* frame);
++
+   // Decides whether or not a DrawQuad should be split into a more complex
+   // visible region in order to avoid overdraw.
+   bool CanSplitDrawQuad(const DrawQuad* quad,
