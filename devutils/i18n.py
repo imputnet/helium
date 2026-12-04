@@ -27,7 +27,7 @@ def parse_args():
                       '--platforms-dir',
                       type=Path,
                       default=PLATFORMS_DIR,
-                      help='Path where platform repos will be cloned')
+                      help='Path where the onboarding repo will be cloned')
     base.add_argument('-o',
                       '--output',
                       type=Path,

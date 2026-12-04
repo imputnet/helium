@@ -4,6 +4,7 @@
 
 #include "chrome/browser/ui/views/helium/native_frame_materials.h"
 
+#include "build/build_config.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 #include "chrome/browser/ui/ui_features.h"
@@ -45,8 +46,12 @@ bool ShouldUseNativeFrameMaterials(const views::View* view) {
 }
 
 bool PlatformSupportsNativeFrameMaterials(const BrowserView& browser_view) {
-  // Enabled by the platform patch that implements the material.
+#if BUILDFLAG(IS_MAC)
+  return true;
+#else
+  // Enabled by the platform that implements the material.
   return false;
+#endif
 }
 
 }  // namespace helium

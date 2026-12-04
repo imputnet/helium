@@ -1,0 +1,326 @@
+--- a/components/os_crypt/common/keychain_password_mac.h
++++ b/components/os_crypt/common/keychain_password_mac.h
+@@ -5,9 +5,12 @@
+ #ifndef COMPONENTS_OS_CRYPT_COMMON_KEYCHAIN_PASSWORD_MAC_H_
+ #define COMPONENTS_OS_CRYPT_COMMON_KEYCHAIN_PASSWORD_MAC_H_
+ 
++#include <Security/Security.h>
++
+ #include <string>
+ 
+ #include "base/memory/raw_ref.h"
++#include "base/types/expected.h"
+ 
+ namespace crypto::apple {
+ class KeychainV2;
+@@ -36,6 +39,10 @@ class KeychainPassword {
+   // empty string is returned.
+   std::string GetPassword() const;
+ 
++  // As above, but preserves the Keychain error when access fails.
++  // The caller needs to distinguish denied access from errors it can retry.
++  base::expected<std::string, OSStatus> GetPasswordWithError() const;
++
+   // The service and account names used in Chrome's Safe Storage keychain item.
+   static KeychainNameType& GetServiceName();
+   static KeychainNameType& GetAccountName();
+--- a/components/os_crypt/common/keychain_password_mac.mm
++++ b/components/os_crypt/common/keychain_password_mac.mm
+@@ -44,9 +44,8 @@ enum class FindGenericPasswordResult {
+ };
+ 
+ // Generates a random password and adds it to the Keychain.  The added password
+-// is returned from the function.  If an error occurs, an empty password is
+-// returned.
+-std::string AddRandomPasswordToKeychain(KeychainV2& keychain,
++// is returned from the function. If an error occurs, its OSStatus is returned.
++base::expected<std::string, OSStatus> AddRandomPasswordToKeychain(KeychainV2& keychain,
+                                         const std::string& service_name,
+                                         const std::string& account_name) {
+   // Generate a password with 128 bits of randomness.
+@@ -58,7 +57,7 @@ std::string AddRandomPasswordToKeychain(
+ 
+   if (error != noErr) {
+     OSSTATUS_DLOG(ERROR, error) << "Keychain add failed";
+-    return std::string();
++    return base::unexpected(error);
+   }
+ 
+   return password;
+@@ -84,6 +83,11 @@ KeychainPassword::KeychainPassword(Keych
+ KeychainPassword::~KeychainPassword() = default;
+ 
+ std::string KeychainPassword::GetPassword() const {
++  return GetPasswordWithError().value_or(std::string());
++}
++
++base::expected<std::string, OSStatus>
++KeychainPassword::GetPasswordWithError() const {
+   FindGenericPasswordResult uma_result;
+   absl::Cleanup log_uma_result = [&uma_result] {
+     base::UmaHistogramEnumeration("OSCrypt.Mac.FindGenericPasswordResult",
+@@ -108,5 +112,5 @@ std::string KeychainPassword::GetPasswor
+   uma_result = FindGenericPasswordResult::kErrorOccurred;
+   base::UmaHistogramSparse("OSCrypt.Mac.FindGenericPasswordError",
+                            password.error());
+-  return std::string();
++  return base::unexpected(password.error());
+ }
+--- a/components/os_crypt/async/browser/keychain_key_provider.h
++++ b/components/os_crypt/async/browser/keychain_key_provider.h
+@@ -5,14 +5,17 @@
+ #ifndef COMPONENTS_OS_CRYPT_ASYNC_BROWSER_KEYCHAIN_KEY_PROVIDER_H_
+ #define COMPONENTS_OS_CRYPT_ASYNC_BROWSER_KEYCHAIN_KEY_PROVIDER_H_
+ 
++#include <Security/Security.h>
+ #include <stdint.h>
+ 
+ #include <string>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
++#include "base/functional/callback.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/types/expected.h"
+ #include "components/os_crypt/async/browser/key_provider.h"
+ 
+@@ -30,6 +33,16 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) K
+   KeychainKeyProvider();
+   KeychainKeyProvider(std::string key_tag,
+                       base::span<const uint8_t> pbkdf2_salt);
++
++  // Retries failed reads before invoking `on_failure` once on the calling
++  // sequence.
++  // On failure, key initialization remains pending so consumers cannot discard
++  // data that they cannot decrypt. The caller must handle the startup failure.
++  explicit KeychainKeyProvider(base::OnceClosure on_failure);
++  KeychainKeyProvider(std::string key_tag,
++                      base::span<const uint8_t> pbkdf2_salt,
++                      base::OnceClosure on_failure);
++
+   KeychainKeyProvider(const KeychainKeyProvider&) = delete;
+   KeychainKeyProvider& operator=(const KeychainKeyProvider&) = delete;
+   ~KeychainKeyProvider() override;
+@@ -52,9 +65,18 @@ class COMPONENT_EXPORT(OS_CRYPT_ASYNC) K
+   void GetKey(KeyCallback callback) override;
+   bool UseForEncryption() override;
+ 
++  void GetKeyWithRetries(KeyCallback callback, int retries_remaining);
++  void OnKeyReceived(KeyCallback callback,
++                     int retries_remaining,
++                     base::expected<Encryptor::Key, OSStatus> key);
++
+   raw_ptr<crypto::apple::KeychainV2> keychain_for_testing_ = nullptr;
+   const std::string key_tag_;
+   const std::vector<uint8_t> pbkdf2_salt_;
++  // Keep the failure policy after the one-shot notification is consumed.
++  const bool fail_closed_on_error_ = false;
++  base::OnceClosure on_failure_;
++  base::WeakPtrFactory<KeychainKeyProvider> weak_factory_{this};
+ };
+ 
+ }  // namespace os_crypt_async
+--- a/components/os_crypt/async/browser/keychain_key_provider.mm
++++ b/components/os_crypt/async/browser/keychain_key_provider.mm
+@@ -15,7 +15,10 @@
+ #include "base/containers/span.h"
+ #include "base/containers/to_vector.h"
+ #include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "base/types/expected.h"
+ #include "components/os_crypt/async/common/algorithm.mojom.h"
+ #include "components/os_crypt/common/keychain_password_mac.h"
+@@ -36,8 +39,11 @@ constexpr auto kDefaultSalt =
+     std::to_array<uint8_t>({'s', 'a', 'l', 't', 'y', 's', 'a', 'l', 't'});
+ constexpr size_t kIterations = 1003;
+ 
++constexpr int kMaxKeychainRetries = 3;
++constexpr base::TimeDelta kKeychainRetryDelay = base::Seconds(1);
++
+ // This function runs on a worker thread and performs blocking Keychain IO.
+-base::expected<Encryptor::Key, KeyProvider::KeyError> GetKeyTask(
++base::expected<Encryptor::Key, OSStatus> GetKeyTask(
+     crypto::SubtlePassKey subtle_passkey,
+     base::span<const uint8_t> pbkdf2_salt,
+     crypto::apple::KeychainV2* keychain_for_testing) {
+@@ -55,17 +61,18 @@ base::expected<Encryptor::Key, KeyProvid
+   }
+ 
+   KeychainPassword keychain_password(*keychain_to_use);
+-  std::string password = keychain_password.GetPassword();
+-
+-  // `password` can be an empty string if keychain access is denied by the user
+-  // or some other error occurs.
+-  if (password.empty()) {
+-    return base::unexpected(KeyProvider::KeyError::kTemporarilyUnavailable);
++  auto password = keychain_password.GetPasswordWithError();
++  if (!password.has_value()) {
++    return base::unexpected(password.error());
++  }
++  if (password->empty()) {
++    return base::unexpected(errSecDecode);
+   }
+ 
++  // Derive the key here so the Keychain secret stays local to this worker task.
+   std::array<uint8_t, kDerivedKeySize> key_bytes;
+   crypto::kdf::Pbkdf2HmacSha1({.iterations = kIterations},
+-                              base::as_byte_span(password), pbkdf2_salt,
++                              base::as_byte_span(*password), pbkdf2_salt,
+                               key_bytes, subtle_passkey);
+ 
+   return Encryptor::Key(key_bytes, mojom::Algorithm::kAES128CBC);
+@@ -80,6 +87,18 @@ KeychainKeyProvider::KeychainKeyProvider
+                                          base::span<const uint8_t> pbkdf2_salt)
+     : key_tag_(std::move(key_tag)), pbkdf2_salt_(base::ToVector(pbkdf2_salt)) {}
+ 
++KeychainKeyProvider::KeychainKeyProvider(base::OnceClosure on_failure)
++    : KeychainKeyProvider(kDefaultKeyTag, kDefaultSalt, std::move(on_failure)) {
++}
++
++KeychainKeyProvider::KeychainKeyProvider(std::string key_tag,
++                                         base::span<const uint8_t> pbkdf2_salt,
++                                         base::OnceClosure on_failure)
++    : key_tag_(std::move(key_tag)),
++      pbkdf2_salt_(base::ToVector(pbkdf2_salt)),
++      fail_closed_on_error_(true),
++      on_failure_(std::move(on_failure)) {}
++
+ KeychainKeyProvider::KeychainKeyProvider(
+     crypto::apple::KeychainV2* keychain_for_testing)
+     : KeychainKeyProvider(keychain_for_testing, kDefaultKeyTag, kDefaultSalt) {}
+@@ -95,6 +114,11 @@ KeychainKeyProvider::KeychainKeyProvider
+ KeychainKeyProvider::~KeychainKeyProvider() = default;
+ 
+ void KeychainKeyProvider::GetKey(KeyCallback callback) {
++  GetKeyWithRetries(std::move(callback), kMaxKeychainRetries);
++}
++
++void KeychainKeyProvider::GetKeyWithRetries(KeyCallback callback,
++                                          int retries_remaining) {
+   // Apple's documentation [1] recommends accessing the keychain on a worker
+   // thread. [1]
+   // https://developer.apple.com/documentation/security/secitemcopymatching%28_%3A_%3A%29#Performance-considerations
+@@ -102,7 +126,45 @@ void KeychainKeyProvider::GetKey(KeyCall
+       FROM_HERE, {base::TaskPriority::USER_BLOCKING, base::MayBlock()},
+       base::BindOnce(&GetKeyTask, crypto::SubtlePassKey{}, pbkdf2_salt_,
+                      keychain_for_testing_),
+-      base::BindOnce(std::move(callback), key_tag_));
++      base::BindOnce(&KeychainKeyProvider::OnKeyReceived,
++                     weak_factory_.GetWeakPtr(), std::move(callback),
++                     retries_remaining));
++}
++
++void KeychainKeyProvider::OnKeyReceived(
++    KeyCallback callback,
++    int retries_remaining,
++    base::expected<Encryptor::Key, OSStatus> key) {
++  if (key.has_value()) {
++    std::move(callback).Run(key_tag_, std::move(*key));
++    return;
++  }
++
++  if (!fail_closed_on_error_) {
++    std::move(callback).Run(
++        key_tag_, base::unexpected(KeyError::kTemporarilyUnavailable));
++    return;
++  }
++
++  // Give Keychain errors a few chances to clear while data loading stays paused.
++  // Do not repeat an authentication prompt after access was denied or canceled.
++  if (retries_remaining > 0 && key.error() != errSecAuthFailed &&
++      key.error() != errSecUserCanceled) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&KeychainKeyProvider::GetKeyWithRetries,
++                       weak_factory_.GetWeakPtr(), std::move(callback),
++                       retries_remaining - 1),
++        kKeychainRetryDelay);
++    return;
++  }
++
++  // Deliberately do not run the key callback: that would let data loading proceed
++  // without a key and could delete cookies or reset protected preferences.
++  // Keep it waiting while the browser shows the error and exits.
++  if (on_failure_) {
++    std::move(on_failure_).Run();
++  }
+ }
+ 
+ bool KeychainKeyProvider::UseForEncryption() {
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -12162,6 +12162,9 @@ Check your passwords anytime in <ph name
+       </if> <!-- not is_android -->
+ 
+       <if expr="is_macosx">
++        <message name="IDS_KEYCHAIN_STARTUP_ERROR" desc="Startup error shown when the browser cannot access its macOS Keychain encryption key.">
++          Helium couldn't access the macOS Keychain. To protect your data, the browser will close. If prompted by macOS, allow access to Helium's encryption key. Quit any other copies of Helium, then reopen it.
++        </message>
+         <!-- Confirm to quit panel -->
+         <message name="IDS_CONFIRM_TO_QUIT_DESCRIPTION" desc="Instructions for how the user should confirm quitting.">
+           Hold <ph name="KEY_EQUIVALENT">$1<ex>⌘Q</ex></ph> to Quit
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -291,8 +291,13 @@ void OnLocalStatePrefsLoaded();
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++#include <stdlib.h>
++
++#include "base/process/process.h"
+ #include "base/types/expected.h"
++#include "chrome/browser/ui/simple_message_box.h"
+ #include "chrome/common/chrome_paths_internal.h"
++#include "chrome/grit/generated_resources.h"
+ #include "components/os_crypt/async/browser/key_provider.h"
+ #include "components/os_crypt/async/browser/keychain_key_provider.h"
+ #endif
+@@ -350,6 +355,23 @@ class UnavailableKeyProvider : public os
+ using content::BrowserThread;
+ using content::ChildProcessSecurityPolicy;
+ 
++#if BUILDFLAG(IS_MAC)
++namespace {
++
++void ShowKeychainStartupError() {
++  chrome::ShowWarningMessageBoxAsync(
++      gfx::NativeWindow(), l10n_util::GetStringUTF16(IDS_PRODUCT_NAME),
++      l10n_util::GetStringUTF16(IDS_KEYCHAIN_STARTUP_ERROR),
++      base::BindOnce([](chrome::MessageBoxResult) {
++        // Profile initialization is still waiting for the key.
++        // Exit without flushing partially initialized preferences.
++        base::Process::TerminateCurrentProcessImmediately(EXIT_FAILURE);
++      }));
++}
++
++}  // namespace
++#endif  // BUILDFLAG(IS_MAC)
++
+ BrowserProcessImpl::BrowserProcessImpl(StartupData* startup_data)
+     : startup_data_(startup_data),
+       browser_policy_connector_(startup_data->chrome_feature_list_creator()
+@@ -1706,7 +1728,8 @@ void BrowserProcessImpl::PreMainMessageL
+         chrome::IsUsingDefaultDataDirectory().value_or(false)) {
+       providers.emplace_back(
+           /*precedence=*/10u,
+-          std::make_unique<os_crypt_async::KeychainKeyProvider>());
++          std::make_unique<os_crypt_async::KeychainKeyProvider>(
++              base::BindOnce(&ShowKeychainStartupError)));
+     } else {
+       constexpr auto kCustomUserDataSalt =
+           std::to_array<uint8_t>({'p', 'e', 'p', 'p', 'e', 'r'});
+@@ -1715,7 +1738,8 @@ void BrowserProcessImpl::PreMainMessageL
+       providers.emplace_back(
+           /*precedence=*/15u,
+           std::make_unique<os_crypt_async::KeychainKeyProvider>(
+-              "v11", kCustomUserDataSalt));
++              "v11", kCustomUserDataSalt,
++              base::BindOnce(&ShowKeychainStartupError)));
+     }
+   }
+ #endif  // BUILDFLAG(IS_MAC)

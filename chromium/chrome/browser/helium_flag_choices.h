@@ -54,6 +54,9 @@ constexpr const char kHeliumNativeFrameMaterialsCommandLine[] =
     "helium-native-frame-materials";
 constexpr const char kHeliumHidePageActionsCommandLine[] =
     "helium-hide-page-actions";
+
+constexpr const char kMiddleClickPasteEnabledCommandLine[] =
+    "helium-middle-click-paste-enabled";
 }  // namespace helium
 
 #endif /* CHROME_BROWSER_HELIUM_FLAG_CHOICES_H_ */
