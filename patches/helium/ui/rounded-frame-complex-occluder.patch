@@ -1,0 +1,142 @@
+--- a/components/viz/service/display/occlusion_culler.cc
++++ b/components/viz/service/display/occlusion_culler.cc
+@@ -91,10 +91,13 @@ gfx::Rect SafeConvertRectForRegion(const
+   return safe_rect;
+ }
+ 
++// `layer_region` is the part of the layer that `bounds` clips. It decides
++// whether the complex occluder or the inset rect covers more.
+ cc::Region GetOccludingRegionForRRectF(
+     const gfx::RRectF& bounds,
+     bool generate_complex_occluder_for_rounded_corners,
+-    int minumum_quad_size_with_rounded_corners) {
++    int minumum_quad_size_with_rounded_corners,
++    const cc::Region& layer_region) {
+   gfx::RectF bounds_f = bounds.rect();
+   if (bounds.GetType() == gfx::RRectF::Type::kRect ||
+       bounds.GetType() == gfx::RRectF::Type::kEmpty) {
+@@ -146,27 +149,28 @@ cc::Region GetOccludingRegionForRRectF(
+   const bool uniform_bottom_corners =
+       lower_left == lower_right || lower_left.IsZero() || lower_right.IsZero();
+ 
++  // Compute integer border between the three rects and round towards R2 in
++  // both cases. This ensures that we do not accidentally intersect with any
++  // of the rounded corners.
++  const int r2_top =
++      base::ClampCeil(bounds_f.y() + std::max(top_left.y(), top_right.y()));
++  const int r2_bottom =
++      base::ClampFloor(bounds_f.y() + bounds_f.height() -
++                       std::max(lower_left.y(), lower_right.y()));
++
++  // Large corners on opposite sides can reach past each other, so that R1 and
++  // R3 overlap. Each would then cover part of a corner on the other side.
+   const bool should_generate_complex_occluder =
+       generate_complex_occluder_for_rounded_corners && uniform_top_corners &&
+-      uniform_bottom_corners &&
++      uniform_bottom_corners && r2_top <= r2_bottom &&
+       bounds_f.size().GetArea() >= minumum_quad_size_with_rounded_corners;
++  cc::Region occluding_region;
+   if (should_generate_complex_occluder) {
+-    cc::Region occluding_region;
+-
+     static constexpr auto union_rect(
+         [](const gfx::RectF& rect_f, cc::Region& region) {
+           region.Union(gfx::ToEnclosedRect(rect_f));
+         });
+ 
+-    // Compute integer border between the three rects and round towards R2 in
+-    // both cases. This ensures that we do not accidentally intersect with any
+-    // of the rounded corners.
+-    const int r2_top =
+-        base::ClampCeil(bounds_f.y() + std::max(top_left.y(), top_right.y()));
+-    const int r2_bottom =
+-        base::ClampFloor(bounds_f.y() + bounds_f.height() -
+-                         std::max(lower_left.y(), lower_right.y()));
+-
+     {
+       // R1
+       const int y = base::ClampCeil(bounds_f.y());
+@@ -198,8 +202,6 @@ cc::Region GetOccludingRegionForRRectF(
+         union_rect(gfx::RectF(x, y, width, height), occluding_region);
+       }
+     }
+-
+-    return occluding_region;
+   }
+ 
+   gfx::RectF occluding_rect = bounds_f;
+@@ -215,8 +217,22 @@ cc::Region GetOccludingRegionForRRectF(
+       std::max(top_left.x(), lower_left.x()) * kInsetCoefficient,
+       std::max(lower_right.y(), lower_left.y()) * kInsetCoefficient,
+       std::max(top_right.x(), lower_right.x()) * kInsetCoefficient));
++  const gfx::Rect inset_rect = gfx::ToEnclosedRect(occluding_rect);
+ 
+-  return gfx::ToEnclosedRect(occluding_rect);
++  // The complex occluder leaves out the corner boxes, which large corners can
++  // make most of the mask, or all of it for a circle, and the layer may lie
++  // within them. Keep the inset rect where it covers more of the layer.
++  if (should_generate_complex_occluder) {
++    cc::Region complex_in_layer = layer_region;
++    complex_in_layer.Intersect(occluding_region);
++    cc::Region inset_in_layer = layer_region;
++    inset_in_layer.Intersect(inset_rect);
++    if (GetCheckedArea(complex_in_layer).ValueOrDefault(INT_MAX) >=
++        GetCheckedArea(inset_in_layer).ValueOrDefault(INT_MAX)) {
++      return occluding_region;
++    }
++  }
++  return inset_rect;
+ }
+ 
+ // Attempts to consolidate rectangles that were only split because of the
+@@ -424,6 +440,10 @@ void OcclusionCuller::RemoveOverdrawQuad
+                   last_sqs->quad_to_target_transform,
+                   last_sqs->visible_quad_layer_rect));
+ 
++          if (last_sqs->clip_rect) {
++            sqs_region_in_target.Intersect(*last_sqs->clip_rect);
++          }
++
+           // If a rounded corner is being applied then the visible rect for the
+           // sqs is actually even smaller. Reduce the rect size to get a
+           // rounded corner adjusted occluding region.
+@@ -431,11 +451,8 @@ void OcclusionCuller::RemoveOverdrawQuad
+             sqs_region_in_target.Intersect(GetOccludingRegionForRRectF(
+                 last_sqs->mask_filter_info.rounded_corner_bounds(),
+                 settings_.generate_complex_occluder_for_rounded_corners,
+-                settings_.minumum_quad_size_with_rounded_corners));
+-          }
+-
+-          if (last_sqs->clip_rect) {
+-            sqs_region_in_target.Intersect(*last_sqs->clip_rect);
++                settings_.minumum_quad_size_with_rounded_corners,
++                sqs_region_in_target));
+           }
+ 
+           if (GetCheckedArea(sqs_region_in_target).ValueOrDefault(INT_MAX) >
+--- a/components/viz/service/display/display.cc
++++ b/components/viz/service/display/display.cc
+@@ -382,9 +382,22 @@ void Display::Initialize(DisplayClient*
+ 
+   damage_tracker_ = std::make_unique<DisplayDamageTracker>(surface_manager_,
+                                                            aggregator_.get());
++  // The corner-aware occluder leaves only the corners of rounded quads
++  // uncovered, but the regions it leaves visible around them need splitting.
++  // SkiaRenderer draws split quads seamlessly, so give it the occluder and the
++  // split limit ChromeOS uses. SoftwareRenderer antialiases the edges between
++  // the pieces, so it keeps the platform's settings.
++  RendererSettings::OcclusionCullerSettings occlusion_culler_settings =
++      settings_.occlusion_culler_settings;
++  if (!software_renderer_) {
++    occlusion_culler_settings.generate_complex_occluder_for_rounded_corners =
++        true;
++    occlusion_culler_settings.quad_split_limit =
++        std::max(occlusion_culler_settings.quad_split_limit, 12);
++  }
+   occlusion_culler_ = std::make_unique<OcclusionCuller>(
+       overlay_processor_.get(), resource_provider_.get(),
+-      settings_.occlusion_culler_settings);
++      occlusion_culler_settings);
+ 
+   if (scheduler_)
+     scheduler_->SetDamageTracker(damage_tracker_.get());
