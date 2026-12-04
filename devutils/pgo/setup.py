@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 import venv
 from pathlib import Path
@@ -39,11 +41,25 @@ def venv_bin(path, name):
     return path / 'bin' / name
 
 
-def gitiles(chromium_version, path, fmt):
+def gitiles(chromium_version, path, fmt, attempts=5):
     """Returns a file or directory of chromium_version from gitiles"""
     url = f'{GOOGLESOURCE}/chromium/src/+/refs/tags/{chromium_version}/{path}?format={fmt}'
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return response.read()
+
+    def read():
+        with urllib.request.urlopen(url, timeout=60) as response:
+            return response.read()
+
+    # it answers 503 now and then
+    for attempt in range(1, attempts):
+        try:
+            return read()
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                raise
+
+            time.sleep(30 * attempt)
+
+    return read()
 
 
 def chromium_revision(chromium_version, path):
