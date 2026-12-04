@@ -15,8 +15,8 @@ for (const b of document.querySelectorAll('button, [role=button]')) {
 
 
 def get(url):
-    """Opens url"""
-    return {'action': 'get', 'url': url, 'timeout': '30s'}
+    """Opens url, and waits for it to load"""
+    return {'action': 'get', 'url': url, 'ready_state': 'complete', 'timeout': '30s'}
 
 
 def wait(duration):
