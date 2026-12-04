@@ -1,0 +1,130 @@
+--- a/chrome/installer/util/helper.cc
++++ b/chrome/installer/util/helper.cc
+@@ -9,6 +9,7 @@
+ #include <string_view>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/containers/span.h"
+ #include "base/files/file_util.h"
+@@ -94,16 +95,24 @@ base::FilePath GetInstallationDirFromPre
+ }
+ 
+ // Returns the default install path given an install level.
+-base::FilePath GetDefaultChromeInstallPathChecked(bool system_install) {
++base::FilePath GetDefaultChromeInstallPathUnchecked(bool system_install) {
+   base::FilePath install_path = GetPathWithEnvironmentFallback(
+       system_install ? base::DIR_PROGRAM_FILES : base::DIR_LOCAL_APP_DATA);
+-
+-  // Later steps assume a valid install path was found.
+-  CHECK(!install_path.empty());
++  if (install_path.empty()) {
++    return {};
++  }
+   return install_path.Append(install_static::GetChromeInstallSubDirectory())
+       .Append(installer::kInstallBinaryDir);
+ }
+ 
++base::FilePath GetDefaultChromeInstallPathChecked(bool system_install) {
++  base::FilePath install_path =
++      GetDefaultChromeInstallPathUnchecked(system_install);
++  // Later setup steps assume a valid install path was found.
++  CHECK(!install_path.empty());
++  return install_path;
++}
++
+ // Returns the path to the installation at `system_install` provided that the
+ // browser is installed and its `UninstallString` points into a valid install
+ // directory.
+@@ -163,6 +172,22 @@ base::span<const int> GetInstallationPat
+   return base::span(kx64PerMachineKeys);
+ }
+ 
++bool IsSameDirectory(const base::FilePath& a, const base::FilePath& b) {
++  if (base::FilePath::CompareEqualIgnoreCase(
++          a.StripTrailingSeparators().value(),
++          b.StripTrailingSeparators().value())) {
++    return true;
++  }
++
++  // Resolve aliases only when needed; normalization can fail for long paths.
++  base::FilePath resolved_a;
++  base::FilePath resolved_b;
++  return base::NormalizeFilePath(a, &resolved_a) &&
++         base::NormalizeFilePath(b, &resolved_b) &&
++         base::FilePath::CompareEqualIgnoreCase(resolved_a.value(),
++                                               resolved_b.value());
++}
++
+ }  // namespace
+ 
+ namespace installer {
+@@ -222,4 +247,49 @@ bool IsCurrentProcessInstalled() {
+   return install_dir.IsParent(this_exe);
+ }
+ 
++bool CanUpdateInstallation(const base::FilePath& browser_exe,
++                           const base::FilePath& module_dir,
++                           const base::Version& version,
++                           bool system_install) {
++  if (!browser_exe.IsAbsolute() || browser_exe.ReferencesParent() ||
++      !module_dir.IsAbsolute() || module_dir.ReferencesParent() ||
++      !version.IsValid() ||
++      !base::FilePath::CompareEqualIgnoreCase(browser_exe.BaseName().value(),
++                                            kChromeExe)) {
++    return false;
++  }
++
++  // Account for setup's GoogleUpdateIsMachine environment override.
++  base::CommandLine command(base::CommandLine::NO_PROGRAM);
++  if (system_install) {
++    command.AppendSwitch(switches::kSystemLevel);
++  }
++  const InitialPreferences prefs(command);
++  bool effective_system_install = false;
++  prefs.GetBool(initial_preferences::kSystemLevel, &effective_system_install);
++  if (effective_system_install != system_install) {
++    return false;
++  }
++
++  // Match setup's CheckPreInstallConditions.
++  if (!system_install) {
++    ProductState user_state;
++    ProductState system_state;
++    if (!user_state.Initialize(false) && system_state.Initialize(true)) {
++      return false;
++    }
++  }
++
++  base::FilePath target = GetInstalledDirectory(system_install);
++  if (target.empty()) {
++    target = GetDefaultChromeInstallPathUnchecked(system_install);
++  }
++  if (target.empty()) {
++    return false;
++  }
++
++  return IsSameDirectory(target, browser_exe.DirName()) &&
++         IsSameDirectory(target.AppendASCII(version.GetString()), module_dir);
++}
++
+ }  // namespace installer.
+--- a/chrome/installer/util/helper.h
++++ b/chrome/installer/util/helper.h
+@@ -52,6 +52,15 @@ base::FilePath FindInstallPath(bool syst
+ // process appears to reside in that Chrome's installation directory.
+ bool IsCurrentProcessInstalled();
+ 
++// Whether an update installer at `system_install` scope would target this
++// browser and its versioned module directory. Includes setup's registry/default
++// path fallback and environment override. Performs blocking filesystem work.
++// `version` is the running Helium version, not the registered product version.
++bool CanUpdateInstallation(const base::FilePath& browser_exe,
++                           const base::FilePath& module_dir,
++                           const base::Version& version,
++                           bool system_install);
++
+ }  // namespace installer
+ 
+ #endif  // CHROME_INSTALLER_UTIL_HELPER_H_

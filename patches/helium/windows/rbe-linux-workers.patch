@@ -1,0 +1,115 @@
+--- a/build/config/siso/windows.star
++++ b/build/config/siso/windows.star
+@@ -7,11 +7,18 @@
+ load("@builtin//struct.star", "module")
+ load("./clang_windows.star", "clang")
+ load("./config.star", "config")
++load("./devtools_frontend.star", "devtools_frontend")
++load("./helium_windows.star", helium_clang = "clang")
+ load("./platform.star", "platform")
+ 
++def compiler(ctx):
++    # NativeLink enables remote-generators on all three build hosts.
++    return helium_clang if config.get(ctx, "remote-generators") else clang
++
+ def __filegroups(ctx):
+     fg = {}
+-    fg.update(clang.filegroups(ctx))
++    fg.update(compiler(ctx).filegroups(ctx))
++    fg.update(devtools_frontend.filegroups(ctx))
+     return fg
+ 
+ __handlers = {}
+@@ -19,7 +26,8 @@ __handlers.update(clang.handlers)
+ 
+ def __step_config(ctx, step_config):
+     config.check(ctx)
+-    step_config = clang.step_config(ctx, step_config)
++    step_config = compiler(ctx).step_config(ctx, step_config)
++    step_config = devtools_frontend.step_config(ctx, step_config)
+     step_config["rules"].extend([
+         {
+             "name": "perfetto/touch_file",
+--- a/build/toolchain/rbe.gni
++++ b/build/toolchain/rbe.gni
+@@ -93,6 +93,12 @@ if (use_siso && rbe_exec_root != rebase_
+ use_reclient_cfgs =
+     use_reclient || (use_remoteexec && (host_os == "win" || host_os == "mac"))
+ 
++# Windows NativeLink supplies its platform and compiler through Siso directly.
++if (use_siso && host_os == "win" && getenv("SISO_REAPI_ADDRESS") != "") {
++  use_reclient_cfgs = use_reclient
++}
++
++
+ declare_args() {
+   # Set to the path of the RBE reclient configuration files.
+   # Configuration file selection based on operating system.
+--- a/build/toolchain/win/setup_toolchain.py
++++ b/build/toolchain/win/setup_toolchain.py
+@@ -323,6 +323,15 @@ def main():
+                 if windows_kits_match is not None:
+                     windows_kits_dir = windows_kits_match.group(1)
+ 
++            if os.environ.get('SISO_REAPI_ADDRESS'):
++                chromium_dir = os.path.abspath(
++                    os.path.join(SCRIPT_DIR, '..', '..', '..'))
++                sys.path.insert(0, os.path.join(
++                    chromium_dir, 'buildtools', 'helium_rbe'))
++                from prepare import stage_includes
++                include = stage_includes(include, chromium_dir)
++                sys.path.pop(0)
++
+             include_I = ['/I' + i for i in include]
+             include_imsvc = ['-imsvc' + i for i in include]
+             libpath_flags = ['-libpath:' + i for i in lib]
+--- a/tools/clang/scripts/update.py
++++ b/tools/clang/scripts/update.py
+@@ -239,8 +239,13 @@ def DownloadAndUnpackPackage(
+ ):
+   cds_file = "%s-%s.tar.xz" % (package_file, version)
+   cds_full_url = GetPlatformUrlPrefix(host_os) + cds_file
++  path_prefixes = None
++  if sys.platform == 'win32' and host_os == 'linux' and package_file == 'clang':
++    # Remote Windows compiles only need the Linux compiler. Headers and runtimes
++    # come from the Windows package; avoid extracting Linux sysroot symlinks.
++    path_prefixes = ['bin/clang']
+   try:
+-    DownloadAndUnpack(cds_full_url, output_dir)
++    DownloadAndUnpack(cds_full_url, output_dir, path_prefixes=path_prefixes)
+   except urllib.error.URLError:
+     print('Failed to download prebuilt clang package %s' % cds_file)
+     print('Use build.py if you want to build locally.')
+--- a/build/config/win/visual_studio_version.gni
++++ b/build/config/win/visual_studio_version.gni
+@@ -44,3 +44,10 @@ if (visual_studio_path == "") {
+ }
+ 
+ visual_studio_version_logs = [ "windows_sdk_version=${windows_sdk_version}" ]
++
++dia_sdk_include = "$visual_studio_path/DIA SDK/include"
++if (host_os == "win" && getenv("SISO_REAPI_ADDRESS") != "") {
++  dia_sdk_include = exec_script("//buildtools/helium_rbe/prepare.py",
++                                [ dia_sdk_include ],
++                                "trim string")
++}
+--- a/third_party/dawn/third_party/directx-shader-compiler/BUILD.gn
++++ b/third_party/dawn/third_party/directx-shader-compiler/BUILD.gn
+@@ -1343,7 +1343,7 @@ template("dxcompiler_sourceset") {
+       deps += [ ":dxcetw-h" ]
+       include_dirs += [
+         "$target_gen_dir/include/dxc/Tracing/dxcetw",  # dxcetw-h
+-        "$visual_studio_path/DIA SDK/include",  # Required for msvc builds
++        dia_sdk_include,  # Required for msvc builds
+       ]
+     }
+ 
+@@ -2534,7 +2534,7 @@ executable("dxc") {
+ 
+   if (is_win) {
+     include_dirs = [
+-      "$visual_studio_path/DIA SDK/include",  # Required for msvc builds
++      dia_sdk_include,  # Required for msvc builds
+     ]
+   }
+ 
