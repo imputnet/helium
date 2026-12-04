@@ -1,0 +1,1597 @@
+--- a/media/base/media_switches.cc
++++ b/media/base/media_switches.cc
+@@ -730,6 +730,10 @@ BASE_FEATURE(kHeadlessCaptionEarlyStart,
+ // Controls headless Live Caption experiment, which is likely unstable.
+ BASE_FEATURE(kHeadlessLiveCaption, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++// Asks the user before installing Widevine and before a site uses it. When
++// disabled, default Chromium behavior is used.
++BASE_FEATURE(kHeliumWidevine, base::FEATURE_DISABLED_BY_DEFAULT);
++
+ // Enables the internal Media Session logic without enabling the Media Session
+ // service.
+ BASE_FEATURE(kInternalMediaSession,
+--- a/media/base/media_switches.h
++++ b/media/base/media_switches.h
+@@ -230,6 +230,7 @@ MEDIA_EXPORT BASE_DECLARE_FEATURE(kHardw
+ MEDIA_EXPORT BASE_DECLARE_FEATURE(kHeadlessCaptionEarlyStart);
+ // Enable experimental headless captions.
+ MEDIA_EXPORT BASE_DECLARE_FEATURE(kHeadlessLiveCaption);
++MEDIA_EXPORT BASE_DECLARE_FEATURE(kHeliumWidevine);
+ MEDIA_EXPORT BASE_DECLARE_FEATURE(kInternalMediaSession);
+ MEDIA_EXPORT BASE_DECLARE_FEATURE(kLiveCaption);
+ MEDIA_EXPORT BASE_DECLARE_FEATURE(kLiveCaptionAutomaticLanguageDownload);
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -1361,6 +1361,14 @@ inline constexpr char kStaticStorageQuot
+ // *************** LOCAL STATE ***************
+ // These are attached to the machine/installation
+ 
++// Whether the user has agreed to download and use Widevine.
++inline constexpr char kHeliumWidevineConsent[] = "helium.widevine_consent";
++
++// Whether sites may play protected content. Widevine is installed for the
++// whole browser, so this applies to every profile.
++inline constexpr char kHeliumProtectedContentEnabled[] =
++    "helium.protected_content_enabled";
++
+ // A time pref storing the last time an audio input stream was created.
+ inline constexpr char kAudioInputStreamLastTimeCreated[] =
+     "media.audio_input_stream_last_time_created";
+--- a/components/content_settings/core/common/content_settings_types.mojom
++++ b/components/content_settings/core/common/content_settings_types.mojom
+@@ -486,5 +486,8 @@ enum ContentSettingsType {
+ 
+   // Stores allowlist decisions for Suspicious Site Warnings.
+   SUSPICIOUS_SITE_WARNING_DATA,
++
++  // Permission to use the Widevine CDM.
++  HELIUM_DRM,
+ };
+ // LINT.ThenChange(//components/content_settings/core/common/content_settings_uma_constants.h:kContentSettingsTypeToHistogramValue)
+--- a/components/content_settings/core/browser/content_settings_registry.cc
++++ b/components/content_settings/core/browser/content_settings_registry.cc
+@@ -831,6 +831,14 @@ void ContentSettingsRegistry::Init() {
+            ContentSettingsInfo::INHERIT_IN_INCOGNITO,
+            PermissionSettingsInfo::EXCEPTIONS_ON_SECURE_AND_INSECURE_ORIGINS);
+ 
++  Register(ContentSettingsType::HELIUM_DRM, "helium-drm", CONTENT_SETTING_ASK,
++           WebsiteSettingsInfo::UNSYNCABLE, /*allowlisted_primary_schemes=*/{},
++           {CONTENT_SETTING_ALLOW, CONTENT_SETTING_BLOCK, CONTENT_SETTING_ASK},
++           WebsiteSettingsInfo::REQUESTING_ORIGIN_ONLY_SCOPE,
++           WebsiteSettingsRegistry::DESKTOP,
++           ContentSettingsInfo::INHERIT_IF_LESS_PERMISSIVE,
++           PermissionSettingsInfo::EXCEPTIONS_ON_SECURE_ORIGINS_ONLY);
++
+   Register(ContentSettingsType::HELIUM_NOISE, "helium-noise",
+            CONTENT_SETTING_ALLOW, WebsiteSettingsInfo::UNSYNCABLE,
+            /*allowlisted_primary_schemes=*/{},
+--- a/components/content_settings/core/common/content_settings_uma_constants.h
++++ b/components/content_settings/core/common/content_settings_uma_constants.h
+@@ -21,6 +21,8 @@ namespace content_settings {
+ inline constexpr auto kContentSettingsTypeToHistogramValue =
+     base::MakeFixedFlatMap<ContentSettingsType, int>({
+         {ContentSettingsType::HELIUM_NOISE, 1000},
++        // Values above 1000 exceed the histogram bucket limit.
++        {ContentSettingsType::HELIUM_DRM, 999},
+         // Cookies was previously logged to bucket 0, which is not a valid
+         // bucket
+         // for linear histograms.
+--- a/tools/metrics/histograms/enums.xml
++++ b/tools/metrics/histograms/enums.xml
+@@ -2379,6 +2379,7 @@ Called by update_net_error_codes.py.-->
+   <int value="145" label="Add Sub Apps without prompts"/>
+   <int value="146" label="Inline cue menu"/>
+   <int value="147" label="Suspicious site warning data"/>
++  <int value="999" label="Helium DRM"/>
+   <int value="1000" label="Helium Noise"/>
+ </enum>
+ 
+--- /dev/null
++++ b/chrome/browser/media/helium_widevine.cc
+@@ -0,0 +1,100 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/media/helium_widevine.h"
++
++#include "base/feature_list.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/common/pref_names.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "media/base/media_switches.h"
++#include "services/network/public/cpp/is_potentially_trustworthy.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
++#include "third_party/widevine/cdm/buildflags.h"
++
++#if BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)
++#include "chrome/browser/component_updater/widevine_cdm_component_installer.h"
++#endif
++
++namespace helium {
++
++namespace {
++
++// The browser-wide switch for protected content.
++bool IsProtectedContentEnabled() {
++  return g_browser_process->local_state()->GetBoolean(
++      prefs::kHeliumProtectedContentEnabled);
++}
++
++ContentSetting GetSiteSetting(content::RenderFrameHost& frame) {
++  auto* profile = Profile::FromBrowserContext(frame.GetBrowserContext());
++  return HostContentSettingsMapFactory::GetForProfile(profile)
++      ->GetContentSetting(
++          frame.GetLastCommittedOrigin().GetURL(),
++          frame.GetMainFrame()->GetLastCommittedOrigin().GetURL(),
++          ContentSettingsType::HELIUM_DRM);
++}
++
++}  // namespace
++
++bool IsWidevineSettingAvailable() {
++  return BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT) &&
++         base::FeatureList::IsEnabled(media::kHeliumWidevine);
++}
++
++bool HasWidevineConsent() {
++  return g_browser_process->local_state()->GetBoolean(
++      prefs::kHeliumWidevineConsent);
++}
++
++ContentSetting GetWidevineSiteSetting(content::RenderFrameHost& frame) {
++  const auto& origin = frame.GetLastCommittedOrigin();
++  if (!IsWidevineSettingAvailable() || !frame.IsActive() ||
++      frame.IsNestedWithinFencedFrame() ||
++      !frame.GetMainFrame()->IsInPrimaryMainFrame() || origin.opaque() ||
++      !frame.IsFeatureEnabled(
++          network::mojom::PermissionsPolicyFeature::kEncryptedMedia) ||
++      !IsProtectedContentEnabled()) {
++    return CONTENT_SETTING_BLOCK;
++  }
++  for (auto* ancestor = &frame; ancestor;
++       ancestor = ancestor->GetParentOrOuterDocument()) {
++    if (!network::IsOriginPotentiallyTrustworthy(
++            ancestor->GetLastCommittedOrigin())) {
++      return CONTENT_SETTING_BLOCK;
++    }
++  }
++  return GetSiteSetting(frame);
++}
++
++bool IsDrmBlocked(content::RenderFrameHost& frame) {
++  return base::FeatureList::IsEnabled(media::kHeliumWidevine) &&
++         (!IsProtectedContentEnabled() ||
++          GetSiteSetting(frame) == CONTENT_SETTING_BLOCK);
++}
++
++void OnProtectedContentChanged() {
++#if BUILDFLAG(ENABLE_WIDEVINE_CDM_COMPONENT)
++  auto* updater = g_browser_process->component_updater();
++  if (updater && base::FeatureList::IsEnabled(media::kHeliumWidevine) &&
++      !IsProtectedContentEnabled() && HasWidevineConsent()) {
++    component_updater::RemoveWidevine(updater);
++  }
++#endif
++}
++
++bool IsWidevineAllowed(content::RenderFrameHost& frame) {
++  if (!base::FeatureList::IsEnabled(media::kHeliumWidevine)) {
++    return true;
++  }
++
++  return HasWidevineConsent() &&
++         GetWidevineSiteSetting(frame) == CONTENT_SETTING_ALLOW;
++}
++
++}  // namespace helium
+--- /dev/null
++++ b/chrome/browser/media/helium_widevine.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_MEDIA_HELIUM_WIDEVINE_H_
++#define CHROME_BROWSER_MEDIA_HELIUM_WIDEVINE_H_
++
++#include "components/content_settings/core/common/content_settings.h"
++
++namespace content {
++class RenderFrameHost;
++}
++
++namespace helium {
++
++// True if Widevine waits for the user's consent, which gives its site setting
++// an effect.
++bool IsWidevineSettingAvailable();
++
++// Returns the Widevine setting for `frame`'s origin. A document-level
++// restriction takes precedence over site grants.
++ContentSetting GetWidevineSiteSetting(content::RenderFrameHost& frame);
++
++// True if the user has turned off protected content, or blocked DRM for
++// `frame`'s origin. Either turns off every key system there.
++bool IsDrmBlocked(content::RenderFrameHost& frame);
++
++// True once the user has agreed to download and use Widevine.
++bool HasWidevineConsent();
++
++// Removes Widevine once the user turns off protected content.
++void OnProtectedContentChanged();
++
++// True once the user has consented to Widevine and allowed it for the site.
++// Always true without the flag, as default Chromium behavior is then used.
++bool IsWidevineAllowed(content::RenderFrameHost& frame);
++
++}  // namespace helium
++
++#endif  // CHROME_BROWSER_MEDIA_HELIUM_WIDEVINE_H_
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -340,6 +340,11 @@ source_set("helium_noise_settings_header
+   public = [ "helium_noise/helium_noise_settings.h" ]
+ }
+ 
++source_set("helium_widevine_headers") {
++  public = [ "media/helium_widevine.h" ]
++  public_deps = [ "//components/content_settings/core/common" ]
++}
++
+ source_set("command_updater_impl") {
+   public = [
+     "command_observer.h",
+@@ -1038,6 +1043,8 @@ source_set("core") {
+     "helium_noise/helium_noise_settings.h",
+     "icon_manager.cc",
+     "intranet_redirect_detector.cc",
++    "media/helium_widevine.cc",
++    "media/helium_widevine.h",
+     "memory_details.cc",
+     "net_benchmarking.cc",
+     "platform_util_internal.cc",
+@@ -1460,6 +1467,7 @@ source_set("core") {
+     "//services/device/public/cpp/geolocation",
+     "//services/device/public/cpp/geolocation:buildflags",
+     "//services/metrics",
++    "//third_party/widevine/cdm:buildflags",
+     "//ui/base:ozone_buildflags",
+     "//ui/display/util",
+     "//ui/events/blink:blink_features",
+--- a/components/component_updater/component_updater_service.h
++++ b/components/component_updater/component_updater_service.h
+@@ -245,6 +245,7 @@ class OnDemandUpdater {
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+   friend class IwaKeyDistributionComponentInstallerPolicy;
+   friend class PlatformRuntimeComponentInstallerPolicy;
++  friend class WidevineCdmComponentInstallerPolicy;
+   friend void UpdateAIEmbeddingsComponentOnDemand(Priority priority,
+                                                   Callback callback);
+ 
+--- a/chrome/browser/component_updater/widevine_cdm_component_installer.cc
++++ b/chrome/browser/component_updater/widevine_cdm_component_installer.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <stdint.h>
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -13,6 +14,7 @@
+ #include <vector>
+ 
+ #include "base/check.h"
++#include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -20,14 +22,22 @@
+ #include "base/logging.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/native_library.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "base/values.h"
+ #include "base/version.h"
+ #include "build/build_config.h"
+ #include "build/chromeos_buildflags.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/common/chrome_paths.h"
++#include "chrome/common/pref_names.h"
+ #include "components/cdm/common/cdm_manifest.h"
+ #include "components/component_updater/component_installer.h"
+ #include "components/component_updater/component_updater_service.h"
++#include "components/prefs/pref_service.h"
+ #include "components/version_info/version_info.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -36,13 +46,12 @@
+ #include "content/public/common/content_paths.h"
+ #include "crypto/hash.h"
+ #include "media/base/cdm_capability.h"
++#include "media/base/media_switches.h"
+ #include "media/cdm/cdm_paths.h"
+ #include "third_party/widevine/cdm/buildflags.h"
+ #include "third_party/widevine/cdm/widevine_cdm_common.h"
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-#include "base/path_service.h"
+-#include "chrome/common/chrome_paths.h"
+ #include "chrome/common/media/component_widevine_cdm_hint_file_linux.h"
+ #endif
+ 
+@@ -65,6 +74,117 @@ constexpr uint8_t kWidevineSha2Hash[] =
+     0x9b, 0xfb, 0x4f, 0xbb, 0x1b, 0xa9, 0xd3, 0x85, 0x37, 0xef};
+ static_assert(std::size(kWidevineSha2Hash) == crypto::hash::kSha256Size);
+ 
++// Accessed only on the browser UI sequence. Registration, component update and
++// CDM activation have independent completion callbacks.
++struct WidevineInstall {
++  bool registering = false;
++  bool activating = false;
++  bool ready = false;
++  // True while installed files are deleted, either after a removal or left
++  // behind by a release that did not ask.
++  bool cleaning = false;
++  // Set once the user removes Widevine. The CDM registry cannot forget it, so
++  // this overrides what is registered until it is installed again.
++  bool removed = false;
++  // Activates the component on disk again, if its last activation failed.
++  base::RepeatingClosure activate;
++  // Bumped on uninstall, so an activation that began earlier is ignored.
++  int generation = 0;
++  // The first CDM given to the registry, which keeps using it.
++  base::FilePath registered_path;
++  // Set once a removal has deleted that CDM and another one replaced it.
++  bool needs_relaunch = false;
++  std::vector<base::OnceCallback<void(bool)>> waiters;
++  std::vector<base::OnceCallback<void(bool)>> checks;
++};
++
++WidevineInstall& InstallState() {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++  static base::NoDestructor<WidevineInstall> state;
++  return *state;
++}
++
++// Without the flag, default Chromium behavior is used.
++bool MayDownloadWidevine() {
++  if (!base::FeatureList::IsEnabled(media::kHeliumWidevine)) {
++    return true;
++  }
++
++  return g_browser_process && g_browser_process->local_state() &&
++         g_browser_process->local_state()->GetBoolean(
++             prefs::kHeliumWidevineConsent);
++}
++
++void FinishInstall(bool ready) {
++  auto& state = InstallState();
++  // Consent may have been withdrawn while the CDM was being activated.
++  ready = ready && MayDownloadWidevine();
++  state.activating = false;
++  state.ready = ready;
++  if (ready) {
++    state.removed = false;
++  }
++  for (auto& callback : std::exchange(state.waiters, {})) {
++    std::move(callback).Run(ready);
++  }
++}
++
++// Finishes an activation, unless Widevine was removed after it began.
++void FinishActivation(int generation, bool ready) {
++  if (generation == InstallState().generation) {
++    FinishInstall(ready);
++  }
++}
++
++bool IsInstalled(const WidevineInstall& state) {
++  return !state.removed && (state.ready || state.activating);
++}
++
++void OnInstallRemoved() {
++  auto& state = InstallState();
++  state.cleaning = false;
++  if (state.waiters.empty()) {
++    return;
++  }
++  // The user agreed to install Widevine while the files were deleted.
++  if (MayDownloadWidevine() && g_browser_process->component_updater()) {
++    RegisterWidevineCdmComponent(g_browser_process->component_updater());
++  } else {
++    FinishInstall(false);
++  }
++}
++
++// Releases that installed Widevine without asking may have left it behind,
++// and on Linux its hint file would keep loading it at startup.
++void RemoveUnconsentedInstall() {
++  auto& state = InstallState();
++  base::FilePath dir;
++  if (state.cleaning ||
++      !base::PathService::Get(chrome::DIR_COMPONENT_UPDATED_WIDEVINE_CDM,
++                              &dir)) {
++    return;
++  }
++  state.cleaning = true;
++  base::ThreadPool::PostTaskAndReply(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
++       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
++      base::GetDeletePathRecursivelyCallback(dir),
++      base::BindOnce(&OnInstallRemoved));
++}
++
++// Drops the install and unregisters the component. Its files are deleted once
++// any running update has finished, and nothing is installed again until then.
++void Uninstall(ComponentUpdateService* service) {
++  auto& state = InstallState();
++  state.activate.Reset();
++  ++state.generation;
++  FinishInstall(false);
++  if (service->UnregisterComponent(kWidevineComponentId)) {
++    state.cleaning = true;
++  }
++}
++
+ #if BUILDFLAG(IS_CHROMEOS)
+ // On ChromeOS the component updated CDM comes as a disk image which must be
+ // registered and then mounted in order to access the files. The startup
+@@ -78,15 +198,22 @@ constexpr char kImageLoaderComponentName
+ // with Chrome as it can't be used until Chrome is restarted.
+ void RegisterWidevineCdmWithChrome(const base::Version& cdm_version,
+                                    const base::FilePath& cdm_path,
+-                                   base::DictValue manifest) {
++                                   base::DictValue manifest,
++                                   int generation) {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
+ 
++  // Widevine was removed while this CDM was being activated.
++  if (generation != InstallState().generation) {
++    return;
++  }
++
+   // This check must be a subset of the check in VerifyInstallation() to
+   // avoid the case where the CDM is accepted by the component updater
+   // but not registered.
+   media::CdmCapability capability;
+   if (!ParseCdmManifest(manifest, &capability)) {
+     VLOG(1) << "Not registering Widevine CDM due to malformed manifest.";
++    FinishInstall(false);
+     return;
+   }
+ 
+@@ -97,6 +224,15 @@ void RegisterWidevineCdmWithChrome(const
+       std::move(capability), /*supports_sub_key_systems=*/false,
+       kWidevineCdmDisplayName, kWidevineCdmType, cdm_path);
+   content::CdmRegistry::GetInstance()->RegisterCdm(cdm_info);
++
++  auto& state = InstallState();
++  if (state.registered_path.empty()) {
++    state.registered_path = cdm_path;
++  } else if (state.removed && state.registered_path != cdm_path) {
++    state.needs_relaunch = true;
++  }
++
++  FinishInstall(true);
+ }
+ #endif  // !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_CHROMEOS)
+ 
+@@ -248,6 +384,10 @@ class WidevineCdmComponentInstallerPolic
+   WidevineCdmComponentInstallerPolicy& operator=(
+       const WidevineCdmComponentInstallerPolicy&) = delete;
+ 
++  // Members of this class so that they can update the component on demand.
++  static void OnRegistered(ComponentUpdateService* service);
++  static void DownloadIfNeeded(ComponentUpdateService* service);
++
+  private:
+   // The following methods override ComponentInstallerPolicy.
+   bool SupportsGroupPolicyEnabledComponentUpdates() const override;
+@@ -266,10 +406,18 @@ class WidevineCdmComponentInstallerPolic
+   std::string GetName() const override;
+   update_client::InstallerAttributes GetInstallerAttributes() const override;
+ 
+-  // Updates CDM path if necessary.
+-  void UpdateCdmPath(const base::Version& cdm_version,
+-                     const base::FilePath& cdm_install_dir,
+-                     base::DictValue manifest);
++  // Updates the CDM path for an installed component. Kept apart from
++  // ComponentReady() so that a failed activation can run again.
++  static void Activate(const base::Version& version,
++                       const base::FilePath& path,
++                       const base::DictValue& manifest);
++
++  // Updates CDM path if necessary. Static, as it may outlive the policy once
++  // the component is unregistered.
++  static void UpdateCdmPath(const base::Version& cdm_version,
++                            const base::FilePath& cdm_install_dir,
++                            base::DictValue manifest,
++                            int generation);
+ };
+ 
+ WidevineCdmComponentInstallerPolicy::WidevineCdmComponentInstallerPolicy() =
+@@ -310,7 +458,11 @@ WidevineCdmComponentInstallerPolicy::OnC
+   return update_client::CrxInstaller::Result(update_client::InstallError::NONE);
+ }
+ 
+-void WidevineCdmComponentInstallerPolicy::OnCustomUninstall() {}
++void WidevineCdmComponentInstallerPolicy::OnCustomUninstall() {
++  // Runs on the installer's sequence, once the files are deleted.
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&OnInstallRemoved));
++}
+ 
+ // Once the CDM is ready, update the CDM path.
+ void WidevineCdmComponentInstallerPolicy::ComponentReady(
+@@ -323,13 +475,32 @@ void WidevineCdmComponentInstallerPolicy
+     return;
+   }
+ 
++  auto& state = InstallState();
++  // The component was unregistered and its files are about to be deleted.
++  if (state.cleaning) {
++    return;
++  }
++
++  state.activate =
++      base::BindRepeating(&WidevineCdmComponentInstallerPolicy::Activate,
++                          version, path, std::move(manifest));
++  state.activate.Run();
++}
++
++// static
++void WidevineCdmComponentInstallerPolicy::Activate(
++    const base::Version& version,
++    const base::FilePath& path,
++    const base::DictValue& manifest) {
++  InstallState().activating = true;
++
+   // Widevine CDM affects encrypted media playback, hence USER_VISIBLE.
+   // See http://crbug.com/41423424 for the context.
+   base::ThreadPool::PostTask(
+       FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+       base::BindOnce(&WidevineCdmComponentInstallerPolicy::UpdateCdmPath,
+-                     base::Unretained(this), version, path,
+-                     std::move(manifest)));
++                     version, path, manifest.Clone(),
++                     InstallState().generation));
+ }
+ 
+ bool WidevineCdmComponentInstallerPolicy::VerifyInstallation(
+@@ -373,10 +544,12 @@ WidevineCdmComponentInstallerPolicy::Get
+   return update_client::InstallerAttributes();
+ }
+ 
++// static
+ void WidevineCdmComponentInstallerPolicy::UpdateCdmPath(
+     const base::Version& cdm_version,
+     const base::FilePath& cdm_install_dir,
+-    base::DictValue manifest) {
++    base::DictValue manifest,
++    int generation) {
+   // This function is called by ComponentReady() on a separate thread.
+   DVLOG(1) << __func__ << ": version=" << cdm_version
+            << ", dir=" << cdm_install_dir;
+@@ -388,6 +561,8 @@ void WidevineCdmComponentInstallerPolicy
+       base::MakeAbsoluteFilePath(cdm_install_dir);
+   if (absolute_cdm_install_dir.empty()) {
+     PLOG(WARNING) << "Failed to get absolute CDM install path.";
++    content::GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE, base::BindOnce(&FinishActivation, generation, false));
+     return;
+   }
+ 
+@@ -395,9 +570,12 @@ void WidevineCdmComponentInstallerPolicy
+   VLOG(1) << "Updating hint file with Widevine CDM " << cdm_version;
+ 
+   // This is running on a thread that allows IO, so simply update the hint file.
+-  if (!UpdateHintFile(absolute_cdm_install_dir)) {
++  const bool ready = UpdateHintFile(absolute_cdm_install_dir);
++  if (!ready) {
+     PLOG(WARNING) << "Failed to update Widevine CDM hint path.";
+   }
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&FinishActivation, generation, ready));
+ 
+ #elif BUILDFLAG(IS_CHROMEOS)
+   // On ChromeOS, the selected CDM could be the bundled CDM or an image
+@@ -431,14 +609,131 @@ void WidevineCdmComponentInstallerPolicy
+       FROM_HERE,
+       base::BindOnce(&RegisterWidevineCdmWithChrome, cdm_version,
+                      GetCdmPathFromInstallDir(absolute_cdm_install_dir),
+-                     std::move(manifest)));
++                     std::move(manifest), generation));
+ #endif
+ }
+ 
+ void RegisterWidevineCdmComponent(ComponentUpdateService* cus) {
++  auto& state = InstallState();
++  if (state.registering) {
++    return;
++  }
++  if (!MayDownloadWidevine()) {
++    RemoveUnconsentedInstall();
++    return;
++  }
++  state.registering = true;
+   auto installer = base::MakeRefCounted<ComponentInstaller>(
+       std::make_unique<WidevineCdmComponentInstallerPolicy>());
+-  installer->Register(cus, base::OnceClosure());
++  installer->Register(
++      cus,
++      base::BindOnce(&WidevineCdmComponentInstallerPolicy::OnRegistered, cus));
++}
++
++void CheckWidevineInstalled(base::OnceCallback<void(bool)> done) {
++  auto& state = InstallState();
++  if (state.registering) {
++    state.checks.push_back(std::move(done));
++    return;
++  }
++  std::move(done).Run(IsInstalled(state));
++}
++
++bool IsWidevineRemoved() {
++  return InstallState().removed || IsWidevineRelaunchNeeded();
++}
++
++bool IsWidevineRelaunchNeeded() {
++  return InstallState().needs_relaunch;
++}
++
++void RemoveWidevine(ComponentUpdateService* service) {
++  g_browser_process->local_state()->SetBoolean(prefs::kHeliumWidevineConsent,
++                                               false);
++  InstallState().removed = true;
++  Uninstall(service);
++}
++
++void WidevineCdmComponentInstallerPolicy::OnRegistered(
++    ComponentUpdateService* service) {
++  auto& state = InstallState();
++  state.registering = false;
++  const bool installed = IsInstalled(state);
++  for (auto& check : std::exchange(state.checks, {})) {
++    std::move(check).Run(installed);
++  }
++
++  // Consent may have been withdrawn while registration was under way.
++  if (!MayDownloadWidevine()) {
++    Uninstall(service);
++  }
++  DownloadIfNeeded(service);
++}
++
++void WidevineCdmComponentInstallerPolicy::DownloadIfNeeded(
++    ComponentUpdateService* service) {
++  auto& state = InstallState();
++  if (state.waiters.empty() || state.activating) {
++    return;
++  }
++  if (!MayDownloadWidevine()) {
++    FinishInstall(false);
++    return;
++  }
++  service->GetOnDemandUpdater().OnDemandUpdate(
++      kWidevineComponentId, OnDemandUpdater::Priority::FOREGROUND,
++      base::BindOnce([](update_client::Error error) {
++        // A background update of the component is already running. It ends in
++        // ComponentReady or fails quietly, so ask again once it is done.
++        if (error == update_client::Error::UPDATE_IN_PROGRESS) {
++          base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++              FROM_HERE, base::BindOnce([] {
++                if (g_browser_process &&
++                    g_browser_process->component_updater()) {
++                  DownloadIfNeeded(g_browser_process->component_updater());
++                }
++              }),
++              base::Seconds(1));
++          return;
++        }
++
++        // ComponentReady posts activation before the update finishes. Only
++        // announce success after CDM registration or writing the Linux hint.
++        auto& state = InstallState();
++        if (state.activating || state.ready) {
++          return;
++        }
++        // An up-to-date component is not installed again, so one whose
++        // activation failed has to be activated from here.
++        if (state.activate && MayDownloadWidevine()) {
++          state.activate.Run();
++          return;
++        }
++        FinishInstall(false);
++      }));
++}
++
++void EnsureWidevineInstalled(ComponentUpdateService* service,
++                             base::OnceCallback<void(bool)> done) {
++  auto& state = InstallState();
++  if (!MayDownloadWidevine()) {
++    std::move(done).Run(false);
++    return;
++  }
++  if (state.ready) {
++    std::move(done).Run(true);
++    return;
++  }
++  state.waiters.push_back(std::move(done));
++  if (state.waiters.size() > 1 || state.registering || state.activating ||
++      state.cleaning) {
++    return;
++  }
++  if (std::ranges::contains(service->GetComponentIDs(), kWidevineComponentId)) {
++    WidevineCdmComponentInstallerPolicy::DownloadIfNeeded(service);
++  } else {
++    RegisterWidevineCdmComponent(service);
++  }
+ }
+ 
+ }  // namespace component_updater
+--- a/chrome/browser/component_updater/widevine_cdm_component_installer.h
++++ b/chrome/browser/component_updater/widevine_cdm_component_installer.h
+@@ -5,10 +5,15 @@
+ #ifndef CHROME_BROWSER_COMPONENT_UPDATER_WIDEVINE_CDM_COMPONENT_INSTALLER_H_
+ #define CHROME_BROWSER_COMPONENT_UPDATER_WIDEVINE_CDM_COMPONENT_INSTALLER_H_
+ 
++#include "base/functional/callback_forward.h"
++
+ namespace component_updater {
+ 
+ class ComponentUpdateService;
+ 
++inline constexpr char kWidevineComponentId[] =
++    "oimompecagnajdejgnnjijobebaeigek";
++
+ // Our job is to:
+ // 1) Find what Widevine CDM is installed (if any).
+ // 2) Register with the component updater to download the latest version when
+@@ -16,8 +21,28 @@ class ComponentUpdateService;
+ // 3) Copy the Widevine CDM adapter bundled with chrome to the install path.
+ // 4) Register the Widevine CDM (via the adapter) with Chrome.
+ // The first part is IO intensive so we do it asynchronously in the file thread.
++// Where consent is required, does nothing until the user has given it.
+ void RegisterWidevineCdmComponent(ComponentUpdateService* cus);
+ 
++// Completes on the UI sequence after activation, or after the Linux hint
++// file has been committed. Concurrent callers share registration and download.
++void EnsureWidevineInstalled(ComponentUpdateService* service,
++                             base::OnceCallback<void(bool)> done);
++
++// Reports whether the CDM is installed, once any pending registration settles.
++// A component that still lacks the required consent counts as missing.
++void CheckWidevineInstalled(base::OnceCallback<void(bool)> done);
++
++// Withdraws the user's consent, stops updating the CDM and deletes it. The
++// running browser cannot unload a CDM, so IsWidevineRemoved() reports it as
++// gone until it is installed again.
++void RemoveWidevine(ComponentUpdateService* service);
++bool IsWidevineRemoved();
++
++// True if the CDM installed after a removal is not the one the running
++// browser has registered, so that it only loads after a relaunch.
++bool IsWidevineRelaunchNeeded();
++
+ }  // namespace component_updater
+ 
+ #endif  // CHROME_BROWSER_COMPONENT_UPDATER_WIDEVINE_CDM_COMPONENT_INSTALLER_H_
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -811,6 +811,21 @@ bool ContentBrowserClient::ShouldUseDefa
+   return false;
+ }
+ 
++bool ContentBrowserClient::IsWidevineAllowed(RenderFrameHost& frame) {
++  return true;
++}
++
++bool ContentBrowserClient::IsEncryptedMediaBlocked(RenderFrameHost& frame) {
++  return false;
++}
++
++void ContentBrowserClient::RequestWidevineAccess(
++    RenderFrameHost& frame,
++    bool cdm_available,
++    base::OnceCallback<void(bool)> callback) {
++  std::move(callback).Run(IsWidevineAllowed(frame));
++}
++
+ MediaObserver* ContentBrowserClient::GetMediaObserver() {
+   return nullptr;
+ }
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -1264,6 +1264,20 @@ class CONTENT_EXPORT ContentBrowserClien
+       net::ClientCertIdentityList client_certs,
+       std::unique_ptr<ClientCertificateDelegate> delegate);
+ 
++  // Returns whether the document in `frame` may use the Widevine CDM.
++  virtual bool IsWidevineAllowed(RenderFrameHost& frame);
++
++  // Returns whether the user has turned off encrypted media for the document
++  // in `frame`, for every key system.
++  virtual bool IsEncryptedMediaBlocked(RenderFrameHost& frame);
++
++  // Asks the embedder to let the document in `frame` use the Widevine CDM,
++  // which may prompt the user or install the CDM first. `cdm_available` is
++  // whether a Widevine CDM is registered. Runs `callback` with the outcome.
++  virtual void RequestWidevineAccess(RenderFrameHost& frame,
++                                     bool cdm_available,
++                                     base::OnceCallback<void(bool)> callback);
++
+   // Returns a class to get notifications about media event. The embedder can
+   // return nullptr if they're not interested.
+   virtual MediaObserver* GetMediaObserver();
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -120,6 +120,7 @@
+ #include "chrome/browser/loader/keep_alive_request_tracker.h"
+ #include "chrome/browser/media/audio_service_util.h"
+ #include "chrome/browser/media/autoplay_policy_status_observer.h"
++#include "chrome/browser/media/helium_widevine.h"
+ #include "chrome/browser/media/media_engagement_service.h"
+ #include "chrome/browser/media/prefs/capture_device_ranking.h"
+ #include "chrome/browser/media/router/media_router_feature.h"
+@@ -1627,6 +1628,8 @@ ChromeContentBrowserClient::~ChromeConte
+ // static
+ void ChromeContentBrowserClient::RegisterLocalStatePrefs(
+     PrefRegistrySimple* registry) {
++  registry->RegisterBooleanPref(prefs::kHeliumWidevineConsent, false);
++  registry->RegisterBooleanPref(prefs::kHeliumProtectedContentEnabled, true);
+   registry->RegisterFilePathPref(prefs::kDiskCacheDir, base::FilePath());
+   registry->RegisterIntegerPref(prefs::kDiskCacheSize, 0);
+   registry->RegisterStringPref(prefs::kIsolateOrigins, std::string());
+@@ -4419,6 +4422,23 @@ base::OnceClosure ChromeContentBrowserCl
+                                           std::move(delegate));
+ }
+ 
++bool ChromeContentBrowserClient::IsWidevineAllowed(
++    content::RenderFrameHost& frame) {
++  return helium::IsWidevineAllowed(frame);
++}
++
++bool ChromeContentBrowserClient::IsEncryptedMediaBlocked(
++    content::RenderFrameHost& frame) {
++  return helium::IsDrmBlocked(frame);
++}
++
++void ChromeContentBrowserClient::RequestWidevineAccess(
++    content::RenderFrameHost& frame,
++    bool cdm_available,
++    base::OnceCallback<void(bool)> callback) {
++  std::move(callback).Run(IsWidevineAllowed(frame));
++}
++
+ content::MediaObserver* ChromeContentBrowserClient::GetMediaObserver() {
+   return MediaCaptureDevicesDispatcher::GetInstance();
+ }
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -497,6 +497,11 @@ class ChromeContentBrowserClient : publi
+       net::SSLCertRequestInfo* cert_request_info,
+       net::ClientCertIdentityList client_certs,
+       std::unique_ptr<content::ClientCertificateDelegate> delegate) override;
++  bool IsWidevineAllowed(content::RenderFrameHost& frame) override;
++  bool IsEncryptedMediaBlocked(content::RenderFrameHost& frame) override;
++  void RequestWidevineAccess(content::RenderFrameHost& frame,
++                             bool cdm_available,
++                             base::OnceCallback<void(bool)> callback) override;
+   content::MediaObserver* GetMediaObserver() override;
+   content::FeatureObserverClient* GetFeatureObserverClient() override;
+   bool IsPopupBypassAllowed(
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -10,6 +10,7 @@
+ #include <string_view>
+ 
+ #include "ash/constants/ash_login_pref_names.h"
++#include "base/feature_list.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+ #include "base/json/values_util.h"
+@@ -23,6 +24,7 @@
+ #include "chrome/browser/accessibility/invert_bubble_prefs.h"
+ #include "chrome/browser/accessibility/page_colors_controller.h"
+ #include "chrome/browser/accessibility/prefers_default_scrollbar_styles_prefs.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_impl.h"
+ #include "chrome/browser/chrome_content_browser_client.h"
+ #include "chrome/browser/component_updater/component_updater_prefs.h"
+@@ -229,6 +231,7 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/common/buildflags.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "media/base/media_switches.h"
+ #include "net/http/http_server_properties_manager.h"
+ #include "pdf/buildflags.h"
+ #include "printing/buildflags/buildflags.h"
+@@ -3162,6 +3165,20 @@ void MigrateObsoleteProfilePrefs(PrefSer
+   profile_prefs->ClearPref(kDeprecatedGrayscaleThemeEnabledDoNotUse);
+   profile_prefs->ClearPref(kDeprecatedNtpCustomBackgroundDictDoNotUse);
+ 
++  // Added 12/2026. Protected content became a browser-wide setting in Helium.
++  // It starts out off if a profile had turned it off, unless the user has
++  // already chosen the browser-wide setting or installed Widevine.
++  if (base::FeatureList::IsEnabled(media::kHeliumWidevine) &&
++      !profile_prefs->GetBoolean(prefs::kEnableEncryptedMedia)) {
++    profile_prefs->ClearPref(prefs::kEnableEncryptedMedia);
++    PrefService* local_state = g_browser_process->local_state();
++    if (local_state->FindPreference(prefs::kHeliumProtectedContentEnabled)
++            ->IsDefaultValue() &&
++        !local_state->GetBoolean(prefs::kHeliumWidevineConsent)) {
++      local_state->SetBoolean(prefs::kHeliumProtectedContentEnabled, false);
++    }
++  }
++
+   // Please don't delete the following line. It is used by PRESUBMIT.py.
+   // END_MIGRATE_OBSOLETE_PROFILE_PREFS
+ 
+--- a/chrome/browser/browser_process_impl.cc
++++ b/chrome/browser/browser_process_impl.cc
+@@ -66,6 +66,7 @@
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/media/audio_process_ml_model_forwarder.h"
+ #include "chrome/browser/media/chrome_media_session_client.h"
++#include "chrome/browser/media/helium_widevine.h"
+ #include "chrome/browser/media/router/providers/cast/dual_media_sink_service.h"
+ #include "chrome/browser/media/webrtc/webrtc_event_log_manager.h"
+ #include "chrome/browser/media/webrtc/webrtc_log_uploader.h"
+@@ -523,6 +524,9 @@ void BrowserProcessImpl::Init() {
+ 
+   MigrateObsoleteLocalStatePrefs(local_state());
+   pref_change_registrar_.Init(local_state());
++  pref_change_registrar_.Add(
++      prefs::kHeliumProtectedContentEnabled,
++      base::BindRepeating(&helium::OnProtectedContentChanged));
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   chrome_browser_prefs::OnLocalStatePrefsLoaded();
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/feature_list.h"
+ #include "base/logging.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+@@ -29,6 +30,7 @@
+ #include "components/universal_optout/features.h"
+ #include "components/universal_optout/prefs.h"
+ #include "content/public/browser/renderer_preferences_util.h"
++#include "media/base/media_switches.h"
+ #include "media/media_buildflags.h"
+ #include "third_party/blink/public/common/peerconnection/webrtc_ip_handling_policy.h"
+ #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+@@ -159,7 +161,10 @@ void UpdateFromSystemSettings(blink::Ren
+       pref_service->GetBoolean(prefs::kEnableDoNotTrack);
+   prefs->enable_global_privacy_control =
+       pref_service->GetBoolean(prefs::kHeliumGlobalPrivacyControl);
++  // Helium's browser-wide setting replaces the profile one, and is enforced
++  // by the browser for every key system.
+   prefs->enable_encrypted_media =
++      base::FeatureList::IsEnabled(media::kHeliumWidevine) ||
+       pref_service->GetBoolean(prefs::kEnableEncryptedMedia);
+ 
+   prefs->webrtc_ip_handling_policy = blink::ToWebRTCIPHandlingPolicy(
+--- a/media/mojo/mojom/key_system_support.mojom
++++ b/media/mojo/mojom/key_system_support.mojom
+@@ -81,4 +81,13 @@ interface KeySystemSupport {
+   // browser process because the render process is sandboxed. KeySystemSupport
+   // clients run in the renderer process.
+   SetObserver(pending_remote<KeySystemSupportObserver> observer);
++
++  // A document must obtain consent before selecting a Widevine configuration.
++  // Returns a complete snapshot, including a resolved Widevine capability, or
++  // null if Widevine is unavailable to this document.
++  RequestWidevineAccess() => (map<string, KeySystemCapability>? capabilities);
++
++  // Whether the user has turned off encrypted media for this document, which
++  // also rules out key systems that need no CDM, such as Clear Key.
++  IsEncryptedMediaBlocked() => (bool blocked);
+ };
+--- a/content/browser/media/key_system_support_impl.cc
++++ b/content/browser/media/key_system_support_impl.cc
+@@ -4,12 +4,17 @@
+ 
+ #include "content/browser/media/key_system_support_impl.h"
+ 
++#include <utility>
++
+ #include "base/logging.h"
+ #include "content/browser/permissions/permission_util.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/permission_descriptor_util.h"
+ #include "content/public/browser/render_frame_host.h"
++#include "content/public/common/content_client.h"
++#include "third_party/widevine/cdm/widevine_cdm_common.h"
+ 
+ namespace content {
+ 
+@@ -44,19 +49,52 @@ void KeySystemSupportImpl::SetGetKeySyst
+ 
+ void KeySystemSupportImpl::Bind(
+     mojo::PendingReceiver<media::mojom::KeySystemSupport> receiver) {
+-  // Only one receiver is allowed. This is not expected to happen. Renderers
+-  // are expected to maintain one connection per RenderFrame.
+-  if (key_system_support_receiver_.is_bound()) {
+-    DVLOG(3) << __func__ << ": "
+-             << std::string(media::mojom::KeySystemSupport::Name_)
+-             << " receiver already bound";
+-    //  Simply let the pending_receiver go out of scope here. Its destructor
+-    //  will close the message pipe handle it holds. The remote end will
+-    //  eventually detect the pipe closure, typically as a connection error.
++  // The renderer reconnects when its frame commits a document, which may keep
++  // this object. The new connection replaces the old one.
++  key_system_support_receiver_.reset();
++  observer_remote_.reset();
++  key_system_support_receiver_.Bind(std::move(receiver));
++}
++
++void KeySystemSupportImpl::RequestWidevineAccess(
++    RequestWidevineAccessCallback callback) {
++  auto& frame = render_frame_host();
++  GetContentClient()->browser()->RequestWidevineAccess(
++      frame, widevine_capability_.has_value(),
++      base::BindOnce(&KeySystemSupportImpl::OnWidevineDecision,
++                     weak_ptr_factory_.GetWeakPtr(), std::move(callback)));
++}
++
++void KeySystemSupportImpl::IsEncryptedMediaBlocked(
++    IsEncryptedMediaBlockedCallback callback) {
++  std::move(callback).Run(
++      GetContentClient()->browser()->IsEncryptedMediaBlocked(
++          render_frame_host()));
++}
++
++void KeySystemSupportImpl::OnWidevineDecision(
++    RequestWidevineAccessCallback callback,
++    bool allowed) {
++  if (!allowed ||
++      !GetContentClient()->browser()->IsWidevineAllowed(render_frame_host())) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  if (!key_system_capabilities_ ||
++      (widevine_capability_ && widevine_capability_->IsPending())) {
++    pending_widevine_requests_.push_back(std::move(callback));
++    return;
++  }
++  if (!widevine_capability_) {
++    std::move(callback).Run(std::nullopt);
+     return;
+   }
+ 
+-  key_system_support_receiver_.Bind(std::move(receiver));
++  // The last observer snapshot may predate the grant. Include the resolved
++  // capability in the reply, independently of the observer pipe's ordering.
++  auto capabilities = *key_system_capabilities_;
++  capabilities.insert_or_assign(kWidevineKeySystem, *widevine_capability_);
++  std::move(callback).Run(std::move(capabilities));
+ }
+ 
+ void KeySystemSupportImpl::SetObserver(
+@@ -229,16 +267,31 @@ void KeySystemSupportImpl::OnKeySystemCa
+   CHECK(IsValidKeySystemCapabilities(key_system_capabilities),
+         base::NotFatalUntil::M160);
+ 
+-  if (key_system_capabilities_.has_value() &&
+-      key_system_capabilities_.value() == key_system_capabilities) {
+-    DVLOG(1) << __func__ << ": Updated with the same key system capabilities";
+-    return;
++  widevine_capability_.reset();
++  auto widevine = key_system_capabilities.find(kWidevineKeySystem);
++  if (widevine != key_system_capabilities.end()) {
++    widevine_capability_ = widevine->second;
++    if (!GetContentClient()->browser()->IsWidevineAllowed(
++            render_frame_host())) {
++      key_system_capabilities.erase(widevine);
++    }
++  }
++  if (GetContentClient()->browser()->IsEncryptedMediaBlocked(
++          render_frame_host())) {
++    key_system_capabilities.clear();
+   }
+ 
+-  // TODO(b/345822323): Filter out non permitted key systems.
+-  key_system_capabilities_ = std::move(key_system_capabilities);
++  if (key_system_capabilities_ != key_system_capabilities) {
++    key_system_capabilities_ = std::move(key_system_capabilities);
++    observer_remote_->OnKeySystemSupportUpdated(*key_system_capabilities_);
++  }
+ 
+-  observer_remote_->OnKeySystemSupportUpdated(key_system_capabilities_.value());
++  // A probe may complete after settings change or the document is suspended.
++  if (!widevine_capability_ || !widevine_capability_->IsPending()) {
++    for (auto& request : std::exchange(pending_widevine_requests_, {})) {
++      OnWidevineDecision(std::move(request), /*allowed=*/true);
++    }
++  }
+ }
+ 
+ DOCUMENT_USER_DATA_KEY_IMPL(KeySystemSupportImpl);
+--- a/content/browser/media/key_system_support_impl.h
++++ b/content/browser/media/key_system_support_impl.h
+@@ -53,6 +53,8 @@ class CONTENT_EXPORT KeySystemSupportImp
+   // media::mojom::KeySystemSupport implementation.
+   void SetObserver(mojo::PendingRemote<media::mojom::KeySystemSupportObserver>
+                        observer) final;
++  void RequestWidevineAccess(RequestWidevineAccessCallback callback) final;
++  void IsEncryptedMediaBlocked(IsEncryptedMediaBlockedCallback callback) final;
+ 
+  private:
+   friend class KeySystemSupportImplTest;
+@@ -83,6 +85,11 @@ class CONTENT_EXPORT KeySystemSupportImp
+   void OnKeySystemCapabilitiesUpdated(
+       KeySystemCapabilities key_system_capabilities);
+ 
++  void OnWidevineDecision(RequestWidevineAccessCallback callback, bool allowed);
++
++  std::optional<media::KeySystemCapability> widevine_capability_;
++  std::vector<RequestWidevineAccessCallback> pending_widevine_requests_;
++
+   GetKeySystemCapabilitiesUpdateCB get_support_cb_for_testing_;
+   mojo::Receiver<KeySystemSupport> key_system_support_receiver_{this};
+   mojo::Remote<media::mojom::KeySystemSupportObserver> observer_remote_;
+--- a/content/browser/media/media_interface_proxy.cc
++++ b/content/browser/media/media_interface_proxy.cc
+@@ -25,6 +25,7 @@
+ #include "content/browser/renderer_host/render_frame_host_delegate.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/media_service.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/security_principal.h"
+@@ -34,6 +35,8 @@
+ #include "content/public/common/cdm_info.h"
+ #include "content/public/common/content_client.h"
+ #include "media/base/cdm_context.h"
++#include "media/base/key_system_names.h"
++#include "media/base/media_switches.h"
+ #include "media/cdm/cdm_type.h"
+ #include "media/media_buildflags.h"
+ #include "media/mojo/buildflags.h"
+@@ -42,6 +45,7 @@
+ #include "media/mojo/mojom/renderer_extensions.mojom.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/remote_set.h"
++#include "third_party/widevine/cdm/widevine_cdm_common.h"
+ 
+ #if BUILDFLAG(ENABLE_CDM_PROVISION_FETCHER)
+ #include "content/browser/media/provision_fetcher_impl.h"
+@@ -54,7 +58,6 @@
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "content/browser/media/cdm_storage_manager.h"
+-#include "media/base/key_system_names.h"
+ #include "media/mojo/mojom/cdm_service.mojom.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+@@ -546,6 +549,18 @@ void MediaInterfaceProxy::CreateCdm(cons
+   CHECK(thread_checker_.CalledOnValidThread(), base::NotFatalUntil::M160);
+   DVLOG(1) << __func__ << ": cdm_config=" << cdm_config;
+ 
++  auto* client = GetContentClient()->browser();
++  if ((base::FeatureList::IsEnabled(media::kHeliumWidevine) &&
++       media::IsSubKeySystemOf(cdm_config.key_system, kWidevineKeySystem)) ||
++      client->IsEncryptedMediaBlocked(render_frame_host()) ||
++      (cdm_config.key_system == kWidevineKeySystem &&
++       !client->IsWidevineAllowed(render_frame_host()))) {
++    std::move(create_cdm_cb)
++        .Run(mojo::NullRemote(), nullptr,
++             media::CreateCdmStatus::kCdmNotSupported);
++    return;
++  }
++
+   // Handle `use_hw_secure_codecs` cases first.
+ #if BUILDFLAG(USE_CHROMEOS_PROTECTED_MEDIA)
+   bool enable_cdm_factory_daemon = true;
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -353,6 +353,7 @@ source_set("browser") {
+     "//third_party/sqlite",
+     "//components/ungoogled:ungoogled_switches",
+     "//third_party/webrtc_overrides:webrtc_component",
++    "//third_party/widevine/cdm:headers",
+     "//third_party/zlib",
+     "//tools/v8_context_snapshot:buildflags",
+     "//ui/accessibility",
+--- a/content/public/renderer/key_system_support.cc
++++ b/content/public/renderer/key_system_support.cc
+@@ -6,14 +6,18 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/memory/weak_ptr.h"
++#include "content/public/renderer/render_frame_observer.h"
+ #include "content/public/renderer/render_thread.h"
+ #include "content/renderer/render_frame_impl.h"
+ #include "media/base/cdm_capability.h"
+ #include "media/base/key_systems_support_registration.h"
+ #include "media/mojo/mojom/key_system_support.mojom.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "third_party/blink/public/platform/task_type.h"
++#include "ui/base/page_transition_types.h"
+ 
+ namespace content {
+ 
+@@ -31,17 +35,17 @@ void ResolveIfPending(media::CdmCapabili
+ 
+ class KeySystemSupportObserverImpl
+     : public media::KeySystemSupportRegistration,
+-      public media::mojom::KeySystemSupportObserver {
++      public media::mojom::KeySystemSupportObserver,
++      public RenderFrameObserver {
+  public:
+   KeySystemSupportObserverImpl(
++      RenderFrame* render_frame,
+       media::KeySystemSupportCB cb,
+-      mojo::PendingReceiver<media::mojom::KeySystemSupportObserver> receiver,
+       scoped_refptr<base::SingleThreadTaskRunner> task_runner)
+-      : key_system_support_cb_(std::move(cb)),
+-        receiver_(this, std::move(receiver), std::move(task_runner)) {
+-    // base::Unretained is safe because `this` owns `receiver_`.
+-    receiver_.set_disconnect_handler(base::BindOnce(
+-        &KeySystemSupportObserverImpl::OnDisconnect, base::Unretained(this)));
++      : RenderFrameObserver(render_frame),
++        key_system_support_cb_(std::move(cb)),
++        task_runner_(std::move(task_runner)) {
++    Connect();
+   }
+ 
+   KeySystemSupportObserverImpl(const KeySystemSupportObserverImpl&) = delete;
+@@ -49,6 +53,27 @@ class KeySystemSupportObserverImpl
+       delete;
+   ~KeySystemSupportObserverImpl() override = default;
+ 
++  void RequestWidevineAccess(base::OnceCallback<void(bool)> callback) override {
++    ReconnectIfNeeded();
++
++    // A request that gets no reply is refused.
++    key_system_support_->RequestWidevineAccess(
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++            base::BindOnce(&KeySystemSupportObserverImpl::OnWidevineAccess,
++                           weak_factory_.GetWeakPtr(), std::move(callback)),
++            std::nullopt));
++  }
++
++  void IsEncryptedMediaBlocked(
++      base::OnceCallback<void(bool)> callback) override {
++    ReconnectIfNeeded();
++
++    // A disconnected frame keeps upstream behavior for CDM-less key systems.
++    key_system_support_->IsEncryptedMediaBlocked(
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(callback),
++                                                    false));
++  }
++
+   // media::mojom::KeySystemSupportObserver
+   void OnKeySystemSupportUpdated(
+       const KeySystemCapabilities& key_system_capabilities) final {
+@@ -56,7 +81,46 @@ class KeySystemSupportObserverImpl
+     key_system_support_cb_.Run(key_system_capabilities);
+   }
+ 
++  // RenderFrameObserver
++  void DidCommitProvisionalLoad(ui::PageTransition transition) override {
++    // Requests of the previous document are refused rather than passed on to
++    // the new one.
++    Connect();
++  }
++
++  void OnDestruct() override {}
++
+  private:
++  // Connects to the browser end of the frame's current document.
++  void Connect() {
++    key_system_support_.reset();
++    receiver_.reset();
++    render_frame()->GetBrowserInterfaceBroker().GetInterface(
++        key_system_support_.BindNewPipeAndPassReceiver(task_runner_));
++    key_system_support_->SetObserver(
++        receiver_.BindNewPipeAndPassRemote(task_runner_));
++
++    // base::Unretained is safe because `this` owns `receiver_`.
++    receiver_.set_disconnect_handler(base::BindOnce(
++        &KeySystemSupportObserverImpl::OnDisconnect, base::Unretained(this)));
++  }
++
++  // The browser end goes away with its document, which the frame can outlive.
++  void ReconnectIfNeeded() {
++    if (!key_system_support_.is_connected()) {
++      Connect();
++    }
++  }
++
++  void OnWidevineAccess(
++      base::OnceCallback<void(bool)> callback,
++      const std::optional<KeySystemCapabilities>& capabilities) {
++    if (capabilities) {
++      OnKeySystemSupportUpdated(*capabilities);
++    }
++    std::move(callback).Run(capabilities.has_value());
++  }
++
+   // No more updates arrive after a disconnect, e.g. after the frame navigates
+   // away from its initial empty document. Report pending capabilities as
+   // unsupported so that queries waiting for them don't hang.
+@@ -69,9 +133,12 @@ class KeySystemSupportObserverImpl
+   }
+ 
+   media::KeySystemSupportCB key_system_support_cb_;
++  scoped_refptr<base::SingleThreadTaskRunner> task_runner_;
++  mojo::Remote<media::mojom::KeySystemSupport> key_system_support_;
+   // The last capabilities received from the browser.
+   KeySystemCapabilities key_system_capabilities_;
+-  mojo::Receiver<media::mojom::KeySystemSupportObserver> receiver_;
++  mojo::Receiver<media::mojom::KeySystemSupportObserver> receiver_{this};
++  base::WeakPtrFactory<KeySystemSupportObserverImpl> weak_factory_{this};
+ };
+ 
+ }  // namespace
+@@ -81,24 +148,12 @@ ObserveKeySystemSupportUpdate(content::R
+                               media::KeySystemSupportCB cb) {
+   DVLOG(1) << __func__;
+ 
+-  // `key_system_support` will stay alive as long as the returned value of this
+-  // function is not destructed by the caller.
+-  mojo::Remote<media::mojom::KeySystemSupport> key_system_support;
++  // The connection to the browser stays alive as long as the returned value
++  // of this function is not destructed by the caller.
+   RenderFrameImpl* impl = static_cast<RenderFrameImpl*>(render_frame);
+-  scoped_refptr<base::SingleThreadTaskRunner> task_runner =
+-      impl->GetTaskRunner(blink::TaskType::kInternalMedia);
+-  impl->GetBrowserInterfaceBroker().GetInterface(
+-      key_system_support.BindNewPipeAndPassReceiver(task_runner));
+-
+-  mojo::PendingRemote<media::mojom::KeySystemSupportObserver> observer_remote;
+-  std::unique_ptr<media::KeySystemSupportRegistration>
+-      key_system_support_registration =
+-          std::make_unique<KeySystemSupportObserverImpl>(
+-              std::move(cb), observer_remote.InitWithNewPipeAndPassReceiver(),
+-              std::move(task_runner));
+-  key_system_support->SetObserver(std::move(observer_remote));
+-
+-  return key_system_support_registration;
++  return std::make_unique<KeySystemSupportObserverImpl>(
++      impl, std::move(cb),
++      impl->GetTaskRunner(blink::TaskType::kInternalMedia));
+ }
+ 
+ }  // namespace content
+--- a/media/base/key_systems_support_registration.cc
++++ b/media/base/key_systems_support_registration.cc
+@@ -4,9 +4,21 @@
+ 
+ #include "media/base/key_systems_support_registration.h"
+ 
++#include <utility>
++
+ namespace media {
+ 
+ KeySystemSupportRegistration::KeySystemSupportRegistration() = default;
+ KeySystemSupportRegistration::~KeySystemSupportRegistration() = default;
+ 
++void KeySystemSupportRegistration::RequestWidevineAccess(
++    base::OnceCallback<void(bool)> callback) {
++  std::move(callback).Run(false);
++}
++
++void KeySystemSupportRegistration::IsEncryptedMediaBlocked(
++    base::OnceCallback<void(bool)> callback) {
++  std::move(callback).Run(false);
++}
++
+ }  // namespace media
+--- a/media/base/key_systems_support_registration.h
++++ b/media/base/key_systems_support_registration.h
+@@ -26,6 +26,14 @@ class MEDIA_EXPORT KeySystemSupportRegis
+   KeySystemSupportRegistration& operator=(const KeySystemSupportRegistration&) =
+       delete;
+   virtual ~KeySystemSupportRegistration();
++
++  // Asks the browser whether the document may use Widevine. Runs `callback`
++  // with the answer, after publishing the Widevine capability if granted.
++  virtual void RequestWidevineAccess(base::OnceCallback<void(bool)> callback);
++
++  // Runs `callback` with whether the user has turned off encrypted media for
++  // the document.
++  virtual void IsEncryptedMediaBlocked(base::OnceCallback<void(bool)> callback);
+ };
+ 
+ }  // namespace media
+--- a/media/base/key_systems.cc
++++ b/media/base/key_systems.cc
+@@ -6,7 +6,9 @@
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "media/base/key_system_names.h"
+ #include "media/cdm/clear_key_cdm_common.h"
+ #include "third_party/widevine/cdm/widevine_cdm_common.h"
+@@ -33,6 +35,12 @@ enum KeySystemForUkm {
+ };
+ }  // namespace
+ 
++void KeySystems::RequestKeySystemAccess(
++    const std::string& key_system,
++    base::OnceCallback<void(bool)> callback) {
++  UpdateIfNeeded(key_system, base::BindOnce(std::move(callback), true));
++}
++
+ // Returns a name for `key_system` for UMA logging. When `use_hw_secure_codecs`
+ // is specified (non-nullopt), names with robustness will be returned for
+ // supported key systems.
+--- a/media/base/key_systems.h
++++ b/media/base/key_systems.h
+@@ -26,6 +26,11 @@ class MEDIA_EXPORT KeySystems {
+  public:
+   virtual ~KeySystems() = default;
+ 
++  // Checks whether the requesting document may select a configuration for
++  // this key system. A denied request must not consult cached capabilities.
++  virtual void RequestKeySystemAccess(const std::string& key_system,
++                                      base::OnceCallback<void(bool)> callback);
++
+   // Waits for the initial key systems update and any pending capability
+   // check for `key_system` to complete if needed, then calls `done_cb`
+   // (synchronously if already ready, or asynchronously when the update
+--- a/media/base/key_systems_impl.cc
++++ b/media/base/key_systems_impl.cc
+@@ -10,6 +10,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
+ #include "base/memory/weak_ptr.h"
+@@ -24,6 +25,7 @@
+ #include "media/base/mime_util.h"
+ #include "media/cdm/clear_key_cdm_common.h"
+ #include "media/media_buildflags.h"
++#include "third_party/widevine/cdm/widevine_cdm_common.h"
+ 
+ namespace media {
+ 
+@@ -255,6 +257,54 @@ void KeySystemsImpl::UpdateSupportedKeyS
+                                   weak_factory_.GetWeakPtr()));
+ }
+ 
++void KeySystemsImpl::RequestKeySystemAccess(
++    const std::string& key_system,
++    base::OnceCallback<void(bool)> callback) {
++  DCHECK(thread_checker_.CalledOnValidThread());
++
++  // Without the flag, default Chromium behavior is used.
++  if (!base::FeatureList::IsEnabled(kHeliumWidevine)) {
++    KeySystems::RequestKeySystemAccess(key_system, std::move(callback));
++    return;
++  }
++
++  if (key_system == kWidevineKeySystem) {
++    if (key_system_support_registration_) {
++      key_system_support_registration_->RequestWidevineAccess(
++          std::move(callback));
++    } else {
++      std::move(callback).Run(false);
++    }
++    return;
++  }
++  // Widevine supports only its exact key system name. An unknown suffix
++  // must not wait for an installed CDM's pending capability probe.
++  if (IsSubKeySystemOf(key_system, kWidevineKeySystem)) {
++    std::move(callback).Run(false);
++    return;
++  }
++
++  // Other key systems need no consent, but are refused where DRM is blocked.
++  if (!key_system_support_registration_) {
++    KeySystems::RequestKeySystemAccess(key_system, std::move(callback));
++    return;
++  }
++  key_system_support_registration_->IsEncryptedMediaBlocked(base::BindOnce(
++      &KeySystemsImpl::OnEncryptedMediaBlockedChecked,
++      weak_factory_.GetWeakPtr(), key_system, std::move(callback)));
++}
++
++void KeySystemsImpl::OnEncryptedMediaBlockedChecked(
++    const std::string& key_system,
++    base::OnceCallback<void(bool)> callback,
++    bool blocked) {
++  if (blocked) {
++    std::move(callback).Run(false);
++    return;
++  }
++  KeySystems::RequestKeySystemAccess(key_system, std::move(callback));
++}
++
+ void KeySystemsImpl::UpdateIfNeeded(const std::string& key_system,
+                                     base::OnceClosure done_cb) {
+   DCHECK(thread_checker_.CalledOnValidThread());
+--- a/media/base/key_systems_impl.h
++++ b/media/base/key_systems_impl.h
+@@ -44,6 +44,8 @@ class MEDIA_EXPORT KeySystemsImpl : publ
+   KeySystemsImpl& operator=(const KeySystemsImpl&) = delete;
+ 
+   // Implementation of KeySystems interface.
++  void RequestKeySystemAccess(const std::string& key_system,
++                              base::OnceCallback<void(bool)> callback) override;
+   void UpdateIfNeeded(const std::string& key_system,
+                       base::OnceClosure done_cb) override;
+   std::string GetBaseKeySystemName(
+@@ -89,6 +91,11 @@ class MEDIA_EXPORT KeySystemsImpl : publ
+   void Initialize();
+ 
+   void UpdateSupportedKeySystems();
++
++  void OnEncryptedMediaBlockedChecked(const std::string& key_system,
++                                      base::OnceCallback<void(bool)> callback,
++                                      bool blocked);
++
+   void OnSupportedKeySystemsUpdated(
+       KeySystemInfos key_systems,
+       base::flat_set<std::string> pending_key_systems);
+--- a/third_party/blink/renderer/platform/media/web_encrypted_media_client_impl.cc
++++ b/third_party/blink/renderer/platform/media/web_encrypted_media_client_impl.cc
+@@ -267,9 +267,7 @@ void WebEncryptedMediaClientImpl::Reques
+   GetPerProcessReporter(request.KeySystem())->ReportRequested();
+ 
+   std::string key_system = request.KeySystem().Utf8();
+-  // Delegate capability initialization to KeySystems, which queues the callback
+-  // if the key system is still pending or runs it synchronously once ready.
+-  key_systems_->UpdateIfNeeded(
++  key_systems_->RequestKeySystemAccess(
+       key_system,
+       blink::BindOnce(&WebEncryptedMediaClientImpl::SelectConfig,
+                       weak_factory_.GetWeakPtr(), std::move(request)));
+@@ -284,8 +282,14 @@ void WebEncryptedMediaClientImpl::Create
+       BindOnce(&CompleteWebContentDecryptionModuleResult, std::move(result)));
+ }
+ 
+-void WebEncryptedMediaClientImpl::SelectConfig(
+-    WebEncryptedMediaRequest request) {
++void WebEncryptedMediaClientImpl::SelectConfig(WebEncryptedMediaRequest request,
++                                               bool allowed) {
++  if (!allowed) {
++    OnConfigSelected(request,
++                     KeySystemConfigSelector::Status::kUnsupportedKeySystem,
++                     nullptr, nullptr);
++    return;
++  }
+   key_system_config_selector_.SelectConfig(
+       request.KeySystem(), request.SupportedConfigurations(),
+       blink::BindOnce(&WebEncryptedMediaClientImpl::OnConfigSelected,
+--- a/third_party/blink/public/platform/media/web_encrypted_media_client_impl.h
++++ b/third_party/blink/public/platform/media/web_encrypted_media_client_impl.h
+@@ -56,7 +56,7 @@ class BLINK_PLATFORM_EXPORT WebEncrypted
+   class Reporter;
+ 
+   // Helper function to call `KeySystemConfigSelector::SelectConfig()`.
+-  void SelectConfig(WebEncryptedMediaRequest request);
++  void SelectConfig(WebEncryptedMediaRequest request, bool allowed);
+ 
+   // Callback for `KeySystemConfigSelector::SelectConfig()`.
+   // `accumulated_configuration` and `cdm_config` are non-null iff `status` is
