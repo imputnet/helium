@@ -103,7 +103,7 @@ SITES = {
     'naver': ('https://www.naver.com/', SCROLL_THROUGH),
     'aljazeera': ('https://www.aljazeera.net/', SCROLL_THROUGH),
     'bbc-hindi': ('https://www.bbc.com/hindi', SCROLL_THROUGH),
-    'yandex': ('https://yandex.ru/search/?text=браузер', SCROLL_THROUGH),
+    'habr': ('https://habr.com/ru/articles/', SCROLL_THROUGH),
 }
 
 
