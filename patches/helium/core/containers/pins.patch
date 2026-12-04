@@ -1,0 +1,383 @@
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "base/containers/span.h"
++#include "brave/components/containers/content/browser/containers_web_contents_user_data.h"
+ #include "brave/components/containers/content/browser/tab_restore_utils.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+@@ -82,6 +83,7 @@ std::unique_ptr<WebContents> CreateResto
+   WebContents::CreateParams create_params(browser->GetProfile());
+   // Tabs from a container go back into it. WebUI gets its SiteInstance when
+   // it navigates, see https://crrev.com/c/8287626.
++  std::string webui_container_id;
+   if (auto storage_partition_config =
+           containers::GetStoragePartitionConfigToRestore(
+               browser->GetProfile(), navigations, selected_navigation)) {
+@@ -92,6 +94,8 @@ std::unique_ptr<WebContents> CreateResto
+               browser->GetProfile(),
+               content::SiteInstance::ShouldAssignSiteForURL(url) ? url : GURL(),
+               *storage_partition_config);
++    } else {
++      webui_container_id = storage_partition_config->partition_name();
+     }
+   }
+   create_params.initially_hidden = initially_hidden;
+@@ -102,6 +106,10 @@ std::unique_ptr<WebContents> CreateResto
+   std::unique_ptr<WebContents> web_contents =
+       WebContents::CreateWithSessionStorage(create_params,
+                                             session_storage_namespace_map);
++  if (!webui_container_id.empty()) {
++    containers::ContainersWebContentsUserData::CreateForWebContents(
++        web_contents.get(), std::move(webui_container_id));
++  }
+   apps::SetAppIdForWebContents(browser->GetProfile(), web_contents.get(),
+                                extension_app_id);
+ 
+@@ -330,15 +338,23 @@ WebContents* AddRestoredTab(
+       from_session_restore, is_active_browser, load_policy);
+ }
+ 
+-WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                            const GURL& url,
+-                            const std::u16string& title,
+-                            int tab_index,
+-                            bool pin) {
++WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::optional<content::StoragePartitionConfig>&
++        storage_partition_config) {
+   SerializedNavigationEntry navigation;
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+   navigation.set_title(title);
++  if (storage_partition_config) {
++    navigation.set_storage_partition_key(
++        {storage_partition_config->partition_domain(),
++         storage_partition_config->partition_name()});
++  }
+   return AddRestoredTab(
+       browser, base::span_from_ref(navigation), tab_index,
+       /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -6,12 +6,14 @@
+ #define CHROME_BROWSER_UI_BROWSER_TABRESTORE_H_
+ 
+ #include <map>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+ #include "base/token.h"
+ #include "components/sessions/core/session_types.h"
++#include "content/public/browser/storage_partition_config.h"
+ 
+ class BrowserWindowInterface;
+ class GURL;
+@@ -73,12 +75,16 @@ content::WebContents* AddRestoredTab(
+ 
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
+-// is pinned. Returns the WebContents of the tab.
+-content::WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                                     const GURL& url,
+-                                     const std::u16string& title,
+-                                     int tab_index,
+-                                     bool pin);
++// is pinned. The tab uses storage_partition_config's storage partition, if
++// any. Returns the WebContents of the tab.
++content::WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::optional<content::StoragePartitionConfig>&
++        storage_partition_config);
+ 
+ // Replaces the state of the currently selected tab with the session
+ // history restored from the SessionRestore and TabRestoreService systems.
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -441,7 +441,7 @@ BrowserWindowInterface* StartupBrowserCr
+       chrome::AddDeferredTab(
+           browser, tab.url, /*title=*/std::u16string(),
+           browser->tab_strip_model()->IndexOfFirstNonPinnedTab(),
+-          /*pin=*/true);
++          /*pin=*/true, tab.storage_partition_config);
+       continue;
+     }
+ 
+@@ -727,10 +727,12 @@ StartupBrowserCreatorImpl::DetermineStar
+ 
+     // Filter out tabs from preferences that are already pinned.
+     std::erase_if(prefs_tabs, [&pinned_tabs](const StartupTab& pref_tab) {
+-      return std::ranges::any_of(pinned_tabs,
+-                                 [&pref_tab](const StartupTab& pinned_tab) {
+-                                   return pref_tab.url == pinned_tab.url;
+-                                 });
++      return std::ranges::any_of(
++          pinned_tabs, [&pref_tab](const StartupTab& pinned_tab) {
++            return pref_tab.url == pinned_tab.url &&
++                   pref_tab.storage_partition_config ==
++                       pinned_tab.storage_partition_config;
++          });
+     });
+ 
+     AppendTabs(prefs_tabs, &tabs);
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -562,6 +562,7 @@ if (!is_android) {
+       ":tabs",
+       ":utils",
+       "//brave/browser/containers",
++      "//brave/components/containers/content/browser",
+       "//brave/components/containers/core/common",
+       "//chrome/app:command_ids",
+       "//chrome/app/vector_icons",
+--- a/chrome/browser/ui/tabs/helium_pins_list.cc
++++ b/chrome/browser/ui/tabs/helium_pins_list.cc
+@@ -21,6 +21,8 @@ constexpr char kSplitKey[] = "split";
+ constexpr char kSplitLayoutKey[] = "split_layout";
+ constexpr char kSplitRatioKey[] = "split_ratio";
+ constexpr char kStackedLayout[] = "stacked";
++// Shared with PinnedTabCodec, which opens pins at startup in their container.
++constexpr char kContainerIdKey[] = "container_id";
+ 
+ }  // namespace
+ 
+@@ -53,6 +55,10 @@ PinList PinList::FromPref(const base::Li
+     const std::string* const id = dict->FindString(kIdKey);
+     if (id && !id->empty() && list.Find(*id) == list.end()) {
+       list.pins_.push_back({*id, pin_url});
++      if (const std::string* const container_id =
++              dict->FindString(kContainerIdKey)) {
++        list.pins_.back().container_id = *container_id;
++      }
+       if (const std::string* const split = dict->FindString(kSplitKey)) {
+         Pin& pin = list.pins_.back();
+         pin.split = *split;
+@@ -84,6 +90,9 @@ base::ListValue PinList::ToPref() const
+   for (const Pin& pin : pins_) {
+     base::DictValue entry =
+         base::DictValue().Set(kUrlKey, pin.url.spec()).Set(kIdKey, pin.id);
++    if (!pin.container_id.empty()) {
++      entry.Set(kContainerIdKey, pin.container_id);
++    }
+     if (!pin.split.empty()) {
+       entry.Set(kSplitKey, pin.split);
+       if (pin.split_visual_data.split_layout() ==
+--- a/chrome/browser/ui/tabs/helium_pins_list.h
++++ b/chrome/browser/ui/tabs/helium_pins_list.h
+@@ -25,6 +25,9 @@ struct Pin {
+   // The id of the first pin of the split that this pin is part of, if any.
+   std::string split;
+   split_tabs::SplitTabVisualData split_visual_data;
++
++  // The id of the container that the pin's tabs are in, if any.
++  std::string container_id;
+ };
+ 
+ // Returns a new, unique pin id.
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -12,9 +12,13 @@
+ #include "base/auto_reset.h"
+ #include "base/check.h"
+ #include "base/containers/map_util.h"
++#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "brave/browser/containers/container_specifier_utils.h"
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/common/features.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_list/tab_removed_reason.h"
+@@ -39,6 +43,7 @@
+ #include "content/public/browser/invalidate_type.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/web_contents.h"
+ #include "url/url_constants.h"
+ 
+@@ -54,6 +59,42 @@ GURL GetNewPinUrl(content::WebContents*
+   return url.is_valid() ? url : GURL(url::kAboutBlankURL);
+ }
+ 
++// Returns the id of the container that contents is in, if any.
++std::string GetContainerId(content::WebContents* contents) {
++  return base::FeatureList::IsEnabled(containers::features::kContainers)
++             ? containers::GetContainerIdForWebContents(contents)
++             : std::string();
++}
++
++// Returns the storage partition of the pin's container, unless it has none or
++// the container can't be used, e.g. because it was deleted.
++std::optional<content::StoragePartitionConfig> GetPinStoragePartitionConfig(
++    Profile* profile,
++    const Pin& pin) {
++  if (pin.container_id.empty()) {
++    return std::nullopt;
++  }
++
++  return containers::GetStoragePartitionConfigForContainerSpecifier(
++      profile, containers::ContainerId(pin.container_id));
++}
++
++// Returns whether a tab showing url in the container container_id belongs to
++// pin.
++bool PinMatches(Profile* profile,
++                const Pin& pin,
++                const GURL& url,
++                const std::string& container_id) {
++  if (pin.url != url) {
++    return false;
++  }
++  // Pins whose container is gone are opened outside of it.
++  if (!GetPinStoragePartitionConfig(profile, pin)) {
++    return container_id.empty();
++  }
++  return pin.container_id == container_id;
++}
++
+ // Returns the controllers of the pinned tabs of browser, in tab strip order.
+ std::vector<HeliumPinsTabController*> GetPinnedTabControllers(
+     BrowserWindowInterface* browser) {
+@@ -509,7 +550,11 @@ void HeliumPinsService::AdoptPins(Browse
+     }
+ 
+     if (pins_.Find(id) == pins_.end()) {
+-      pins_.insert(pins_.end(), {.id = id, .url = controller->pinned_url()});
++      pins_.insert(
++          pins_.end(),
++          {.id = id,
++           .url = controller->pinned_url(),
++           .container_id = GetContainerId(controller->tab().GetContents())});
+     }
+     present.insert(id);
+   }
+@@ -520,9 +565,12 @@ void HeliumPinsService::AdoptPins(Browse
+       continue;
+     }
+ 
+-    const GURL url = GetPinnableUrl(controller->tab().GetContents());
++    content::WebContents* const contents = controller->tab().GetContents();
++    const GURL url = GetPinnableUrl(contents);
++    const std::string container_id = GetContainerId(contents);
+     const auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
+-      return pin.url == url && !present.contains(pin.id);
++      return !present.contains(pin.id) &&
++             PinMatches(profile_, pin, url, container_id);
+     });
+     if (match != pins_.end()) {
+       controller->SetPin(match->id, match->url);
+@@ -817,7 +865,8 @@ std::string HeliumPinsService::InsertNew
+     BrowserWindowInterface* browser,
+     HeliumPinsTabController* controller) {
+   tabs::TabInterface* const tab = &controller->tab();
+-  const Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
++  Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
++  pin.container_id = GetContainerId(tab->GetContents());
+   pins_.insert(pins_.begin() + GetNewPinPosition(browser, tab), pin);
+   controller->SetPin(pin.id, pin.url);
+ 
+@@ -933,8 +982,10 @@ void HeliumPinsService::Reconcile(Browse
+   for (HeliumPinsTabController* controller : unidentified) {
+     content::WebContents* const contents = controller->tab().GetContents();
+     const GURL url = GetPinnableUrl(contents);
++    const std::string container_id = GetContainerId(contents);
+     auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
+-      return pin.url == url && !present.contains(pin.id);
++      return !present.contains(pin.id) &&
++             PinMatches(profile_, pin, url, container_id);
+     });
+ 
+     // Pin lists saved before pins had ids kept the page URL of source views,
+@@ -1218,7 +1269,8 @@ void HeliumPinsService::InsertHibernated
+   }
+ 
+   content::WebContents* const contents =
+-      chrome::AddDeferredTab(browser, pin.url, title, index, /*pin=*/true);
++      chrome::AddDeferredTab(browser, pin.url, title, index, /*pin=*/true,
++                             GetPinStoragePartitionConfig(profile_, pin));
+   tabs::TabInterface* const tab = tabs::TabInterface::GetFromContents(contents);
+   HeliumPinsTabController::From(tab)->SetPin(pin.id, pin.url);
+ 
+--- a/brave/browser/containers/BUILD.gn
++++ b/brave/browser/containers/BUILD.gn
+@@ -30,6 +30,7 @@ source_set("containers") {
+     "//chrome/browser/ui/tabs",
+     "//chrome/common",
+     "//chrome/common:buildflags",
++    "//components/prefs",
+     "//components/sessions",
+     "//content/public/browser",
+     "//crypto",
+--- a/brave/browser/containers/containers_service_delegate.cc
++++ b/brave/browser/containers/containers_service_delegate.cc
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <utility>
++#include <variant>
+ #include <vector>
+ 
+ #include "base/check_deref.h"
+@@ -18,10 +19,13 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/types/to_address.h"
++#include "brave/browser/containers/container_specifier_utils.h"
+ #include "brave/components/containers/content/browser/storage_partition_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/tab_contents/tab_contents_iterator.h"
+ #include "chrome/common/buildflags.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
+ #include "components/sessions/core/serialized_navigation_entry.h"
+ #include "components/sessions/core/session_types.h"
+ #include "components/sessions/core/tab_restore_service.h"
+@@ -83,6 +87,23 @@ void AppendOpenTabReferencedContainerIds
+   });
+ }
+ 
++// Appends the container ids of the saved pinned tabs, which are opened in them
++// later, to the given set.
++void AppendPinnedTabReferencedContainerIds(Profile* profile,
++                                           base::flat_set<std::string>& ids) {
++  if (!profile) {
++    return;
++  }
++  for (const base::Value& pinned_tab :
++       profile->GetPrefs()->GetList(prefs::kPinnedTabs)) {
++    containers::ContainerSpecifier specifier;
++    containers::DeserializeContainerSpecifier(pinned_tab, specifier);
++    if (const auto* id = std::get_if<containers::ContainerId>(&specifier)) {
++      ids.insert(id->value());
++    }
++  }
++}
++
+ // Appends the container ids referenced by the serialized navigation entries to
+ // the given set.
+ void AddReferencedContainerIdsFromSerializedNavigations(
+@@ -332,6 +353,8 @@ void ContainersServiceDelegate::MaybeRun
+ 
+   AppendOpenTabReferencedContainerIds(base::to_address(profile_),
+                                       pending_referenced_container_ids_);
++  AppendPinnedTabReferencedContainerIds(base::to_address(profile_),
++                                        pending_referenced_container_ids_);
+ 
+   // Reply via a task runner to avoid a synchronous reply in case everything is
+   // ready immediately.
