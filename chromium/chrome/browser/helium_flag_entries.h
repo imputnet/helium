@@ -109,4 +109,9 @@
      "tabs by dragging them. Helium flag.",
      kOsDesktop, FEATURE_VALUE_TYPE(tabs::kTabStripUnification)},
     // platform
+#if BUILDFLAG(IS_LINUX)
+    {helium::kMiddleClickPasteEnabledCommandLine, "Middle Click Paste",
+     "Controls middle click paste functionality. Helium flag.", kOsLinux,
+     FEATURE_VALUE_TYPE(features::kMiddleClickPasteEnabled)},
+#endif
 #endif  // CHROME_BROWSER_HELIUM_FLAG_ENTRIES_H_
