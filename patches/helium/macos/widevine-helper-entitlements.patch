@@ -1,0 +1,157 @@
+--- a/chrome/installer/mac/BUILD.gn
++++ b/chrome/installer/mac/BUILD.gn
+@@ -139,14 +139,17 @@ copy("copies") {
+   deps = [
+     ":copy_signing",
+     "//chrome:entitlements",
++    "//chrome:helper_library_constraint",
+     "//third_party/libdmg-hfsplus:dmg_tool",
+     "//third_party/libdmg-hfsplus:hfs_tool",
+   ]
+ 
+   sources = [
+     "$root_gen_dir/chrome/app-entitlements.plist",
++    "$root_gen_dir/chrome/helper-library-constraint.plist",
+     "$root_out_dir/dmg_tool",
+     "$root_out_dir/hfs_tool",
++    "//chrome/app/helper-entitlements.plist",
+     "//chrome/app/helper-gpu-entitlements.plist",
+     "//chrome/app/helper-renderer-entitlements.plist",
+     "pkg-dmg",
+--- a/chrome/installer/mac/signing/parts.py
++++ b/chrome/installer/mac/signing/parts.py
+@@ -60,7 +60,15 @@ def get_parts(config):
+         'helper-app': CodeSignedProduct(
+             '{0.framework_dir}/Helpers/{0.product} Helper.app'.format(config),
+             '{}.helper'.format(uncustomized_bundle_id),
+-            options=CodeSignOptions.FULL_HARDENED_RUNTIME_OPTIONS,
++            # Do not use |CodeSignOptions.FULL_HARDENED_RUNTIME_OPTIONS|
++            # because library validation is incompatible with the Widevine
++            # CDM, which is signed by Google. The library constraint still
++            # limits loading to this team's libraries and the CDM.
++            options=CodeSignOptions.RESTRICT
++            | CodeSignOptions.KILL
++            | CodeSignOptions.HARDENED_RUNTIME,
++            entitlements='helper-entitlements.plist',
++            library_constraint='helper-library-constraint.plist',
+             verify_options=verify_options,
+         ),
+         'helper-renderer-app': CodeSignedProduct(
+@@ -96,7 +104,16 @@ def get_parts(config):
+                 config
+             ),
+             '{}.helper'.format(uncustomized_bundle_id),
+-            options=CodeSignOptions.FULL_HARDENED_RUNTIME_OPTIONS,
++            # Do not use |CodeSignOptions.FULL_HARDENED_RUNTIME_OPTIONS|
++            # because library validation is incompatible with the Widevine
++            # CDM, which is signed by Google. Omit RESTRICT as well, since
++            # without library validation dyld refuses to load
++            # libaperitif.dylib via @executable_path in a restricted process.
++            # The library constraint still limits loading to this team's
++            # libraries and the CDM.
++            options=CodeSignOptions.KILL | CodeSignOptions.HARDENED_RUNTIME,
++            entitlements='helper-entitlements.plist',
++            library_constraint='helper-library-constraint.plist',
+             verify_options=verify_options,
+         ),
+         'helper-aperitif-renderer-app': CodeSignedProduct(
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -799,6 +799,14 @@ if (is_win) {
+     visibility = [ "//chrome/installer/mac:copies" ]
+   }
+ 
++  compile_plist("helper_library_constraint") {
++    plist_templates = [ "app/helper-library-constraint.plist" ]
++    format = "xml1"
++    output_name = "$target_gen_dir/helper-library-constraint.plist"
++    substitutions = [ "CHROMIUM_TEAM_ID=$chrome_mac_team_id" ]
++    visibility = [ "//chrome/installer/mac:copies" ]
++  }
++
+   template("chrome_helper_app") {
+     mac_app_bundle(target_name) {
+       assert(defined(invoker.helper_name_suffix))
+--- a/chrome/installer/mac/signing/model.py
++++ b/chrome/installer/mac/signing/model.py
+@@ -89,6 +89,7 @@ class CodeSignedProduct(object):
+         identifier_requirement=True,
+         sign_with_identifier=False,
+         entitlements=None,
++        library_constraint=None,
+         verify_options=None,
+     ):
+         """A build product to be codesigned.
+@@ -113,6 +114,9 @@ class CodeSignedProduct(object):
+                 infer the identifier itself.
+             entitlements: File name of the entitlements file to sign the product
+                 with. The file should reside in the |Paths.packaging_dir|.
++            library_constraint: File name of the library constraint to sign
++                the product with, which limits the libraries it can load. The
++                file should reside in the |Paths.packaging_dir|.
+             verify_options: |VerifyOptions| flags to pass to `codesign
+                 --verify`.
+         """
+@@ -125,6 +129,7 @@ class CodeSignedProduct(object):
+         self.identifier_requirement = identifier_requirement
+         self.sign_with_identifier = sign_with_identifier
+         self.entitlements = entitlements
++        self.library_constraint = library_constraint
+         if verify_options and not isinstance(verify_options, VerifyOptions):
+             raise ValueError('Must be a VerifyOptions')
+         self.verify_options = verify_options
+--- a/chrome/installer/mac/signing/modification.py
++++ b/chrome/installer/mac/signing/modification.py
+@@ -276,6 +276,28 @@ def _process_entitlements(paths, dist, c
+                     entitlements[_ENT_GET_TASK_ALLOW] = True
+ 
+ 
++def _copy_library_constraints(paths, config):
++    """Copies the library constraint files out of the Packaging directory to
++    the work directory.
++
++    Args:
++        paths: A |model.Paths| object.
++        config: The |config.CodeSignConfig| object.
++    """
++    packaging_dir = paths.packaging_dir(config)
++
++    constraint_names = set(
++        part.library_constraint
++        for part in parts.get_parts(config).values()
++        if part.library_constraint
++    )
++    for constraint_name in sorted(constraint_names):
++        commands.copy_files(
++            os.path.join(packaging_dir, constraint_name),
++            os.path.join(paths.work, constraint_name),
++        )
++
++
+ def customize_distribution(paths, dist, config):
+     """Modifies the Chrome application bundle to specialize it with release
+     channel information.
+@@ -304,6 +326,7 @@ def customize_distribution(paths, dist,
+ 
+     _modify_plists(paths, dist, config)
+     _process_entitlements(paths, dist, config)
++    _copy_library_constraints(paths, config)
+ 
+     if dist.creator_code:
+         pkg_info_file = os.path.join(
+--- a/chrome/installer/mac/signing/signing.py
++++ b/chrome/installer/mac/signing/signing.py
+@@ -42,6 +42,13 @@ class Invoker(invoker.Base):
+             command.extend(
+                 ['--entitlements', os.path.join(path, product.entitlements)]
+             )
++        if product.library_constraint:
++            command.extend(
++                [
++                    '--library-constraint',
++                    os.path.join(path, product.library_constraint),
++                ]
++            )
+         command.append(os.path.join(path, product.path))
+         commands.run_command(command)
+ 

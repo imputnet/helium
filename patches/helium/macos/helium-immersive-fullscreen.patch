@@ -1,0 +1,507 @@
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
+@@ -12,6 +12,11 @@ REMOTE_COCOA_APP_SHIM_EXPORT
+ // When set to `YES`, the traffic lights will always be shown. When set to `NO`,
+ // the traffic lights follow the default AppKit behavior.
+ - (void)setAlwaysShowTrafficLights:(BOOL)alwaysShow;
++
++// Hide AppKit's fullscreen overlay and pass mouse events through it while
++// Helium hosts the controls in its tab strip or toolbar.
++- (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed;
++
+ // A controller that keeps a small portion (0.5px) of the fullscreen AppKit
+ // NSWindow on screen.
+ // This controller is used as a workaround for an AppKit bug
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
+@@ -159,7 +159,13 @@ WEAK_IMPORT_ATTRIBUTE
+ 
+ @end
+ 
+-@implementation BrowserNativeWidgetWindow
++@implementation BrowserNativeWidgetWindow {
++  BOOL _appKitFullscreenOverlaySuppressed;
++  NSWindow* __weak _appKitFullscreenOverlayWindow;
++  // AppKit state to restore when Helium stops hosting the controls.
++  BOOL _savedToolbarWindowIgnoresMouseEvents;
++  BOOL _savedToolbarFrameHidden;
++}
+ 
+ @synthesize thinTitlebarViewController = _thinTitlebarViewController;
+ 
+@@ -235,4 +241,48 @@ WEAK_IMPORT_ATTRIBUTE
+       setAlwaysShowTrafficLights:alwaysShow];
+ }
+ 
++- (void)setAppKitFullscreenOverlaySuppressed:(BOOL)suppressed {
++  _appKitFullscreenOverlaySuppressed = suppressed;
++  [self updateAppKitFullscreenOverlay];
++}
++
++- (void)updateAppKitFullscreenOverlay {
++  NSWindow* toolbarWindow = nil;
++  if (_appKitFullscreenOverlaySuppressed) {
++    for (NSWindow* child in self.childWindows) {
++      if (remote_cocoa::IsNSToolbarFullScreenWindow(child)) {
++        toolbarWindow = child;
++        break;
++      }
++    }
++  }
++  if (toolbarWindow != _appKitFullscreenOverlayWindow) {
++    _appKitFullscreenOverlayWindow.ignoresMouseEvents =
++        _savedToolbarWindowIgnoresMouseEvents;
++    _appKitFullscreenOverlayWindow.contentView.superview.hidden =
++        _savedToolbarFrameHidden;
++    _appKitFullscreenOverlayWindow = toolbarWindow;
++    _savedToolbarWindowIgnoresMouseEvents = toolbarWindow.ignoresMouseEvents;
++    _savedToolbarFrameHidden = toolbarWindow.contentView.superview.hidden;
++  }
++  // AppKit animates the toolbar window's alpha when revealing the menu bar.
++  // Hide its frame view instead, without changing its geometry.
++  toolbarWindow.contentView.superview.hidden = YES;
++  toolbarWindow.ignoresMouseEvents = YES;
++}
++
++- (void)addChildWindow:(NSWindow*)child ordered:(NSWindowOrderingMode)place {
++  [super addChildWindow:child ordered:place];
++  [self updateAppKitFullscreenOverlay];
++}
++
++- (void)removeChildWindow:(NSWindow*)child {
++  if (child == _appKitFullscreenOverlayWindow) {
++    child.ignoresMouseEvents = _savedToolbarWindowIgnoresMouseEvents;
++    child.contentView.superview.hidden = _savedToolbarFrameHidden;
++    _appKitFullscreenOverlayWindow = nil;
++  }
++  [super removeChildWindow:child];
++}
++
+ @end
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -1959,6 +1959,7 @@ if (is_mac) {
+       "//chrome/browser/picture_in_picture",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/themes",
++      "//chrome/browser/ui/views/helium:fullscreen_window_controls_mac",
+       "//chrome/browser/ui:fullscreen_util_mac",
+       "//chrome/browser/ui:layout_constants",
+       "//chrome/browser/ui:view_ids",
+--- a/chrome/browser/ui/views/frame/browser_frame_view.h
++++ b/chrome/browser/ui/views/frame/browser_frame_view.h
+@@ -169,6 +169,11 @@ class BrowserFrameView : public views::F
+   // them in the layout for exclusion area calculations.
+   virtual void SetCaptionButtonsOpacity(float opacity) {}
+ 
++#if BUILDFLAG(IS_MAC)
++  // Updates the bounds and visibility of Helium Fullscreen window controls.
++  virtual void UpdateHeliumFullscreenWindowControls() {}
++#endif
++
+   // Signals that the frame's minimum size may have changed. This prompts the
+   // widget to update its size constraints by re-querying `GetMinimumSize()`.
+   // This is typically called when child views (e.g. tab strip, toolbar,
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.h
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.h
+@@ -27,6 +27,11 @@ enum class ToolbarVisibilityStyle;
+ }
+ 
+ @class FullscreenToolbarController;
++@class HeliumFullscreenWindowControls;
++
++namespace views {
++class NativeViewHost;
++}
+ 
+ class CaptionButtonPlaceholderContainer;
+ 
+@@ -68,6 +73,7 @@ class BrowserFrameViewMac : public Brows
+   void UpdateMinimumSize() override;
+   void WindowControlsOverlayEnabledChanged() override;
+   void SetCaptionButtonsOpacity(float opacity) override;
++  void UpdateHeliumFullscreenWindowControls() override;
+ 
+   // views::View:
+   gfx::Size GetMinimumSize() const override;
+@@ -94,6 +100,10 @@ class BrowserFrameViewMac : public Brows
+   FRIEND_TEST_ALL_PREFIXES(BrowserFrameViewMacTest,
+                            GetCaptionButtonPlaceholderBounds);
+ 
++  // Whether this fullscreen session uses Helium Fullscreen window controls.
++  // Content fullscreen temporarily hides them without changing this result.
++  bool ShouldUseHeliumFullscreenWindowControls() const;
++
+   // Calculate the y offset the top UI needs to shift down due to showing the
+   // slide down menu bar at the very top in full screen.
+   int TopUIFullscreenYOffset() const;
+@@ -124,6 +134,11 @@ class BrowserFrameViewMac : public Brows
+ 
+   FullscreenToolbarController* __strong fullscreen_toolbar_controller_;
+ 
++  // Child view hosting the native controls across fullscreen sessions.
++  // The native controls are released when fullscreen ends.
++  raw_ptr<views::NativeViewHost> helium_fullscreen_controls_host_ = nullptr;
++  HeliumFullscreenWindowControls* __strong helium_fullscreen_controls_ = nil;
++
+   // Mark the start of a fullscreen session. Applies to both immersive and
+   // standard fullscreen.
+   std::optional<base::TimeTicks> fullscreen_session_start_;
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
++#include "chrome/browser/ui/helium/helium_layout_state_controller.h"
+ #include "chrome/browser/ui/immersive/immersive_mode_controller.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+@@ -39,6 +40,7 @@
+ #include "chrome/browser/ui/views/frame/caption_button_placeholder_container.h"
+ #include "chrome/browser/ui/views/frame/glass_frame_service.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
++#import "chrome/browser/ui/views/helium/fullscreen_window_controls_mac.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/views/web_apps/frame_toolbar/web_app_frame_toolbar_utils.h"
+@@ -64,6 +66,7 @@
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/cocoa/native_widget_mac_ns_window_host.h"
+ #include "ui/views/controls/label.h"
++#include "ui/views/controls/native/native_view_host.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -131,6 +134,10 @@ BrowserFrameViewMac::BrowserFrameViewMac
+ }
+ 
+ BrowserFrameViewMac::~BrowserFrameViewMac() {
++  [helium_fullscreen_controls_ restoreTitlebarButtons];
++  if (helium_fullscreen_controls_host_) {
++    helium_fullscreen_controls_host_->Detach();
++  }
+   if ([fullscreen_toolbar_controller_ isInFullscreen]) {
+     [fullscreen_toolbar_controller_ exitFullscreenMode];
+   }
+@@ -175,14 +182,11 @@ void BrowserFrameViewMac::OnFullscreenSt
+     return;
+   }
+ 
++  // Update the toolbar style before entering or leaving fullscreen.
++  UpdateFullscreenTopUI();
+   if (GetBrowserView()->IsFullscreen()) {
+     [fullscreen_toolbar_controller_ enterFullscreenMode];
+   } else {
+-    // Exiting tab fullscreen requires updating Top UI.
+-    // Called from here so we can capture exiting tab fullscreen both by
+-    // pressing 'ESC' key and by clicking green traffic light button.
+-
+-    UpdateFullscreenTopUI();
+     [fullscreen_toolbar_controller_ exitFullscreenMode];
+   }
+   GetBrowserView()->DeprecatedLayoutImmediately();
+@@ -227,7 +231,10 @@ bool BrowserFrameViewMac::CaptionButtons
+ 
+ BrowserLayoutParams BrowserFrameViewMac::GetBrowserLayoutParams() const {
+   auto params = BrowserFrameView::GetBrowserLayoutParams();
+-  if (GetBrowserView()->IsFullscreen()) {
++  const bool keep_caption_exclusion =
++      ShouldUseHeliumFullscreenWindowControls() &&
++      !fullscreen_utils::IsInContentFullscreen(GetBrowserView()->browser());
++  if (GetBrowserView()->IsFullscreen() && !keep_caption_exclusion) {
+     // No insets for caption buttons in fullscreen, since caption buttons are on
+     // a separate pane that slides in. However, preserve the height of the
+     // caption area to ensure that the toolbar renders correctly (this is kind
+@@ -373,6 +380,7 @@ int BrowserFrameViewMac::GetRestoredWind
+ }
+ 
+ void BrowserFrameViewMac::SetCaptionButtonsOpacity(float opacity) {
++  helium_fullscreen_controls_.alphaValue = opacity;
+   NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
+   if (!window) {
+     return;
+@@ -384,6 +392,78 @@ void BrowserFrameViewMac::SetCaptionButt
+   }
+ }
+ 
++bool BrowserFrameViewMac::ShouldUseHeliumFullscreenWindowControls() const {
++  const auto* browser_view = GetBrowserView();
++  return browser_view->GetIsNormalType() && browser_view->IsFullscreen();
++}
++
++void BrowserFrameViewMac::UpdateHeliumFullscreenWindowControls() {
++  auto* browser_view = GetBrowserView();
++  if (!ShouldUseHeliumFullscreenWindowControls()) {
++    if (helium_fullscreen_controls_) {
++      helium_fullscreen_controls_host_->SetVisible(false);
++      helium_fullscreen_controls_host_->Detach();
++      [helium_fullscreen_controls_ restoreTitlebarButtons];
++      helium_fullscreen_controls_ = nil;
++    }
++    return;
++  }
++
++  NSWindow* window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  if (!window) {
++    return;
++  }
++  // Content fullscreen uses AppKit's titlebar. Keep the hosted controls for
++  // returning to browser fullscreen, but restore the native titlebar and input.
++  if (fullscreen_utils::IsInContentFullscreen(browser_view->browser())) {
++    if (helium_fullscreen_controls_host_) {
++      helium_fullscreen_controls_host_->SetVisible(false);
++      [helium_fullscreen_controls_ restoreTitlebarButtons];
++    }
++    return;
++  }
++  if (!helium_fullscreen_controls_host_) {
++    helium_fullscreen_controls_host_ =
++        AddChildView(std::make_unique<views::NativeViewHost>());
++    helium_fullscreen_controls_host_->SetVisible(false);
++  }
++  const gfx::Rect caption = gfx::ToEnclosingRect(GetCaptionButtonBounds().bounds);
++  if (!helium_fullscreen_controls_) {
++    helium_fullscreen_controls_ = [[HeliumFullscreenWindowControls alloc]
++        initWithWindow:window
++                  size:NSMakeSize(caption.width(), caption.height())];
++    helium_fullscreen_controls_host_->Attach(
++        gfx::NativeView(helium_fullscreen_controls_));
++  }
++  [helium_fullscreen_controls_ hideTitlebarButtons];
++
++  const auto* controller =
++      HeliumLayoutStateController::From(browser_view->browser());
++  const bool in_tab_strip = !controller || controller->IsClassicLayout();
++  views::View* controls_row = in_tab_strip
++                                  ? static_cast<views::View*>(
++                                        browser_view->tab_strip_view())
++                                  : browser_view->toolbar();
++  if (!controls_row) {
++    helium_fullscreen_controls_host_->SetVisible(false);
++    return;
++  }
++  const gfx::Rect row_bounds = views::View::ConvertRectToTarget(
++      controls_row, this, controls_row->GetLocalBounds());
++  // Layout reserves the regular caption exclusion in the top row. Reuse its
++  // logical bounds, moving only vertically with that row's reveal animation.
++  gfx::Rect bounds = caption;
++  bounds.Offset(0, row_bounds.y());
++  helium_fullscreen_controls_host_->SetBoundsRect(bounds);
++  helium_fullscreen_controls_.alphaValue = browser_view->GetTopChromeRevealRatio();
++  helium_fullscreen_controls_host_->SetVisible(
++      (in_tab_strip ? browser_view->GetTabStripVisible()
++                    : browser_view->IsToolbarVisible()) &&
++      controls_row->IsDrawn() && row_bounds.height() >= caption.bottom() &&
++      GetLocalBounds().Contains(bounds) &&
++      helium_fullscreen_controls_.alphaValue > 0);
++}
++
+ ///////////////////////////////////////////////////////////////////////////////
+ // BrowserFrameViewMac, views::FrameView implementation:
+ 
+@@ -409,6 +489,13 @@ gfx::Rect BrowserFrameViewMac::GetWindow
+ }
+ 
+ int BrowserFrameViewMac::NonClientHitTest(const gfx::Point& point) {
++  if (helium_fullscreen_controls_host_ &&
++      helium_fullscreen_controls_host_->IsDrawn() &&
++      helium_fullscreen_controls_host_->GetMirroredBounds().Contains(point)) {
++    // The reserved space is otherwise treated as draggable frame background,
++    // which prevents BridgedContentView from hit-testing the native buttons.
++    return HTCLIENT;
++  }
+   int super_component = BrowserFrameView::NonClientHitTest(point);
+   if (super_component != HTNOWHERE) {
+     return super_component;
+@@ -586,9 +673,14 @@ int BrowserFrameViewMac::TopUIFullscreen
+     menu_bar_height = 0;
+   }
+ 
+-  CGFloat title_bar_height =
+-      NSHeight([NSWindow frameRectForContentRect:NSZeroRect
+-                                       styleMask:NSWindowStyleMaskTitled]);
++  // Hosted controls need no extra titlebar space below the menu bar.
++  CGFloat title_bar_height = 0;
++  if (!ShouldUseHeliumFullscreenWindowControls() ||
++      fullscreen_utils::IsInContentFullscreen(GetBrowserView()->browser())) {
++    title_bar_height =
++        NSHeight([NSWindow frameRectForContentRect:NSZeroRect
++                                        styleMask:NSWindowStyleMaskTitled]);
++  }
+   return [[fullscreen_toolbar_controller_ menubarTracker] menubarFraction] *
+          (menu_bar_height + title_bar_height);
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1508,6 +1508,8 @@ class BrowserView : public BrowserWindow
+   base::OneShotTimer zen_cursor_exit_timer_;
+   std::optional<gfx::Point> zen_last_cursor_;
+   bool zen_mode_enabled_ = false;
++  // Ignore hover changes during native macOS fullscreen transitions.
++  bool zen_reveal_paused_ = false;
+ 
+   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
+ };
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2040,7 +2040,7 @@ void BrowserView::UpdateZenModeEventMoni
+ }
+ 
+ void BrowserView::StartZenCollapseTimer(base::TimeDelta delay) {
+-  if (zen_cursor_exit_timer_.IsRunning()) {
++  if (zen_reveal_paused_ || zen_cursor_exit_timer_.IsRunning()) {
+     return;
+   }
+   zen_cursor_exit_timer_.Start(
+@@ -2069,7 +2069,7 @@ bool BrowserView::IsLeavingZenSideGap(co
+ }
+ 
+ void BrowserView::UpdateZenModeRevealFromCursor() {
+-  if (!zen_mode_enabled_) {
++  if (!zen_mode_enabled_ || zen_reveal_paused_) {
+     return;
+   }
+ 
+@@ -2115,7 +2115,7 @@ void BrowserView::UpdateZenModeRevealFro
+ }
+ 
+ void BrowserView::UpdateZenModeReveal(bool reveal_top, bool reveal_side) {
+-  if (!zen_mode_enabled_) {
++  if (!zen_mode_enabled_ || zen_reveal_paused_) {
+     return;
+   }
+ 
+@@ -2984,6 +2984,13 @@ void BrowserView::FullscreenStateChangin
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // Keep hovered chrome revealed while AppKit moves the window underneath
++  // the cursor. Ignore hover changes until the native transition completes.
++  zen_reveal_paused_ = true;
++  zen_cursor_exit_timer_.Stop();
++#endif
++
+   if (base::FeatureList::IsEnabled(features::kAsyncFullscreenWindowState)) {
+     PrepareFullscreen(IsFullscreen());
+   } else {
+@@ -3028,7 +3035,6 @@ void BrowserView::FullscreenStateChanged
+ 
+   multi_contents_view_->SetProperty(views::kWidgetForAnchoringKey,
+                                     widget_for_anchoring);
+-  GetFrameView()->OnFullscreenStateChanged();
+ 
+   // Reopen a popup that `OmniboxPopupView::OnFullscreenTransitionStarting()`
+   // closed for the transition. This runs after entering and after exiting, as
+@@ -3050,6 +3056,12 @@ void BrowserView::FullscreenStateChanged
+       ->fullscreen_controller()
+       ->WindowFullscreenStateChanged();
+ 
++#if BUILDFLAG(IS_MAC)
++  // Exclusive access must clear its tab fullscreen state before the frame
++  // chooses the toolbar style for the completed window transition.
++  GetFrameView()->OnFullscreenStateChanged();
++#endif
++
+   multi_contents_view_->OnFullscreenStateChanged();
+ 
+   if (base::FeatureList::IsEnabled(features::kAsyncFullscreenWindowState)) {
+@@ -3065,6 +3077,10 @@ void BrowserView::FullscreenStateChanged
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  zen_reveal_paused_ = false;
++  zen_last_cursor_.reset();
++#endif
+   UpdateZenModeState();
+ }
+ 
+@@ -5643,14 +5659,22 @@ gfx::Size BrowserView::GetMinimumSize()
+ 
+ void BrowserView::Layout(PassKey) {
+   TRACE_EVENT0("ui", "BrowserView::Layout");
+-  // Do not perform layout if the view is not yet initialized, in fullscreen
+-  // transition, shutting down, or if the underlying widget has already closed.
+-  if (!initialized_ || in_process_fullscreen_ ||
+-      suppress_layout_for_teardown_ ||
++  // Do not perform layout if the view is not yet initialized, shutting down,
++  // or if the underlying widget has already closed.
++  if (!initialized_ || suppress_layout_for_teardown_ ||
+       (browser_widget_ && browser_widget_->IsClosed())) {
+     return;
+   }
+ 
++  // Allow layout during AppKit fullscreen transitions so the compositor can
++  // render the updated geometry. Other platforms defer it until the transition
++  // completes.
++#if !BUILDFLAG(IS_MAC)
++  if (in_process_fullscreen_) {
++    return;
++  }
++#endif
++
+   if (base::FeatureList::IsEnabled(
+           features::kDeferLayoutDuringBrowserStartup) &&
+       startup_layout_state_ == StartupLayoutState::kDeferring &&
+@@ -5697,6 +5721,9 @@ void BrowserView::Layout(PassKey) {
+ 
+   // TODO(jamescook): Why was this in the middle of layout code?
+   toolbar_->location_bar()->UpdateFocusBehavior(IsToolbarVisible());
++#if BUILDFLAG(IS_MAC)
++  GetFrameView()->UpdateHeliumFullscreenWindowControls();
++#endif
+   GetFrameView()->UpdateMinimumSize();
+ 
+   if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -394,6 +394,17 @@ BrowserViewTabbedLayoutImpl::CalculateSe
+       break;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (is_fullscreen(layout_data_->window_state)) {
++    info.multi_contents_separator = has_infobar;
++    if (views().multi_contents_view->ShouldUseRoundedFrame()) {
++      // The rounded frame supplies the toolbar boundary.
++      info.top_container_separator = false;
++      info.multi_contents_separator = !infobar_attached_to_rounded_frame;
++    }
++  }
++#endif
++
+   return info;
+ }
+ 
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
+@@ -164,6 +164,11 @@ bool BrowserViewLayoutDelegateImpl::IsIn
+   if (!container || container->IsEmpty()) {
+     return false;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (!fullscreen_utils::IsInContentFullscreen(browser_view_->browser())) {
++    return true;
++  }
++#endif
+   if (browser_view_->GetWidget()->IsFullscreen()) {
+     return !container->ShouldHideInFullscreen();
+   }
+--- a/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
++++ b/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
+@@ -1864,13 +1864,6 @@ bool NativeWidgetNSWindowBridge::ShouldW
+   if (content_dip_size_.IsEmpty()) {
+     return false;
+   }
+-  // Suppress synchronous CA transactions during AppKit fullscreen transition
+-  // since there is no need for updates during such transition.
+-  // Re-layout and re-paint will be done after the transition. See
+-  // https://crbug.com/875707 for potential problems if we don't suppress.
+-  if (fullscreen_controller_.IsInFullscreenTransition()) {
+-    return false;
+-  }
+   return content_dip_size_ != compositor_frame_dip_size_;
+ }
+ 

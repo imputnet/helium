@@ -1,0 +1,312 @@
+--- a/build/apple/tweak_info_plist.py
++++ b/build/apple/tweak_info_plist.py
+@@ -216,6 +216,24 @@ def _IsValidBundleId(bundle_identifier):
+     return re.match(r'^[0-9a-zA-Z-.]+$', bundle_identifier) is not None
+ 
+ 
++_SPARKLE_KEYS = ('SUPublicEDKey', 'SUEnableAutomaticChecks',
++                 'SUAutomaticallyUpdate', 'SUScheduledCheckInterval',
++                 'SUVerifyUpdateBeforeExtraction')
++
++
++def _AddSparkleKeys(plist, ed_key, check_interval):
++    plist['SUPublicEDKey'] = ed_key
++    plist['SUEnableAutomaticChecks'] = True
++    plist['SUAutomaticallyUpdate'] = True
++    plist['SUScheduledCheckInterval'] = check_interval
++    plist['SUVerifyUpdateBeforeExtraction'] = True
++
++
++def _RemoveSparkleKeys(plist):
++    """Removes any set Sparkle keys."""
++    _RemoveKeys(plist, *_SPARKLE_KEYS)
++
++
+ def _TagSuffixes():
+     # Keep this list sorted in the order that tag suffix components are to
+     # appear in a tag value. That is to say, it should be sorted per ASCII.
+@@ -359,6 +377,27 @@ def Main(argv):
+         help='Use staging breakpad to upload reports. Ignored if --breakpad=0.',
+     )
+     parser.add_option(
++        '--sparkle',
++        dest='use_sparkle',
++        action='store',
++        type='int',
++        default=0,
++        help='Enable Sparkle [1 or 0]',
++    )
++    parser.add_option(
++        '--sparkle_ed_key',
++        dest='sparkle_ed_key',
++        action='store',
++        help='EdDSA public key that Sparkle updates are signed with',
++    )
++    parser.add_option(
++        '--sparkle_check_interval',
++        dest='sparkle_check_interval',
++        action='store',
++        type='int',
++        help='Seconds between Sparkle update checks',
++    )
++    parser.add_option(
+         '--keystone',
+         dest='use_keystone',
+         action='store',
+@@ -535,6 +574,13 @@ def Main(argv):
+     else:
+         _RemoveKeystoneKeys(plist)
+ 
++    # Add Sparkle parameters if configured to do so.
++    if options.use_sparkle:
++        _AddSparkleKeys(plist, options.sparkle_ed_key,
++                        options.sparkle_check_interval)
++    else:
++        _RemoveSparkleKeys(plist)
++
+     # Adds or removes any SCM keys.
+     if not _DoSCMKeys(plist, options.add_scm_info):
+         return 3
+--- a/chrome/BUILD.gn
++++ b/chrome/BUILD.gn
+@@ -51,6 +51,7 @@ if (is_android) {
+   import("//build/util/branding.gni")
+   import("//chrome/browser/buildflags.gni")
+   import("//chrome/updater/branding.gni")
++  import("//chrome/updater/sparkle.gni")
+   import("//chrome/version.gni")
+   import("//content/public/app/mac_helpers.gni")
+   import("//media/cdm/library_cdm/cdm_paths.gni")
+@@ -537,6 +538,18 @@ if (is_win) {
+     } else {
+       args += [ "--keystone=0" ]
+     }
++
++    if (enable_sparkle) {
++      assert(sparkle_ed_key != "", "Sparkle updates need sparkle_ed_key")
++      assert(sparkle_check_interval >= 3600,
++             "sparkle_check_interval must be at least 3600 seconds")
++
++      args += [
++        "--sparkle=1",
++        "--sparkle_ed_key=$sparkle_ed_key",
++        "--sparkle_check_interval=$sparkle_check_interval",
++      ]
++    }
+   }
+ 
+   mac_app_bundle("chrome_app") {
+@@ -1366,6 +1379,10 @@ if (is_win) {
+ 
+     if (is_component_build) {
+       frameworks = [ "Carbon.framework" ]
++
++      if (enable_sparkle) {
++        configs += [ "//third_party/sparkle:sparkle_link_test" ]
++      }
+     }
+ 
+     ldflags = [ "-ObjC" ]
+@@ -1420,6 +1437,12 @@ if (is_win) {
+       bundle_deps += [ ":chrome_renderer_library" ]
+     }
+ 
++    if (enable_sparkle) {
++      bundle_deps += [ "//third_party/sparkle:sparkle_framework" ]
++      configs += [ "//third_party/sparkle:sparkle_link_framework" ]
++      framework_contents += [ "Frameworks" ]
++    }
++
+     configs += [ ":chrome_dll_symbol_order" ]
+     if (!is_component_build && !using_sanitizer) {
+       configs += [ ":chrome_dll_symbol_exports" ]
+--- a/chrome/browser/chrome_browser_main_mac.mm
++++ b/chrome/browser/chrome_browser_main_mac.mm
+@@ -30,6 +30,9 @@
+ #include "chrome/browser/first_run/first_run.h"
+ #include "chrome/browser/mac/install_from_dmg.h"
+ #include "chrome/browser/mac/metrics.h"
++#if BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_SPARKLE)
++#include "chrome/browser/mac/sparkle_glue.h"
++#endif
+ #include "chrome/browser/ui/cocoa/main_menu_builder.h"
+ #include "chrome/browser/ui/cocoa/renderer_context_menu/chrome_swizzle_services_menu_updater.h"
+ #include "chrome/browser/updater/updater.h"
+@@ -178,6 +181,9 @@ void ChromeBrowserMainPartsMac::PreProfi
+ 
+ void ChromeBrowserMainPartsMac::PostProfileInit(Profile* profile,
+                                                 bool is_initial_profile) {
++#if BUILDFLAG(IS_MAC) && BUILDFLAG(ENABLE_SPARKLE)
++  helium::StartSparkleUpdater();
++#endif
+   ChromeBrowserMainPartsPosix::PostProfileInit(profile, is_initial_profile);
+ }
+ 
+--- a/chrome/browser/BUILD.gn
++++ b/chrome/browser/BUILD.gn
+@@ -57,6 +57,10 @@ if (is_win) {
+   import("//build/config/win/manifest.gni")
+ }
+ 
++if (is_mac) {
++  import("//chrome/updater/sparkle.gni")
++}
++
+ assert(!is_fuchsia, "Fuchsia shouldn't use anything in //chrome")
+ 
+ declare_args() {
+@@ -103,6 +107,10 @@ buildflag_header("buildflags") {
+     flags += [ "ENABLE_SEGMENT_HEAP=$enable_segment_heap" ]
+   }
+ 
++  if (is_mac) {
++    flags += [ "ENABLE_SPARKLE=$enable_sparkle" ]
++  }
++
+   # Android and ChromeOS don't support multiple browser processes, so they don't
+   # employ ProcessSingleton.
+   if (is_android || is_chromeos) {
+@@ -1891,6 +1899,19 @@ source_set("core") {
+       "UniformTypeIdentifiers.framework",
+       "VideoToolbox.framework",
+     ]
++
++    if (enable_sparkle) {
++      sources += [
++        "mac/sparkle_glue.h",
++        "mac/sparkle_glue.mm",
++      ]
++      deps += [
++        "//chrome/browser/ui/global_error",
++        "//chrome/browser/ui/webui/help",
++        "//components/helium_services",
++        "//third_party/sparkle",
++      ]
++    }
+   }
+ 
+   if (!is_win && !is_android) {
+@@ -4654,6 +4675,10 @@ source_set("browser") {
+       "//components/user_education/views",
+       "//ui/base:ozone_buildflags",
+     ]
++
++    if (is_mac && enable_sparkle) {
++      public_configs = [ "//third_party/sparkle:sparkle_link_test" ]
++    }
+   }
+   if (enable_print_preview) {
+     deps += [
+--- a/chrome/browser/ui/webui/help/BUILD.gn
++++ b/chrome/browser/ui/webui/help/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//chrome/common/features.gni")
++import("//chrome/updater/sparkle.gni")
+ 
+ source_set("help") {
+   public = [ "version_updater.h" ]
+@@ -39,17 +40,9 @@ source_set("help") {
+     ]
+   }
+ 
+-  if (is_mac) {
+-    sources = [ "version_updater_mac.mm" ]
+-    deps += [
+-      "//base:i18n",
+-      "//chrome/app:branded_strings",
+-      "//chrome/app:generated_resources_grit",
+-      "//chrome/browser/updater",
+-      "//chrome/updater:browser_sources",
+-      "//ui/base",
+-    ]
+-    frameworks = [ "Foundation.framework" ]
++  # With Sparkle, the glue provides the VersionUpdater.
++  if (is_mac && !enable_sparkle) {
++    sources = [ "version_updater_basic.cc" ]
+   }
+ 
+   if (is_win) {
+--- a/chrome/browser/buildflags.gni
++++ b/chrome/browser/buildflags.gni
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/chrome_build.gni")
++import("//chrome/updater/sparkle.gni")
+ 
+ # IMPORTANT
+ # We are not accepting any new build flags in //chrome. See
+@@ -17,5 +18,6 @@ declare_args() {
+ 
+   # Detect updates and notify the user for Google Chrome across all platforms.
+   # Chromium does not use an auto-updater.
+-  enable_update_notifications = is_chrome_branded
++  enable_update_notifications =
++      is_chrome_branded || (is_mac && enable_sparkle)
+ }
+--- a/chrome/browser/lifetime/application_lifetime_desktop.cc
++++ b/chrome/browser/lifetime/application_lifetime_desktop.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/background/glic/glic_background_mode_manager.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/browser_process_platform_part.h"
++#include "chrome/browser/buildflags.h"
+ #include "chrome/browser/download/download_core_service.h"
+ #include "chrome/browser/global_features.h"
+ #include "chrome/browser/lifetime/application_lifetime.h"
+@@ -76,6 +77,12 @@
+ #include "chrome/browser/sessions/session_data_service_factory.h"
+ #endif  // BUILDFLAG(ENABLE_SESSION_SERVICE)
+ 
++#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(ENABLE_SPARKLE)
++#include "chrome/browser/mac/sparkle_glue.h"
++#endif
++#endif  // BUILDFLAG(IS_MAC)
++
+ namespace chrome {
+ 
+ namespace {
+@@ -324,7 +331,18 @@ void AttemptRestartInternal(IgnoreUnload
+   content::GetUIThreadTaskRunner({})->PostTask(
+       FROM_HERE, base::BindOnce(&ExitIgnoreUnloadHandlers));
+ #else   // !BUILDFLAG(IS_CHROMEOS).
+-  // Set the flag to restore state after the restart.
++#if BUILDFLAG(IS_MAC)
++#if BUILDFLAG(ENABLE_SPARKLE)
++  if (helium::RelaunchToInstallSparkleUpdate()) {
++    return;
++  }
++#endif
++#endif  // BUILDFLAG(IS_MAC)
++
++  // This flag asks Chromium to launch another browser process on shutdown.
++  // Sparkle already does that for updates, so setting it before the branch above
++  // would request two relaunches. kWasRestarted still restores the session in
++  // either case.
+   pref_service->SetBoolean(prefs::kRestartLastSessionOnShutdown, true);
+   if (ignore_unload_handlers) {
+     ExitIgnoreUnloadHandlers();
+--- a/chrome/browser/ui/webui/help/version_updater_basic.cc
++++ b/chrome/browser/ui/webui/help/version_updater_basic.cc
+@@ -5,6 +5,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/webui/help/version_updater.h"
+ #include "chrome/browser/upgrade_detector/upgrade_detector.h"
+ 
+@@ -25,6 +26,10 @@ class VersionUpdaterBasic : public Versi
+                               : DISABLED;
+     callback.Run(status, 0, false, false, std::string(), 0, std::u16string());
+   }
++
++#if BUILDFLAG(IS_MAC)
++  void PromoteUpdater() override {}
++#endif
+ };
+ 
+ }  // namespace

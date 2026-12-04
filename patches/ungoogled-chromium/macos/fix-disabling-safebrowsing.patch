@@ -1,0 +1,237 @@
+# Fix GN safe_browsing and building with safebrowsing disabled on macOS
+
+--- a/chrome/browser/extensions/BUILD.gn
++++ b/chrome/browser/extensions/BUILD.gn
+@@ -907,9 +907,6 @@ source_set("extensions") {
+       # TODO(crbug.com/346472679): Remove this circular dependency.
+       "//chrome/browser/web_applications/extensions",
+ 
+-      # TODO(crbug.com/41437292): Remove this circular dependency.
+-      "//chrome/browser/safe_browsing",
+-
+       # TODO(crbug.com/343037853): Remove this circular dependency.
+       "//chrome/browser/themes",
+ 
+@@ -919,6 +916,10 @@ source_set("extensions") {
+       # TODO(crbug.com/345487716): Remove this circular dependency.
+       "//chrome/browser/ui/views/side_panel",
+     ]
++    if (!is_mac) {
++      # TODO(crbug.com/41437292): Remove this circular dependency.
++      allow_circular_includes_from += [ "//chrome/browser/safe_browsing" ]
++    }
+ 
+     # Since browser and browser_extensions actually depend on each other,
+     # we must omit the dependency from browser_extensions to browser.
+@@ -936,13 +937,16 @@ source_set("extensions") {
+       "//chrome/common",
+       "//chrome/common/extensions/api",
+       "//components/omnibox/browser",
+-      "//components/safe_browsing/core/common/proto:csd_proto",
+       "//components/safe_browsing/core/common/proto:realtimeapi_proto",
+       "//components/translate/content/browser",
+       "//content/public/browser",
+       "//mojo/public/cpp/bindings",
+       "//ui/base/unowned_user_data",
+     ]
++    if (!is_mac) {
++      public_deps +=
++          [ "//components/safe_browsing/core/common/proto:csd_proto" ]
++    }
+     deps += [
+       "//apps",
+       "//build:branding_buildflags",
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -738,7 +738,6 @@ if (!is_android) {
+       "//components/privacy_sandbox:features",
+       "//components/record_replay/core/common",
+       "//components/safe_browsing:buildflags",
+-      "//components/safe_browsing/content/browser",
+       "//components/safe_browsing/core/common:features",
+       "//components/search",
+       "//components/security_interstitials/content:security_interstitial_page",
+@@ -760,6 +759,10 @@ if (!is_android) {
+       "//ui/webui",
+     ]
+ 
++    if (!is_mac) {
++      deps += [ "//components/safe_browsing/content/browser" ]
++    }
++
+     if (use_ozone) {
+       deps += [ "//ui/ozone" ]
+     }
+--- a/chrome/browser/safe_browsing/download_protection/download_protection_service.cc
++++ b/chrome/browser/safe_browsing/download_protection/download_protection_service.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
++#include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/download/chrome_download_manager_delegate.h"
+ #include "chrome/browser/download/download_core_service.h"
+@@ -394,8 +395,12 @@ void DownloadProtectionService::ShowDeta
+   Profile* profile = Profile::FromBrowserContext(
+       content::DownloadItemUtils::GetBrowserContext(item));
+   if (profile &&
++#if BUILDFLAG(FULL_SAFE_BROWSING) || !BUILDFLAG(IS_MAC)
+       AdvancedProtectionStatusManagerFactory::GetForProfile(profile)
+           ->IsUnderAdvancedProtection() &&
++#else
++      false &&
++#endif
+       item->GetDangerType() ==
+           download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT) {
+     learn_more_url = GURL(chrome::kAdvancedProtectionDownloadLearnMoreURL);
+--- a/chrome/browser/download/notification/download_item_notification.cc
++++ b/chrome/browser/download/notification/download_item_notification.cc
+@@ -983,9 +983,13 @@ std::u16string DownloadItemNotification:
+     }
+     case download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT: {
+       bool requests_ap_verdicts =
++#if BUILDFLAG(FULL_SAFE_BROWSING) || !BUILDFLAG(IS_MAC)
+           safe_browsing::AdvancedProtectionStatusManagerFactory::GetForProfile(
+               profile())
+               ->IsUnderAdvancedProtection();
++#else
++          false;
++#endif
+       return l10n_util::GetStringFUTF16(
+           requests_ap_verdicts
+               ? IDS_PROMPT_UNCOMMON_DOWNLOAD_CONTENT_IN_ADVANCED_PROTECTION
+--- a/chrome/browser/ui/webui/downloads/downloads_ui.cc
++++ b/chrome/browser/ui/webui/downloads/downloads_ui.cc
+@@ -13,6 +13,7 @@
+ #include "base/threading/thread.h"
+ #include "base/values.h"
+ #include "build/branding_buildflags.h"
++#include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/defaults.h"
+ #include "chrome/browser/download/download_core_service.h"
+@@ -40,6 +41,7 @@
+ #include "components/history/core/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/profile_metrics/browser_profile_type.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "content/public/browser/download_manager.h"
+ #include "content/public/browser/url_data_source.h"
+@@ -67,10 +69,12 @@ content::WebUIDataSource* CreateAndAddDo
+   webui::SetupWebUIDataSource(source, kDownloadsResources,
+                               IDR_DOWNLOADS_DOWNLOADS_HTML);
+ 
+-  bool requests_ap_verdicts =
+-      safe_browsing::AdvancedProtectionStatusManagerFactory::GetForProfile(
++  bool requests_ap_verdicts = false;
++#if BUILDFLAG(FULL_SAFE_BROWSING) || !BUILDFLAG(IS_MAC)
++      requests_ap_verdicts = safe_browsing::AdvancedProtectionStatusManagerFactory::GetForProfile(
+           profile)
+           ->IsUnderAdvancedProtection();
++#endif
+   source->AddBoolean("requestsApVerdicts", requests_ap_verdicts);
+ 
+   static constexpr webui::LocalizedString kStrings[] = {
+--- a/chrome/browser/ui/extensions/download_danger_dialog.cc
++++ b/chrome/browser/ui/extensions/download_danger_dialog.cc
+@@ -12,6 +12,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/notreached.h"
+ #include "base/task/single_thread_task_runner.h"
++#include "build/build_config.h"
+ #include "chrome/browser/download/download_danger_prompt.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/safe_browsing/advanced_protection_status_manager.h"
+@@ -20,6 +21,7 @@
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/download/public/common/download_item.h"
++#include "components/safe_browsing/buildflags.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/buildflags/buildflags.h"
+@@ -99,11 +101,15 @@ std::u16string DownloadDangerDialogDeleg
+                                         filename);
+     case download::DOWNLOAD_DANGER_TYPE_UNCOMMON_CONTENT:
+       return l10n_util::GetStringFUTF16(
++#if BUILDFLAG(FULL_SAFE_BROWSING) || !BUILDFLAG(IS_MAC)
+           safe_browsing::AdvancedProtectionStatusManagerFactory::GetForProfile(
+               profile)
+                   ->IsUnderAdvancedProtection()
+               ? IDS_PROMPT_UNCOMMON_DOWNLOAD_CONTENT_IN_ADVANCED_PROTECTION
+               : IDS_PROMPT_UNCOMMON_DOWNLOAD_CONTENT,
++#else
++          IDS_PROMPT_UNCOMMON_DOWNLOAD_CONTENT,
++#endif
+           filename);
+     case download::DOWNLOAD_DANGER_TYPE_POTENTIALLY_UNWANTED:
+       return l10n_util::GetStringFUTF16(IDS_PROMPT_DOWNLOAD_CHANGES_SETTINGS,
+--- a/chrome/services/file_util/BUILD.gn
++++ b/chrome/services/file_util/BUILD.gn
+@@ -47,10 +47,6 @@ source_set("file_util") {
+     deps += [ "//components/services/filesystem/public/mojom" ]
+   }
+ 
+-  if (is_mac) {
+-    deps += [ "//chrome/utility/safe_browsing" ]
+-  }
+-
+   if (safe_browsing_mode == 1) {
+     sources += [
+       "obfuscated_archive_analysis_delegate.cc",
+--- a/chrome/browser/policy/configuration_policy_handler_list_factory.cc
++++ b/chrome/browser/policy/configuration_policy_handler_list_factory.cc
+@@ -2455,6 +2455,7 @@ const PolicyToPreferenceMapEntry kSimple
+     base::Value::Type::BOOLEAN },
+ #endif
+ 
++#if !BUILDFLAG(IS_MAC)
+ // The per-user policy is available on ChromeOS (declared `future_on:
+ // chrome_os`), but the per-browser policy is not (it is `chrome.*`, i.e.
+ // win/mac/linux only). As a result the per-browser `key::` constant is only
+@@ -2468,6 +2469,7 @@ const PolicyToPreferenceMapEntry kSimple
+     client_certificates::prefs::kProvisionManagedClientCertificateForBrowserPrefs,
+     base::Value::Type::INTEGER },
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_MAC)
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   { key::kDeviceAuthenticationFlowAutoReloadInterval,
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -8730,33 +8730,6 @@ bool ChromeContentBrowserClient::SetupEm
+     CHECK(!soda_language_pack_path.empty());
+     CHECK(serializer->SetParameter(sandbox::policy::kParamSodaLanguagePackPath,
+                                    soda_language_pack_path.value()));
+-    return true;
+-  }
+-  if (sandbox_type == sandbox::mojom::Sandbox::kScreenAI) {
+-    // ScreenAI service needs read access to ScreenAI component binary path to
+-    // load it.
+-    base::FilePath screen_ai_binary_path =
+-        screen_ai::ScreenAIInstallState::GetInstance()
+-            ->get_component_binary_path();
+-    if (screen_ai_binary_path.empty()) {
+-      VLOG(1) << "Screen AI component not found.";
+-      return false;
+-    }
+-    return serializer->SetParameter(
+-        sandbox::policy::kParamScreenAiComponentPath,
+-        screen_ai_binary_path.value());
+-  }
+-  if (sandbox_type == sandbox::mojom::Sandbox::kOnDeviceTranslation) {
+-    auto translatekit_binary_path =
+-        on_device_translation::ComponentManager::GetInstance()
+-            .GetTranslateKitComponentPath();
+-    if (translatekit_binary_path.empty()) {
+-      VLOG(1) << "TranslationKit component not found.";
+-      return false;
+-    }
+-    return serializer->SetParameter(
+-        sandbox::policy::kParamTranslatekitComponentPath,
+-        translatekit_binary_path.value());
+   }
+ 
+   return false;
