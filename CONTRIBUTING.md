@@ -1,8 +1,8 @@
 # Contributing to Helium
 
-This repository contains Helium's shared Chromium patches, resources, and
-development tooling. Platform-specific packaging and build environments live in
-the platform repositories:
+This repository contains Helium's Chromium patches and source files for every
+platform, resources, and development tooling. Packaging and build environments
+live in the platform repositories:
 
 - [Helium for macOS](https://github.com/imputnet/helium-macos)
 - [Helium for Linux](https://github.com/imputnet/helium-linux)
@@ -58,6 +58,12 @@ instead, at the same path they have in the Chromium source tree.
 - Keep patch ordering and ownership intact.
 - Edit files in `chromium/` directly. Patches in this repository must not touch
   them, and new Helium-authored files go to `chromium/`, not into a patch.
+- Every patch applies on every platform. Keep platform-specific changes in
+  `patches/helium/<platform>/` and gate them with `is_mac`, `is_linux` or
+  `is_win` in GN, and `BUILDFLAG(IS_MAC)` and the like in code, unless the
+  file is only built on that platform.
+- The platform repositories only keep patches for sources that just that
+  platform downloads, such as Sparkle and WinSparkle.
 - Files added by ungoogled-chromium patches stay in their patches.
 - Code vendored from brave-core lives in `chromium/brave/`, with Helium's
   changes applied. Update it with `devutils/import_brave.py`, which merges
@@ -68,7 +74,8 @@ instead, at the same path they have in the Chromium source tree.
 When working in a platform repository, the usual workflow is:
 
 1. Load the development environment.
-1. Merge the patch series and push all patches.
+1. Merge the patch series and push all patches. Linux has no series of its
+   own, so there is nothing to merge or unmerge there.
 1. Use `quilt` in `build/src` to create or edit a patch.
 1. Create new files with `he add <path>`, or run it on a file you already
    created in `build/src`. Run `he mount` after removing or renaming files
