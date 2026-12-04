@@ -87,6 +87,10 @@ def get_substitutable_files(tree, exts):
             ext = filename.split('.')[-1].lower()
             if ext not in exts:
                 continue
+            # Helium's own files, linked in from chromium/. The lint makes
+            # sure they need no substitution.
+            if (root / filename).is_symlink():
+                continue
             yield root / filename
 
 

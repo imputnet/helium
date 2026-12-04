@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 from _common import get_logger, parse_series, add_common_params
+from mount import find_sources, mount_sources
 
 
 def _find_patch_from_env():
@@ -110,9 +111,22 @@ def dry_run_check(patch_path, tree_path, patch_bin_path=None):
     return result.returncode, result.stdout, result.stderr
 
 
+def _mount_sources_for(patch_paths, tree_path):
+    """Copies chromium/ into tree_path, if the patches' directory has one next to it"""
+    if not patch_paths:
+        return
+    for parent in patch_paths[0].parents:
+        if (parent / 'series').is_file():
+            sources_dir = find_sources(parent)
+            if sources_dir and mount_sources(sources_dir, tree_path):
+                raise RuntimeError(f'{tree_path} already has different files from {sources_dir}')
+            return
+
+
 def apply_patches(patch_path_iter, tree_path, reverse=False, patch_bin_path=None, fuzz=True):
     """
-    Applies or reverses a list of patches
+    Applies or reverses a list of patches. When applying, files from the
+    chromium/ directory next to the patches are copied into the tree first.
 
     tree_path is the pathlib.Path of the source tree to patch
     patch_path_iter is a list or tuple of pathlib.Path to patch files to apply
@@ -121,11 +135,14 @@ def apply_patches(patch_path_iter, tree_path, reverse=False, patch_bin_path=None
         See find_and_check_patch() for logic to find "patch"
 
     Raises ValueError if the patch binary could not be found.
+    Raises RuntimeError if the tree already has different files at those paths.
     """
     patch_paths = list(patch_path_iter)
     patch_bin_path = find_and_check_patch(patch_bin_path=patch_bin_path)
     if reverse:
         patch_paths.reverse()
+    else:
+        _mount_sources_for(patch_paths, tree_path)
 
     logger = get_logger()
     for patch_path, patch_num in zip(patch_paths, range(1, len(patch_paths) + 1)):
@@ -159,44 +176,6 @@ def generate_patches_from_series(patches_dir, resolve=False):
             yield patch_path
 
 
-def _copy_files(path_iter, source, destination):
-    """Copy files from source to destination with relative paths from path_iter"""
-    for path in path_iter:
-        (destination / path).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(source / path), str(destination / path))
-
-
-def merge_patches(source_iter, destination, prepend=False):
-    """
-    Merges GNU quilt-formatted patches directories from sources into destination
-
-    destination must not already exist, unless prepend is True. If prepend is True, then
-    the source patches will be prepended to the destination.
-    """
-    series = []
-    known_paths = set()
-    if destination.exists():
-        if prepend:
-            if not (destination / 'series').exists():
-                raise FileNotFoundError(
-                    f"Could not find series file in existing destination: {destination / 'series'}")
-            known_paths.update(generate_patches_from_series(destination))
-        else:
-            raise FileExistsError(f'destination already exists: {destination}')
-    for source_dir in source_iter:
-        patch_paths = tuple(generate_patches_from_series(source_dir))
-        patch_intersection = known_paths.intersection(patch_paths)
-        if patch_intersection:
-            raise FileExistsError(f'Patches from {source_dir} have conflicting paths '
-                                  f'with other sources: {patch_intersection}')
-        series.extend(patch_paths)
-        _copy_files(patch_paths, source_dir, destination)
-    if prepend and (destination / 'series').exists():
-        series.extend(generate_patches_from_series(destination))
-    with (destination / 'series').open('w') as series_file:
-        series_file.write('\n'.join(map(str, series)))
-
-
 def _apply_callback(args, parser_error):
     logger = get_logger()
     patch_bin_path = None
@@ -217,10 +196,6 @@ def _apply_callback(args, parser_error):
                       fuzz=args.fuzz)
 
 
-def _merge_callback(args, _):
-    merge_patches(args.source, args.destination, args.prepend)
-
-
 def main():
     """CLI Entrypoint"""
     parser = argparse.ArgumentParser()
@@ -228,7 +203,9 @@ def main():
     subparsers = parser.add_subparsers()
 
     apply_parser = subparsers.add_parser(
-        'apply', help='Applies patches (in GNU Quilt format) to the specified source tree')
+        'apply',
+        help=('Applies patches (in GNU Quilt format) to the specified source tree. '
+              'A chromium directory next to a patches directory is copied in first.'))
     apply_parser.add_argument('--patch-bin',
                               help='The GNU patch command to use. Omit to find it automatically.')
     apply_parser.add_argument('target', type=Path, help='The directory tree to apply patches onto.')
@@ -243,28 +220,9 @@ def main():
                               help='Enable or disable applying with fuzz (default: enabled)')
     apply_parser.set_defaults(callback=_apply_callback)
 
-    merge_parser = subparsers.add_parser('merge',
-                                         help='Merges patches directories in GNU quilt format')
-    merge_parser.add_argument(
-        '--prepend',
-        '-p',
-        action='store_true',
-        help=('If "destination" exists, prepend patches from sources into it.'
-              ' By default, merging will fail if the destination already exists.'))
-    merge_parser.add_argument(
-        'destination',
-        type=Path,
-        help=('The directory to write the merged patches to. '
-              'The destination must not exist unless --prepend is specified.'))
-    merge_parser.add_argument('source',
-                              type=Path,
-                              nargs='+',
-                              help='The GNU quilt patches to merge.')
-    merge_parser.set_defaults(callback=_merge_callback)
-
     args = parser.parse_args()
     if 'callback' not in args:
-        parser.error('Must specify subcommand apply or merge')
+        parser.error('Must specify subcommand apply')
     args.callback(args, parser.error)
 
 

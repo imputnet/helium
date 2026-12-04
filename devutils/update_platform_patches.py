@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'utils'))
 from _common import ENCODING, get_logger
-from patches import merge_patches
+from patches import generate_patches_from_series
 
 sys.path.pop(0)
 
@@ -28,6 +28,20 @@ _SERIES = 'series'
 _SERIES_ORIG = 'series.orig'
 _SERIES_PREPEND = 'series.prepend'
 _SERIES_MERGED = 'series.merged'
+
+
+def _prepend_patches(source_dir, destination):
+    """Copies the patches of source_dir into destination and puts them first in its series"""
+    source_patches = tuple(generate_patches_from_series(source_dir))
+    own_patches = tuple(generate_patches_from_series(destination))
+    clashing = set(source_patches).intersection(own_patches)
+    if clashing:
+        raise FileExistsError(f'Patches from {source_dir} are already in {destination}: {clashing}')
+    for path in source_patches:
+        (destination / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(source_dir / path), str(destination / path))
+    with (destination / _SERIES).open('w') as series_file:
+        series_file.write('\n'.join(map(str, source_patches + own_patches)))
 
 
 def merge_platform_patches(platform_patches_dir, prepend_patches_dir):
@@ -48,7 +62,7 @@ def merge_platform_patches(platform_patches_dir, prepend_patches_dir):
     shutil.copyfile(str(prepend_patches_dir / _SERIES), str(platform_patches_dir / _SERIES_PREPEND))
 
     # Merge patches
-    merge_patches([prepend_patches_dir], platform_patches_dir, prepend=True)
+    _prepend_patches(prepend_patches_dir, platform_patches_dir)
     (platform_patches_dir / _SERIES).replace(platform_patches_dir / _SERIES_MERGED)
 
     return True
