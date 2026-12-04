@@ -1,0 +1,364 @@
+--- a/chrome/browser/ui/views/profiles/profile_menu_view.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_view.cc
+@@ -203,9 +203,9 @@ void ProfileMenuView::BuildMenu() {
+   std::vector<ProfileAttributesEntry*> available_profiles;
+   GetProfilesForOtherProfilesSection(available_profiles);
+ 
+-  if (!available_profiles.empty()) {
++  if (!is_web_app || !available_profiles.empty()) {
+     SetProfileManagementHeading(
+-        l10n_util::GetStringUTF16(IDS_PROFILE_MENU_PROFILES_LIST_TITLE));
++        l10n_util::GetStringUTF16(IDS_PROFILES_MENU_NAME));
+   }
+   BuildOtherProfilesSection(available_profiles);
+ 
+@@ -938,7 +938,14 @@ void ProfileMenuView::BuildIdentityWithC
+     return;
+   }
+ 
+-  SetProfileIdentityWithCallToAction(GetIdentitySectionParams(*entry));
++  IdentitySectionParams params = GetIdentitySectionParams(*entry);
++  if (!web_app::AppBrowserController::IsWebApp(&browser())) {
++    params.edit_label =
++        l10n_util::GetStringUTF16(IDS_PROFILE_MENU_CUSTOMIZE_PROFILE_BUTTON);
++    params.edit_action = base::BindRepeating(
++        &ProfileMenuView::OnEditProfileButtonClicked, base::Unretained(this));
++  }
++  SetProfileIdentityWithCallToAction(std::move(params));
+ }
+ 
+ void ProfileMenuView::MaybeBuildBatchUploadButton() {
+@@ -1182,7 +1189,6 @@ void ProfileMenuView::BuildFeatureButton
+   MaybeBuildBatchUploadButton();
+   BuildAutofillSettingsButton();
+   MaybeBuildManageGoogleAccountButton();
+-  BuildCustomizeProfileButton();
+   (!identity_manager ||
+    !identity_manager->HasPrimaryAccount(signin::ConsentLevel::kSync))
+       ? MaybeBuildChromeAccountSettingsButton()
+@@ -1311,7 +1317,10 @@ void ProfileMenuView::BuildOtherProfiles
+ void ProfileMenuView::BuildProfileManagementFeatureButtons() {
+   CHECK(!profile().IsGuestSession());
+ 
+-  AddProfileManagementFeaturesSeparator();
++  AddProfileManagementManageButton(
++      l10n_util::GetStringUTF16(IDS_PROFILE_MENU_MANAGE_PROFILES),
++      base::BindRepeating(&ProfileMenuView::OnManageProfilesButtonClicked,
++                          base::Unretained(this)));
+ 
+   if (profiles::IsProfileCreationAllowed()) {
+     AddProfileManagementFeatureButton(
+@@ -1321,21 +1330,4 @@ void ProfileMenuView::BuildProfileManage
+         base::BindRepeating(&ProfileMenuView::OnAddNewProfileButtonClicked,
+                             base::Unretained(this)));
+   }
+-
+-  if (profiles::IsGuestModeEnabled(profile()) &&
+-      !web_app::AppBrowserController::IsWebApp(&browser())) {
+-    AddProfileManagementFeatureButton(
+-        features::IsRoundedIconsEnabled() ? kAccountBoxIcon
+-                                          : kAccountBoxOldIcon,
+-        l10n_util::GetStringUTF16(IDS_PROFILE_MENU_OPEN_GUEST_PROFILE),
+-        base::BindRepeating(&ProfileMenuView::OnGuestProfileButtonClicked,
+-                            base::Unretained(this)));
+-  }
+-
+-  AddProfileManagementFeatureButton(
+-      features::IsRoundedIconsEnabled() ? kManageAccountsIcon
+-                                        : kAccountManageChromeRefreshOldIcon,
+-      l10n_util::GetStringUTF16(IDS_PROFILE_MENU_MANAGE_PROFILES),
+-      base::BindRepeating(&ProfileMenuView::OnManageProfilesButtonClicked,
+-                          base::Unretained(this)));
+ }
+--- a/chrome/browser/ui/views/profiles/profile_menu_view_base.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_view_base.cc
+@@ -31,6 +31,7 @@
+ #include "chrome/grit/generated_resources.h"
+ #include "components/supervised_user/core/browser/family_link_user_capabilities.h"
+ #include "components/user_education/common/new_badge/new_badge_controller.h"
++#include "components/vector_icons/vector_icons.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/interaction/element_tracker.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -59,6 +60,8 @@
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+@@ -459,8 +462,8 @@ void ProfileMenuViewBase::SetProfileIden
+   constexpr int kHeaderVerticalSize = 36;
+   constexpr int kHeaderImageSize = 16;
+   constexpr int kIdentityContainerHorizontalPadding = 24;
+-  constexpr int kAvatarTopMargin = 24;
+-  constexpr int kTitleTopMargin = 8;
++  constexpr int kIdentityRowPadding = 8;
++  constexpr int kAvatarTitleSpacing = 10;
+   constexpr int kBottomMarginWhenNoButton = 24;
+   constexpr int kSubtitleBottomMarginInfoBelow = 4;
+   constexpr int kSubtitleBottomMarginButtonBelow = 12;
+@@ -473,10 +476,10 @@ void ProfileMenuViewBase::SetProfileIden
+   // Optional header:
+   //     HoverButton: (size: kHeaderVerticalSize)
+   //     Horizontal Separator
+-  // [kAvatarTopMargin]
+-  // Image: Avatar (size: kIdentityInfoImageSize)
+-  // [kTitleTopMargin]
+-  // Label: Title
++  // Row, left-aligned with kIdentityRowPadding around it:
++  //     Image: Avatar (size: kIdentityInfoImageSize)
++  //     [kAvatarTitleSpacing]
++  //     Label: Title
+   // Optional:
+   //     Label: Email Subtitle (optional)
+   //     [kSubtitleBottomMarginInfoBelow] or [kSubtitleBottomMarginButtonBelow]
+@@ -544,16 +547,53 @@ void ProfileMenuViewBase::SetProfileIden
+             .Build());
+   }
+ 
+-  // Avatar.
+-  identity_info_container_->AddChildView(
+-      views::Builder<views::View>(
+-          std::make_unique<AvatarImageView>(
+-              params.profile_image,
+-              kIdentityInfoImageSize - 2 * params.profile_image_padding,
+-              params.profile_image_padding, params.avatar_ring))
+-          .SetProperty(views::kMarginsKey,
+-                       gfx::Insets().set_top(kAvatarTopMargin))
++  // Avatar and title, side by side.
++  const bool has_any_subtitle =
++      !params.subtitle.empty() || !params.email_subtitle.empty();
++  const bool has_button = !params.button_text.empty();
++  auto* identity_row =
++      identity_info_container_->AddChildView(std::make_unique<views::View>());
++  views::BoxLayout* identity_row_layout = identity_row->SetLayoutManager(
++      CreateBoxLayout(views::BoxLayout::Orientation::kHorizontal,
++                      views::BoxLayout::CrossAxisAlignment::kCenter,
++                      gfx::Insets(kIdentityRowPadding)));
++  identity_row_layout->set_between_child_spacing(kAvatarTitleSpacing);
++  identity_row->AddChildView(std::make_unique<AvatarImageView>(
++      params.profile_image,
++      kIdentityInfoImageSize - 2 * params.profile_image_padding,
++      params.profile_image_padding, params.avatar_ring));
++  std::unique_ptr<views::ImageButton> edit_button;
++  int edit_button_width = 0;
++  if (params.edit_action) {
++    edit_button =
++        CreateIconButton(features::IsRoundedIconsEnabled()
++                             ? kEditIcon
++                             : vector_icons::kEditChromeRefreshOldIcon,
++                         params.edit_label, std::move(params.edit_action));
++    edit_button_width =
++        edit_button->GetPreferredSize().width() + kAvatarTitleSpacing;
++  }
++  auto* title = identity_row->AddChildView(
++      views::Builder<views::Label>()
++          .SetText(params.title)
++          .SetTextContext(views::style::CONTEXT_LABEL)
++          .SetTextStyle(views::style::STYLE_BODY_3_MEDIUM)
++          .SetHorizontalAlignment(gfx::ALIGN_LEFT)
++          .SetElideBehavior(gfx::ELIDE_TAIL)
++          .SetEnabledColor(kColorProfileMenuIdentityInfoTitle)
+           .Build());
++  // The title takes up the rest of the row, which makes the row as wide as
++  // the container. The container centers its children, so this keeps the
++  // row at its left edge. When a scrollbar makes the row narrower, the
++  // title gives up the space.
++  title->SetPreferredSize(gfx::Size(
++      kMenuWidth - 2 * kIdentityContainerMargin - 2 * kIdentityRowPadding -
++          kIdentityInfoImageSize - kAvatarTitleSpacing - edit_button_width,
++      title->GetPreferredSize().height()));
++  identity_row_layout->SetFlexForView(title, 1);
++  if (edit_button) {
++    identity_row->AddChildView(std::move(edit_button));
++  }
+ 
+   // Optional subscription badge.
+   if (params.avatar_ring == AvatarRingType::kGradient) {
+@@ -565,25 +605,6 @@ void ProfileMenuViewBase::SetProfileIden
+     }
+   }
+ 
+-  // Title.
+-  const bool has_any_subtitle =
+-      !params.subtitle.empty() || !params.email_subtitle.empty();
+-  const bool has_button = !params.button_text.empty();
+-  const int title_bottom_margin =
+-      has_any_subtitle ? 0 : kBottomMarginWhenNoButton;
+-  identity_info_container_->AddChildView(
+-      views::Builder<views::Label>()
+-          .SetText(params.title)
+-          .SetTextContext(views::style::CONTEXT_LABEL)
+-          .SetTextStyle(views::style::STYLE_BODY_3_MEDIUM)
+-          .SetElideBehavior(gfx::ELIDE_TAIL)
+-          .SetProperty(views::kMarginsKey,
+-                       gfx::Insets::TLBR(kTitleTopMargin,
+-                                         kIdentityContainerHorizontalPadding,
+-                                         title_bottom_margin,
+-                                         kIdentityContainerHorizontalPadding))
+-          .SetEnabledColor(kColorProfileMenuIdentityInfoTitle)
+-          .Build());
+   if (!has_any_subtitle) {
+     CHECK(!has_button);
+     return;
+@@ -685,15 +706,6 @@ void ProfileMenuViewBase::SetProfileMana
+     const std::u16string& heading) {
+   profile_mgmt_heading_ = heading;
+ 
+-  // Add separator before heading.
+-  profile_mgmt_separator_container_->RemoveAllChildViews();
+-  profile_mgmt_separator_container_->SetLayoutManager(
+-      std::make_unique<views::FillLayout>());
+-  profile_mgmt_separator_container_->SetBorder(
+-      views::CreateEmptyBorder(gfx::Insets::VH(kDefaultMargin, 0)));
+-  profile_mgmt_separator_container_->AddChildView(
+-      std::make_unique<views::Separator>());
+-
+   // Initialize heading layout.
+   profile_mgmt_heading_container_->RemoveAllChildViews();
+   profile_mgmt_heading_container_->SetLayoutManager(
+@@ -751,6 +763,15 @@ void ProfileMenuViewBase::AddAvailablePr
+   }
+ }
+ 
++void ProfileMenuViewBase::AddProfileManagementManageButton(
++    const std::u16string& description,
++    base::RepeatingClosure action) {
++  profile_mgmt_header_
++      ->AddChildView(CreateManageButton(description, std::move(action)))
++      ->SetProperty(views::kMarginsKey,
++                    gfx::Insets().set_right(kMenuEdgeMargin));
++}
++
+ void ProfileMenuViewBase::AddProfileManagementFeaturesSeparator() {
+   // Add separator before profile management features.
+   profile_mgmt_features_separator_container_->RemoveAllChildViews();
+@@ -832,8 +853,6 @@ void ProfileMenuViewBase::Reset() {
+       components->AddChildView(std::make_unique<views::View>());
+   features_container_ =
+       components->AddChildView(std::make_unique<views::View>());
+-  profile_mgmt_separator_container_ =
+-      components->AddChildView(std::make_unique<views::View>());
+   // Second, add the profile management header. This includes the heading and
+   // the shortcut feature(s) next to it.
+   auto profile_mgmt_header = std::make_unique<views::View>();
+@@ -845,7 +864,8 @@ void ProfileMenuViewBase::Reset() {
+       profile_mgmt_header->AddChildView(std::make_unique<views::View>());
+   profile_mgmt_header_layout->SetFlexForView(profile_mgmt_heading_container_,
+                                              1);
+-  components->AddChildView(std::move(profile_mgmt_header));
++  profile_mgmt_header_ =
++      components->AddChildView(std::move(profile_mgmt_header));
+   // Third, add the profile management buttons.
+   selectable_profiles_container_ =
+       components->AddChildView(std::make_unique<views::View>());
+@@ -910,6 +930,38 @@ void ProfileMenuViewBase::ButtonPressed(
+   action.Run();
+ }
+ 
++std::unique_ptr<views::ImageButton> ProfileMenuViewBase::CreateIconButton(
++    const gfx::VectorIcon& icon,
++    const std::u16string& text,
++    base::RepeatingClosure action) {
++  constexpr int kIconButtonIconSize = 16;
++  auto button = views::CreateVectorImageButtonWithNativeTheme(
++      base::BindRepeating(&ProfileMenuViewBase::ButtonPressed,
++                          base::Unretained(this), std::move(action)),
++      icon, kIconButtonIconSize);
++  views::InstallCircleHighlightPathGenerator(button.get());
++  button->SetTooltipText(text);
++  // Reachable with the keyboard on macOS too, like the menu's rows.
++  button->SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
++  return button;
++}
++
++std::unique_ptr<views::MdTextButton> ProfileMenuViewBase::CreateManageButton(
++    const std::u16string& description,
++    base::RepeatingClosure action) {
++  auto button = std::make_unique<views::MdTextButton>(
++      base::BindRepeating(&ProfileMenuViewBase::ButtonPressed,
++                          base::Unretained(this), std::move(action)),
++      l10n_util::GetStringUTF16(IDS_MANAGE));
++  button->SetStyle(ui::ButtonStyle::kText);
++  // Voice control matches the name against the visible label, so the context
++  // goes in the description.
++  button->GetViewAccessibility().SetDescription(description);
++  // Reachable with the keyboard on macOS too, like the menu's rows.
++  button->SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
++  return button;
++}
++
+ void ProfileMenuViewBase::CreateAXWidgetObserver(views::Widget* widget) {
+   ax_widget_observer_ = std::make_unique<AXMenuWidgetObserver>(this, widget);
+ }
+--- a/chrome/browser/ui/views/profiles/profile_menu_view_base.h
++++ b/chrome/browser/ui/views/profiles/profile_menu_view_base.h
+@@ -37,6 +37,8 @@ class ProfileAttributesEntry;
+ 
+ namespace views {
+ class Button;
++class ImageButton;
++class MdTextButton;
+ }  // namespace views
+ 
+ namespace ui {
+@@ -126,6 +128,11 @@ class ProfileMenuViewBase : public conte
+     // Must not be empty.
+     std::u16string title;
+ 
++    // If `edit_action` is set, a pencil button labeled `edit_label` follows
++    // the title.
++    base::RepeatingClosure edit_action;
++    std::u16string edit_label;
++
+     // Only shown if not empty (see disclaimer below).
+     std::u16string email_subtitle;
+     std::u16string subtitle;
+@@ -146,7 +153,7 @@ class ProfileMenuViewBase : public conte
+   // Size of the large identity image in the Sync info section (deprecated).
+   static constexpr int kIdentityImageSize = 64;
+   // Size of the large identity image in the identity info section.
+-  static constexpr int kIdentityInfoImageSize = 56;
++  static constexpr int kIdentityInfoImageSize = 32;
+   // Size of the badge shown with the identity image when the profile is
+   // managed. This can be the business icon or a logo set by the
+   // `EnterpriseLogoUrl` policy.
+@@ -198,6 +205,11 @@ class ProfileMenuViewBase : public conte
+       base::RepeatingClosure action,
+       const std::u16string& extra_accessible_text = std::u16string());
+ 
++  // Adds a "Manage" button, described by `description` for screen readers,
++  // next to the profile management heading.
++  void AddProfileManagementManageButton(const std::u16string& description,
++                                        base::RepeatingClosure action);
++
+   void AddProfileManagementFeaturesSeparator();
+   void AddProfileManagementFeatureButton(const gfx::VectorIcon& icon,
+                                          const std::u16string& text,
+@@ -250,6 +262,14 @@ class ProfileMenuViewBase : public conte
+ 
+   void ButtonPressed(base::RepeatingClosure action);
+ 
++  std::unique_ptr<views::ImageButton> CreateIconButton(
++      const gfx::VectorIcon& icon,
++      const std::u16string& text,
++      base::RepeatingClosure action);
++  std::unique_ptr<views::MdTextButton> CreateManageButton(
++      const std::u16string& description,
++      base::RepeatingClosure action);
++
+   void CreateAXWidgetObserver(views::Widget* widget);
+ 
+   std::unique_ptr<HoverButton> CreateMenuRowButton(
+@@ -268,7 +288,7 @@ class ProfileMenuViewBase : public conte
+   // Component containers.
+   raw_ptr<views::View> identity_info_container_ = nullptr;
+   raw_ptr<views::View> features_container_ = nullptr;
+-  raw_ptr<views::View> profile_mgmt_separator_container_ = nullptr;
++  raw_ptr<views::View> profile_mgmt_header_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_heading_container_ = nullptr;
+   raw_ptr<views::View> selectable_profiles_container_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_features_separator_container_ = nullptr;
