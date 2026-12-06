@@ -169,7 +169,7 @@ def run(args):
 
 def llvm_profdata(args, *cmd):
     """Runs llvm-profdata"""
-    return subprocess.run([args.llvm_profdata, *cmd], check=True, capture_output=True, text=True)
+    return subprocess.run([args.llvm_profdata, *cmd], check=True, stdout=subprocess.PIPE, text=True)
 
 
 def total_count(args, profdata):
@@ -197,7 +197,7 @@ def merge(args):
             continue
 
         profdata = work_dir / f'{name}.profdata'
-        llvm_profdata(args, 'merge', '-o', profdata, *profraws)
+        llvm_profdata(args, 'merge', '--failure-mode=all', '-o', profdata, *profraws)
         profiles[name] = profdata
 
     totals = {name: total_count(args, profdata) for name, profdata in profiles.items()}
