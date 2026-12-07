@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/tabs/tab_utils.h
 +++ b/chrome/browser/ui/tabs/tab_utils.h
-@@ -24,4 +24,8 @@ bool AreAllSitesMuted(const TabStripMode
+@@ -23,4 +23,8 @@ bool AreAllSitesMuted(const std::vector<
  // be loaded.
  bool IsRestoredTabPendingLoad(content::WebContents* contents);
  
@@ -19,7 +19,7 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/ui/tabs/tab_enums.h"
-@@ -56,3 +57,8 @@ bool IsRestoredTabPendingLoad(content::W
+@@ -59,3 +60,8 @@ bool IsRestoredTabPendingLoad(content::W
    const content::NavigationEntry* entry = controller.GetLastCommittedEntry();
    return controller.NeedsReload() && entry && entry->IsRestored();
  }
@@ -30,7 +30,7 @@
 +}
 --- a/chrome/browser/ui/tabs/tab_strip_model_delegate.h
 +++ b/chrome/browser/ui/tabs/tab_strip_model_delegate.h
-@@ -254,6 +254,11 @@ class TabStripModelDelegate {
+@@ -257,6 +257,11 @@ class TabStripModelDelegate {
    void CloseTab(const tabs::TabInterface* tab, CloseTabSource source) {
      CloseTab(tab, source, base::OnceCallback<void(CloseTabSource)>());
    }
@@ -71,24 +71,24 @@
 --- a/chrome/browser/ui/tabs/tab_strip_model.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_model.cc
 @@ -64,6 +64,7 @@
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_bubble.h"
  #include "chrome/browser/ui/tab_ui_helper.h"
  #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
- #include "chrome/browser/ui/tabs/features.h"
 +#include "chrome/browser/ui/tabs/helium_pins_util.h"
  #include "chrome/browser/ui/tabs/split_tab_metrics.h"
  #include "chrome/browser/ui/tabs/tab_change_type.h"
  #include "chrome/browser/ui/tabs/tab_close_types_data.h"
-@@ -1344,7 +1345,8 @@ void TabStripModel::CloseAllTabs() {
+@@ -1440,7 +1441,8 @@ void TabStripModel::CloseAllTabs() {
    CloseTabs(closing_tabs, TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
  }
  
 -void TabStripModel::CloseAllTabsInGroup(const tab_groups::TabGroupId& group) {
 +void TabStripModel::CloseAllTabsInGroup(const tab_groups::TabGroupId& group,
 +                                        bool user_gesture) {
-   if (!group_model_ || !group_model_->ContainsTabGroup(group)) {
+   if (!group_model_ || !group_model_->ContainsTabGroup(group) ||
+       IsEphemeralTabGroup(group)) {
      return;
-   }
-@@ -1353,10 +1355,32 @@ void TabStripModel::CloseAllTabsInGroup(
+@@ -1450,10 +1452,32 @@ void TabStripModel::CloseAllTabsInGroup(
      ExitFocusMode(TabGroupFocusExitReason::kGroupClosed);
    }
  
@@ -125,7 +125,7 @@
      delegate_->AddTabAt(GURL(), -1, /*foreground=*/true);
    }
  
-@@ -1400,6 +1424,14 @@ void TabStripModel::CloseWebContents(con
+@@ -1497,6 +1521,14 @@ void TabStripModel::CloseWebContents(con
  
    CHECK(contents);
    CHECK_NE(GetIndexOfWebContents(contents), kNoTab);
@@ -140,7 +140,7 @@
    CloseTabs({contents}, close_types);
  }
  
-@@ -3634,9 +3666,17 @@ void TabStripModel::ExecuteCloseTabs(
+@@ -3911,9 +3943,17 @@ void TabStripModel::ExecuteCloseTabs(
      base::RepeatingCallback<std::vector<tabs::TabHandle>()> get_tabs_to_close,
      uint32_t close_types) {
    ReentrancyCheck::ValidateNotReentrant(&reentrancy_guard_);
@@ -159,7 +159,7 @@
    std::vector<tabs::TabInterface*> tabs_to_close;
    std::vector<content::WebContents*> web_contents_to_close;
    for (tabs::TabHandle handle : tab_handles_to_close) {
-@@ -3645,9 +3685,7 @@ void TabStripModel::ExecuteCloseTabs(
+@@ -3922,9 +3962,7 @@ void TabStripModel::ExecuteCloseTabs(
        web_contents_to_close.push_back(t->GetContents());
      }
    }
@@ -170,7 +170,7 @@
        static_cast<int>(tabs_to_close.size()) == count() &&
        delegate()->IsNormalWindow()) {
      delegate()->AddTabAt(GURL(), -1, true);
-@@ -6198,8 +6236,10 @@ std::optional<int> TabStripModel::Determ
+@@ -6500,8 +6538,10 @@ std::optional<int> TabStripModel::Determ
                   GetTabAtIndex(index), focused_group);
      };
  
@@ -184,7 +184,7 @@
      // First preference is a tab the block opened.
 --- a/chrome/browser/ui/browser_tab_strip_model_delegate.h
 +++ b/chrome/browser/ui/browser_tab_strip_model_delegate.h
-@@ -98,6 +98,8 @@ class BrowserTabStripModelDelegate : pub
+@@ -99,6 +99,8 @@ class BrowserTabStripModelDelegate : pub
    void CloseTab(const tabs::TabInterface* tab,
                  CloseTabSource source,
                  base::OnceCallback<void(CloseTabSource)> on_approved) override;
@@ -224,7 +224,7 @@
  void BrowserTabStripModelDelegate::GlicUnpinTabsFromAllConversations(
      base::span<const tabs::TabHandle> tab_handles) {
    auto* service = glic::GlicKeyedServiceFactory::GetGlicKeyedService(
-@@ -467,17 +475,17 @@ void BrowserTabStripModelDelegate::Close
+@@ -472,17 +480,17 @@ void BrowserTabStripModelDelegate::Close
      }
    }
  
@@ -249,7 +249,7 @@
      const UnloadController::WarnBeforeClosingResult result =
 --- a/chrome/browser/ui/browser_commands.cc
 +++ b/chrome/browser/ui/browser_commands.cc
-@@ -113,6 +113,7 @@
+@@ -115,6 +115,7 @@
  #include "chrome/browser/ui/tab_dialogs.h"
  #include "chrome/browser/ui/tabs/back_to_opener/back_to_opener_controller.h"
  #include "chrome/browser/ui/tabs/features.h"
@@ -257,7 +257,7 @@
  #include "chrome/browser/ui/tabs/new_tab_grouping_user_data.h"
  #include "chrome/browser/ui/tabs/organizer/organizer_panel_controller.h"
  #include "chrome/browser/ui/tabs/organizer/organizer_panel_utils.h"
-@@ -1480,6 +1481,13 @@ void CloseTab(BrowserWindowInterface* br
+@@ -1482,6 +1483,13 @@ void CloseTab(BrowserWindowInterface* br
      return;
    }
  
@@ -273,7 +273,7 @@
    // the split.
 --- a/chrome/browser/ui/unload_controller.cc
 +++ b/chrome/browser/ui/unload_controller.cc
-@@ -29,6 +29,8 @@
+@@ -30,6 +30,8 @@
  #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
  #include "chrome/browser/ui/browser_window/public/desktop_browser_window_capabilities.h"
  #include "chrome/browser/ui/chrome_pages.h"
@@ -282,7 +282,7 @@
  #include "chrome/browser/ui/tabs/tab_enums.h"
  #include "chrome/browser/ui/tabs/tab_group_model.h"
  #include "chrome/browser/ui/tabs/tab_strip_model.h"
-@@ -258,6 +260,16 @@ void UnloadController::BeforeUnloadFired
+@@ -278,6 +280,16 @@ void UnloadController::BeforeUnloadFired
      return;
    }
  
@@ -299,7 +299,7 @@
    *proceed_to_fire_unload = BeforeUnloadFired(web_contents, proceed);
  }
  
-@@ -424,6 +436,10 @@ bool UnloadController::BeforeUnloadFired
+@@ -440,6 +452,10 @@ bool UnloadController::BeforeUnloadFired
    if (!proceed) {
      DevToolsWindow::OnPageCloseCanceled(contents);
  
@@ -312,7 +312,7 @@
      performance_manager::priority::SetPageIsClosing(contents,
 --- a/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.cc
 +++ b/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.cc
-@@ -176,8 +176,10 @@ void SavedTabGroupUtils::RemoveGroupFrom
+@@ -195,8 +195,10 @@ void SavedTabGroupUtils::RemoveGroupFrom
      return;
    }
  
@@ -326,15 +326,15 @@
  // static
 --- a/chrome/browser/ui/tabs/BUILD.gn
 +++ b/chrome/browser/ui/tabs/BUILD.gn
-@@ -579,6 +579,7 @@ if (!is_android) {
-       "//chrome/browser/content_settings:content_settings_factory",
+@@ -573,6 +573,7 @@ if (!is_android) {
        "//chrome/browser/contextual_search:contextual_cueing",
        "//chrome/browser/contextual_tasks",
+       "//chrome/browser/contextual_tasks:search_journey_cue",
 +      "//chrome/browser/devtools",
        "//chrome/browser/dictation:features",
        "//chrome/browser/enterprise",
        "//chrome/browser/external_protocol",
-@@ -619,6 +620,7 @@ if (!is_android) {
+@@ -614,6 +615,7 @@ if (!is_android) {
        "//chrome/browser/profiles",
        "//chrome/browser/profiles:profile",
        "//chrome/browser/profiles:profile_manager",
@@ -342,7 +342,7 @@
        "//chrome/browser/safe_browsing",
        "//chrome/browser/search",
        "//chrome/browser/sessions",
-@@ -645,6 +647,7 @@ if (!is_android) {
+@@ -641,6 +643,7 @@ if (!is_android) {
        "//chrome/browser/ui:browser_live_tab_context",
        "//chrome/browser/ui:browser_manager_service",
        "//chrome/browser/ui:browser_tabrestore",

@@ -1,6 +1,6 @@
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -12361,6 +12361,12 @@ Check your passwords anytime in <ph name
+@@ -11541,6 +11541,12 @@ Check your passwords anytime in <ph name
          <message name="IDS_TAB_CXMENU_DUPLICATE" desc="The label of the 'Duplicate' Tab context menu item.">
            Duplicate
          </message>
@@ -13,7 +13,7 @@
          <message name="IDS_TAB_CXMENU_CLOSETAB" desc="The label of the tab context menu item for closing one or more tabs.">
            Close
          </message>
-@@ -12500,6 +12506,12 @@ Check your passwords anytime in <ph name
+@@ -11671,6 +11677,12 @@ Check your passwords anytime in <ph name
          <message name="IDS_TAB_CXMENU_DUPLICATE" desc="In Title Case: The label of the 'Duplicate' Tab context menu item.">
            Duplicate
          </message>
@@ -38,17 +38,19 @@
  
 --- a/chrome/browser/ui/tabs/tab_strip_model.h
 +++ b/chrome/browser/ui/tabs/tab_strip_model.h
-@@ -1124,6 +1124,10 @@ class TabStripModel {
-   // increasing order.
-   std::vector<int> GetIndicesForCommand(int index) const;
- 
-+  // Returns the indices that will be discarded when executing the discard
-+  // command for the tab at |index|. Indices are sorted in increasing order.
-+  std::vector<int> GetIndicesDiscardedByCommand(int index) const;
+@@ -1182,6 +1182,12 @@ class TabStripModel {
+   // this model are ignored.
+   std::vector<int> GetSortedIndicesForTabs(
+       const std::vector<tabs::TabHandle>& tabs) const;
 +
-   // Returns whether any tab would close when executing the command `id`
-   // (CommandCloseTabsToRight or CommandCloseOtherTabs) for `context_tab`.
-   bool HasTabsClosedByCommand(tabs::TabHandle context_tab,
++  // Returns the tabs that CommandDiscard applies to: the tabs for `context_tab`
++  // or, if it's in the foreground, all tabs that aren't selected.
++  std::vector<tabs::TabHandle> GetTabsDiscardedByCommand(
++      tabs::TabHandle context_tab) const;
++
+   // Returns true if the specified WebContents is a New Tab at the end of
+   // the tabstrip. We check for this because opener relationships are _not_
+   // forgotten for the New Tab page opened as a result of a New Tab gesture
 --- a/chrome/browser/ui/tabs/tab_strip_model.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_model.cc
 @@ -47,8 +47,11 @@
@@ -61,9 +63,9 @@
  #include "chrome/browser/reading_list/reading_list_model_factory.h"
 +#include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
  #include "chrome/browser/resource_coordinator/tab_helper.h"
+ #include "chrome/browser/search/search.h"
  #include "chrome/browser/send_tab_to_self/send_tab_to_self_util.h"
- #include "chrome/browser/ui/bookmarks/bookmark_utils.h"
-@@ -98,6 +101,7 @@
+@@ -94,6 +97,7 @@
  #include "components/contextual_tasks/public/features.h"
  #include "components/feature_engagement/public/feature_constants.h"
  #include "components/omnibox/common/composebox_features.h"
@@ -71,7 +73,15 @@
  #include "components/prefs/pref_service.h"
  #include "components/reading_list/core/reading_list_model.h"
  #include "components/sessions/core/session_id.h"
-@@ -199,6 +203,56 @@ void RecordToggleFocusGroupMetrics(bool
+@@ -234,6 +238,7 @@ bool ShouldActivateWindowForContextMenuC
+     case TabStripModel::CommandAiModeCreateNewThread:
+     case TabStripModel::CommandAiModeUnshare:
+     case TabStripModel::CommandToggleFocusGroup:
++    case TabStripModel::CommandDiscard:
+       return true;
+   }
+ }
+@@ -283,6 +288,58 @@ bool CanLockEphemeralGroupOnExit(
    }
  }
  
@@ -91,31 +101,33 @@
 +
 +base::WeakPtr<performance_manager::PageNode> GetDiscardCandidatePageNode(
 +    const TabStripModel* tab_strip_model,
-+    int index,
-+    DiscardEligibilityPolicy* eligibility_policy) {
++    tabs::TabHandle tab,
++    DiscardEligibilityPolicy* eligibility_policy,
++    bool skip_protected) {
 +  CHECK(eligibility_policy);
 +
 +  // Foreground tabs can't be discarded. Both tabs in an active split
 +  // are considered foreground, so neither half can be discarded.
-+  if (tab_strip_model->IsTabInForeground(index)) {
-+    return nullptr;
-+  }
-+
-+  WebContents* const contents = tab_strip_model->GetWebContentsAt(index);
-+  if (!contents || contents->WasDiscarded()) {
++  tabs::TabInterface* const tab_ptr = tab.Get();
++  if (!tab_ptr || tab_strip_model->IsTabInForeground(
++                      tab_strip_model->GetIndexOfTab(tab_ptr))) {
 +    return nullptr;
 +  }
 +
 +  base::WeakPtr<performance_manager::PageNode> page_node =
-+      performance_manager::PerformanceManager::
-+        GetPrimaryPageNodeForWebContents(contents);
++      performance_manager::PerformanceManager::GetPrimaryPageNodeForWebContents(
++          tab_ptr->GetContents());
 +
 +  if (!page_node) {
 +    return nullptr;
 +  }
 +
++  // Unlike the reason for hibernating, URGENT respects the protections of tabs
++  // that e.g. are pinned, play audio, are in a call, or have unsaved input.
 +  CanDiscardResult can_discard_result = eligibility_policy->CanDiscard(
-+      page_node.get(), kHibernateDiscardReason,
++      page_node.get(),
++      skip_protected ? ::mojom::LifecycleUnitDiscardReason::URGENT
++                     : kHibernateDiscardReason,
 +      /*ignore_recent_visibility=*/true);
 +
 +  if (can_discard_result != CanDiscardResult::kEligible) {
@@ -128,7 +140,7 @@
  }  // namespace
  
  TabGroupModelFactory::TabGroupModelFactory() {
-@@ -2721,6 +2775,22 @@ bool TabStripModel::IsContextMenuCommand
+@@ -2909,6 +2966,24 @@ bool TabStripModel::IsContextMenuCommand
      case CommandReload:
        return delegate_->CanReload();
  
@@ -138,10 +150,12 @@
 +        return false;
 +      }
 +
-+      const std::vector<int> indices =
-+          GetIndicesDiscardedByCommand(context_index);
-+      for (int index : indices) {
-+        if (GetDiscardCandidatePageNode(this, index, eligibility_policy)) {
++      // Only hibernate protected tabs if the user picked them.
++      const bool skip_protected =
++          IsTabInForeground(GetIndexOfTab(context_tab_ptr));
++      for (tabs::TabHandle tab : GetTabsDiscardedByCommand(context_tab)) {
++        if (GetDiscardCandidatePageNode(this, tab, eligibility_policy,
++                                        skip_protected)) {
 +          return true;
 +        }
 +      }
@@ -151,7 +165,7 @@
      case CommandCloseOtherTabs:
      case CommandCloseTabsToRight: {
        return HasTabsClosedByCommand(context_tab, command_id);
-@@ -2937,6 +3007,28 @@ void TabStripModel::ExecuteContextMenuCo
+@@ -3151,6 +3226,30 @@ void TabStripModel::ExecuteContextMenuCo
        break;
      }
  
@@ -161,11 +175,13 @@
 +        break;
 +      }
 +
-+      const std::vector<int> indices =
-+          GetIndicesDiscardedByCommand(context_index);
-+      for (int index : indices) {
++      // Only hibernate protected tabs if the user picked them.
++      const bool skip_protected =
++          IsTabInForeground(GetIndexOfTab(context_tab_ptr));
++      for (tabs::TabHandle tab : GetTabsDiscardedByCommand(context_tab)) {
 +        base::WeakPtr<performance_manager::PageNode> page_node =
-+            GetDiscardCandidatePageNode(this, index, eligibility_policy);
++            GetDiscardCandidatePageNode(this, tab, eligibility_policy,
++                                        skip_protected);
 +        if (!page_node) {
 +          continue;
 +        }
@@ -180,50 +196,42 @@
      case CommandCloseTab: {
        base::UmaHistogramCounts1000("Tab.ContextMenu.CloseTab.SelectedTabsCount",
                                     selection_model_.size());
-@@ -3882,6 +3974,32 @@ std::vector<int> TabStripModel::GetIndic
-   return std::vector<int>(sel.begin(), sel.end());
+@@ -4182,6 +4281,23 @@ std::vector<tabs::TabHandle> TabStripMod
+   return handles;
  }
  
-+std::vector<int> TabStripModel::GetIndicesDiscardedByCommand(int index) const {
-+  std::vector<int> indices;
-+  if (!ContainsIndex(index)) {
-+    return indices;
++std::vector<tabs::TabHandle> TabStripModel::GetTabsDiscardedByCommand(
++    tabs::TabHandle context_tab) const {
++  if (!IsTabInForeground(GetIndexOfTab(context_tab.Get()))) {
++    return GetTabsForCommand(context_tab);
 +  }
 +
-+  if (!IsTabInForeground(index)) {
-+    return GetIndicesForCommand(index);
-+  }
-+
-+  bool is_selected = IsTabSelected(index);
-+  tabs::TabInterface* invoked_tab = GetTabAtIndex(index);
-+  gfx::Range indices_to_exclude =
-+      invoked_tab->IsSplit()
-+          ? GetIndexRangeOfSplit(invoked_tab->GetSplit().value())
-+          : gfx::Range(index, index + 1);
-+
-+  for (int i = 0; i < count(); ++i) {
-+    if (!indices_to_exclude.Contains(gfx::Range(i, i + 1)) &&
-+        (!is_selected || !IsTabSelected(i))) {
-+      indices.push_back(i);
++  // Foreground tabs are always selected, so the other tabs are the unselected
++  // ones.
++  std::vector<tabs::TabHandle> tabs;
++  for (tabs::TabInterface* tab : *this) {
++    if (!selection_model_.IsSelected(tab)) {
++      tabs.push_back(tab->GetHandle());
 +    }
 +  }
-+  return indices;
++  return tabs;
 +}
 +
- std::vector<tabs::TabHandle> TabStripModel::GetTabsForCommand(
-     tabs::TabHandle context_tab) const {
-   tabs::TabInterface* tab = context_tab.Get();
+ bool TabStripModel::HasTabsClosedByCommand(tabs::TabHandle context_tab,
+                                            ContextMenuCommand id) const {
+   return !GetTabsClosedByCommand(context_tab, id).empty();
 --- a/chrome/browser/ui/tabs/tab_menu_model.cc
 +++ b/chrome/browser/ui/tabs/tab_menu_model.cc
-@@ -697,6 +697,12 @@ void TabMenuModel::Build(int index) {
+@@ -681,6 +681,13 @@ void TabMenuModel::Build(tabs::TabHandle
    }
  #endif
  
 +  AddSeparator(ui::NORMAL_SEPARATOR);
-+  AddItemWithStringId(TabStripModel::CommandDiscard,
-+                      tab_strip_->IsTabInForeground(index)
-+                          ? IDS_TAB_CXMENU_HIBERNATE_OTHER_TABS
-+                          : IDS_TAB_CXMENU_HIBERNATE);
++  AddItemWithStringId(
++      TabStripModel::CommandDiscard,
++      tab_strip_->IsTabInForeground(tab_strip_->GetIndexOfTab(context_tab_ptr))
++          ? IDS_TAB_CXMENU_HIBERNATE_OTHER_TABS
++          : IDS_TAB_CXMENU_HIBERNATE);
 +
    // Separator Close Tab items
    AddSeparator(ui::NORMAL_SEPARATOR);
@@ -254,7 +262,7 @@
    } else if (ComputeShouldEducateAboutMemorySavings()) {
 --- a/chrome/browser/ui/tab_ui_helper.cc
 +++ b/chrome/browser/ui/tab_ui_helper.cc
-@@ -395,7 +395,9 @@ bool TabUIHelper::ShouldShowDiscardStatu
+@@ -431,7 +431,9 @@ bool TabUIHelper::ShouldShowDiscardStatu
           (discard_reason.value() ==
                mojom::LifecycleUnitDiscardReason::PROACTIVE ||
            discard_reason.value() ==

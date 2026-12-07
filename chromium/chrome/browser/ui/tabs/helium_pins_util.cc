@@ -244,7 +244,7 @@ bool ActivateReplacementTab(BrowserWindowInterface* browser,
   }
 
   if (tabs::TabInterface* replacement = FindReplacementTab(model, closing)) {
-    model->ActivateTabAt(model->GetIndexOfTab(replacement));
+    model->ActivateTab(replacement);
   } else if (keep_window || HasLoadedPin(model, closing) ||
              KeepsWindowsWithoutTabs()) {
     chrome::AddTabAt(browser, GURL(), /*index=*/-1, /*foreground=*/true);
