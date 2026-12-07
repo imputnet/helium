@@ -160,21 +160,8 @@ void AutopushDriver::ValidateRegistration(
   std::move(callback).Run(false);
 }
 
-void AutopushDriver::AddConnectionObserver(GCMConnectionObserver* observer) {}
-
-void AutopushDriver::RemoveConnectionObserver(GCMConnectionObserver* observer) {
-}
-
 GCMClient* AutopushDriver::GetGCMClientForTesting() const {
   return nullptr;
-}
-
-bool AutopushDriver::IsStarted() const {
-  return client_ != nullptr;
-}
-
-bool AutopushDriver::IsConnected() const {
-  return hello_done_;
 }
 
 void AutopushDriver::GetGCMStatistics(GetGCMStatisticsCallback callback,
@@ -189,11 +176,6 @@ void AutopushDriver::SetGCMRecording(
 InstanceIDHandler* AutopushDriver::GetInstanceIDHandlerInternal() {
   return this;
 }
-
-void AutopushDriver::AddHeartbeatInterval(const std::string& scope,
-                                          int interval_ms) {}
-
-void AutopushDriver::RemoveHeartbeatInterval(const std::string& scope) {}
 
 // Only InstanceID-based push subscriptions are supported, so the legacy GCM
 // registration and messaging paths always report GCM as disabled.

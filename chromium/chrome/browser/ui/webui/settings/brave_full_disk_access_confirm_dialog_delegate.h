@@ -36,7 +36,7 @@ class FullDiskAccessConfirmDialogDelegate
   std::u16string GetLinkText() const override;
   std::u16string GetAcceptButtonTitle() override;
   void OnAccepted() override;
-  void OnLinkClicked(WindowOpenDisposition disposition) override;
+  void OnLinkClicked(ui::mojom::WindowOpenDisposition disposition) override;
 
   raw_ptr<BrowserWindowInterface> browser_;
 };

@@ -127,7 +127,7 @@ std::optional<BrowserShortcutCommandLabel> GetBrowserShortcutCommandLabel(
     case IDC_CLOSE_TAB:
       return Label(IDS_TAB_SEARCH_CLOSE_TAB);
     case IDC_CLOSE_WINDOW:
-      return Label(IDS_CLOSE_WARNING_FOR_CLEAR_COOKIES_ON_EXIT_CLOSE);
+      return Label(IDS_SHORTCUT_COMMAND_CLOSE_WINDOW);
     case IDC_RESTORE_TAB:
       return Label(IDS_RESTORE_TAB);
     case IDC_SELECT_NEXT_TAB:
