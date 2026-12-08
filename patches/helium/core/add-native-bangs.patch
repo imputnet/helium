@@ -117,28 +117,38 @@
  #include "url/gurl.h"
  #include "url/origin.h"
  #include "url/third_party/mozilla/url_parse.h"
-@@ -407,6 +413,20 @@ bool ShouldAutocollect() {
+@@ -407,8 +413,30 @@ bool ShouldAutocollect() {
    return !command_line.HasSwitch("disable-search-engine-collection");
  }
  
-+TemplateURL::OwnedTemplateURLVector PrepareBangEntries(
-+    scoped_refptr<const Bangs::Catalogue> catalogue,
-+    std::unique_ptr<SearchTermsData> search_terms_data) {
-+  TemplateURL::OwnedTemplateURLVector entries;
-+  entries.reserve(catalogue->entries.size());
-+  for (const auto& bang : catalogue->entries) {
-+    auto entry = std::make_unique<TemplateURL>(TemplateURLDataFromBang(bang),
-+                                               TemplateURL::LOCAL);
-+    entry->url_ref().IsValid(*search_terms_data);
-+    entries.push_back(std::move(entry));
-+  }
-+  return entries;
-+}
++// How many of the shortest bang keywords with a prefix AddMatchingKeywords()
++// returns, of those that take a query and of those that don't. KeywordProvider
++// ranks by keyword length and shows at most three.
++constexpr size_t kMaxBangPrefixMatches = 8;
 +
  }  // namespace
  
++struct TemplateURLService::BangIndex {
++  using Keyword = std::pair<std::u16string, size_t>;
++  using Host = std::pair<std::string, size_t>;
++
++  // The catalogue the ids below point into.
++  scoped_refptr<const Bangs::Catalogue> catalogue;
++
++  // Sorted by keyword, the first bang for each keyword.
++  std::vector<Keyword> keywords;
++
++  // Sorted by host, with the position of the bang in `keywords`.
++  std::vector<Host> hosts;
++
++  // By id, whether the bang's url takes search terms.
++  std::vector<bool> replaceable;
++};
++
  // TemplateURLService::Scoper -------------------------------------------------
-@@ -566,6 +586,7 @@ class TemplateURLService::PreLoadingProv
+ 
+ class TemplateURLService::Scoper {
+@@ -566,6 +594,7 @@ class TemplateURLService::PreLoadingProv
  
  TemplateURLService::TemplateURLService(
      PrefService& prefs,
@@ -146,7 +156,7 @@
      search_engines::SearchEngineChoiceService& search_engine_choice_service,
      TemplateURLPrepopulateData::Resolver& prepopulate_data_resolver,
      regional_capabilities::RegionalCapabilitiesService&
-@@ -583,6 +604,9 @@ TemplateURLService::TemplateURLService(
+@@ -583,6 +612,9 @@ TemplateURLService::TemplateURLService(
        should_autocollect_(true),
        search_terms_data_(std::move(search_terms_data)),
        web_data_service_(web_data_service),
@@ -156,7 +166,7 @@
        client_(std::move(client)),
        dsp_change_callback_(dsp_change_callback),
        pre_loading_providers_(std::make_unique<PreLoadingProviders>()),
-@@ -599,6 +623,7 @@ TemplateURLService::TemplateURLService(
+@@ -599,6 +631,7 @@ TemplateURLService::TemplateURLService(
  
  TemplateURLService::TemplateURLService(
      PrefService& prefs,
@@ -164,7 +174,7 @@
      search_engines::SearchEngineChoiceService& search_engine_choice_service,
      TemplateURLPrepopulateData::Resolver& prepopulate_data_resolver,
      regional_capabilities::RegionalCapabilitiesService&
-@@ -607,6 +632,7 @@ TemplateURLService::TemplateURLService(
+@@ -607,6 +640,7 @@ TemplateURLService::TemplateURLService(
      base::span<const TemplateURLService::Initializer> initializers)
      : TemplateURLService(
            prefs,
@@ -172,7 +182,7 @@
            search_engine_choice_service,
            prepopulate_data_resolver,
            regional_capabilities_service,
-@@ -709,6 +735,10 @@ bool TemplateURLService::ShowInActivesLi
+@@ -709,6 +743,10 @@ bool TemplateURLService::ShowInActivesLi
  }
  
  bool TemplateURLService::HiddenFromLists(const TemplateURL* t_url) const {
@@ -183,7 +193,96 @@
    switch (t_url->policy_origin()) {
      case TemplateURLData::PolicyOrigin::kDefaultSearchProvider:
        return false;
-@@ -1011,12 +1041,18 @@ void TemplateURLService::RegisterExtensi
+@@ -743,6 +781,60 @@ void TemplateURLService::AddMatchingKeyw
+   }
+ }
+ 
++void TemplateURLService::AddMatchingKeywordsAndBangs(
++    const std::u16string& prefix,
++    bool supports_replacement_only,
++    TemplateURLVector* turls) {
++  if (prefix.empty() || !turls) {
++    return;
++  }
++
++  AddMatchingKeywords(prefix, supports_replacement_only, turls);
++
++  if (!bang_index_) {
++    return;
++  }
++
++  // Callers may go on to drop the bangs that take a query, or the ones that
++  // don't, so split them up.
++  std::vector<const BangIndex::Keyword*> takes_query;
++  std::vector<const BangIndex::Keyword*> fixed_url;
++  for (auto i = std::ranges::lower_bound(bang_index_->keywords, prefix, {},
++                                         &BangIndex::Keyword::first);
++       i != bang_index_->keywords.end() && i->first.starts_with(prefix); ++i) {
++    // Skip bangs that another engine keeps out. Created ones stay, to count
++    // toward the limit below.
++    if (!created_bangs_[i->second] && !CanCreateBang(i->second, i->first)) {
++      continue;
++    }
++
++    if (bang_index_->replaceable[i->second]) {
++      takes_query.push_back(&*i);
++    } else if (!supports_replacement_only) {
++      fixed_url.push_back(&*i);
++    }
++  }
++
++  // Add the shortest of each, alphabetical among the same length. Ones that
++  // were already created matched above and count toward the limit, so typing
++  // the same prefix again doesn't create any more.
++  for (std::vector<const BangIndex::Keyword*>* bangs :
++       {&takes_query, &fixed_url}) {
++    const size_t count = std::min(bangs->size(), kMaxBangPrefixMatches);
++    std::ranges::partial_sort(*bangs, bangs->begin() + count, {},
++                              [](const BangIndex::Keyword* bang) {
++                                return std::pair(bang->first.size(), bang);
++                              });
++
++    for (size_t i = 0; i < count; ++i) {
++      if (TemplateURL* bang =
++              CreateBang((*bangs)[i]->first, (*bangs)[i]->second)) {
++        turls->push_back(bang);
++      }
++    }
++  }
++}
++
+ TemplateURL* TemplateURLService::GetTemplateURLForKeyword(
+     const std::u16string& keyword) {
+   return const_cast<TemplateURL*>(
+@@ -752,6 +844,17 @@ TemplateURL* TemplateURLService::GetTemp
+ 
+ const TemplateURL* TemplateURLService::GetTemplateURLForKeyword(
+     const std::u16string& keyword) const {
++  if (loaded_ && bang_index_) {
++    const auto bang = std::ranges::lower_bound(
++        bang_index_->keywords, keyword, {}, &BangIndex::Keyword::first);
++    if (bang != bang_index_->keywords.end() && bang->first == keyword) {
++      // Creating the bang doesn't change which keywords exist. It can then
++      // compete with other engines for the keyword below.
++      const_cast<TemplateURLService*>(this)->CreateBang(bang->first,
++                                                        bang->second);
++    }
++  }
++
+   // Finds and returns the best match for |keyword|.
+   const auto match_range = keyword_to_turl_.equal_range(keyword);
+   if (match_range.first != match_range.second) {
+@@ -796,6 +899,9 @@ TemplateURL* TemplateURLService::GetTemp
+ const TemplateURL* TemplateURLService::GetTemplateURLForHost(
+     const std::string& host) const {
+   if (loaded_) {
++    // Creating the bangs doesn't change which engines exist.
++    const_cast<TemplateURLService*>(this)->CreateBangsForHost(host);
++
+     // `provider_map_` takes care of finding the best TemplateURL for `host`.
+     return provider_map_->GetTemplateURLForHost(host);
+   }
+@@ -1011,12 +1117,18 @@ void TemplateURLService::RegisterExtensi
  
  TemplateURLService::TemplateURLVector TemplateURLService::GetTemplateURLs() {
    TemplateURLVector result;
@@ -202,7 +301,16 @@
  std::unique_ptr<search_engines::ChoiceScreenData>
  TemplateURLService::GetChoiceScreenData() {
    return search_engine_choice_service_->GetChoiceScreenData(
-@@ -1318,6 +1354,10 @@ bool TemplateURLService::CanMakeDefault(
+@@ -1281,6 +1393,8 @@ void TemplateURLService::UpdateProviderF
+   DCHECK(loaded_);
+   DCHECK(potential_search_url.is_valid());
+ 
++  CreateBangsForHost(potential_search_url.GetHost());
++
+   const TemplateURLSet* urls_for_host =
+       provider_map_->GetURLsForHost(potential_search_url.GetHost());
+   if (!urls_for_host) {
+@@ -1318,6 +1432,10 @@ bool TemplateURLService::CanMakeDefault(
  void TemplateURLService::SetUserSelectedDefaultSearchProvider(
      TemplateURL* url,
      search_engines::ChoiceMadeLocation choice_made_location) {
@@ -213,10 +321,120 @@
    // Omnibox keywords cannot be made default. Extension-controlled search
    // engines can be made default only by the extension itself because they
    // aren't persisted.
-@@ -1657,6 +1697,92 @@ void TemplateURLService::Load() {
+@@ -1619,7 +1737,8 @@ void TemplateURLService::RemoveUserAdded
+ 
+   std::vector<const TemplateURL*> to_remove;
+   for (const auto& turl : template_urls_) {
+-    if (turl.get() == default_provider) {
++    // Bangs come from the catalogue, and the bangs setting controls them.
++    if (turl.get() == default_provider || turl->bang_id()) {
+       continue;
+     }
+     if (turl->prepopulate_id() == 0 &&
+@@ -1657,6 +1776,219 @@ void TemplateURLService::Load() {
    }
  }
  
++// static
++std::unique_ptr<TemplateURLService::BangIndex> TemplateURLService::IndexBangs(
++    scoped_refptr<const Bangs::Catalogue> catalogue,
++    std::unique_ptr<SearchTermsData> search_terms_data) {
++  struct Row {
++    std::u16string keyword;
++    size_t id;
++    std::string host;
++  };
++
++  auto index = std::make_unique<BangIndex>();
++  index->replaceable.assign(catalogue->entries.size(), false);
++
++  std::vector<Row> rows;
++  rows.reserve(catalogue->entries.size());
++  for (const Bangs::Bang& bang : catalogue->entries) {
++    TemplateURL turl(TemplateURLDataFromBang(bang), TemplateURL::LOCAL);
++    index->replaceable[bang.id] =
++        turl.url_ref().SupportsReplacement(*search_terms_data);
++
++    std::string host = turl.url_ref().GetHost(*search_terms_data);
++
++    if (host.empty()) {
++      const GURL url(turl.GenerateSearchURL(*search_terms_data));
++      if (url.is_valid() && url.has_host()) {
++        host = url.GetHost();
++      }
++    }
++
++    rows.push_back({turl.keyword(), bang.id, std::move(host)});
++  }
++
++  // Keep the first bang for each keyword.
++  std::ranges::stable_sort(rows, {}, &Row::keyword);
++  const auto duplicates = std::ranges::unique(rows, {}, &Row::keyword);
++  rows.erase(duplicates.begin(), duplicates.end());
++
++  index->keywords.reserve(rows.size());
++  for (Row& row : rows) {
++    if (!row.host.empty()) {
++      index->hosts.emplace_back(std::move(row.host), index->keywords.size());
++    }
++
++    index->keywords.emplace_back(std::move(row.keyword), row.id);
++  }
++
++  std::ranges::sort(index->hosts);
++  index->catalogue = std::move(catalogue);
++
++  return index;
++}
++
++TemplateURL* TemplateURLService::CreateBang(const std::u16string& keyword,
++                                            size_t id) {
++  if (!CanCreateBang(id, keyword)) {
++    return nullptr;
++  }
++
++  TemplateURLData data =
++      TemplateURLDataFromBang(bang_index_->catalogue->entries[id]);
++
++  // Engines on the same host are ranked by time, so date bangs in catalogue
++  // order rather than by when they were first looked up.
++  data.date_created = bangs_indexed_time_ + base::Microseconds(id);
++  data.last_modified = data.date_created;
++
++  auto turl = std::make_unique<TemplateURL>(data, TemplateURL::LOCAL);
++  created_bangs_[id] = true;
++  turl->set_id(TemplateURLID(first_bang_id_.value() + bang_id_offsets_[id]));
++
++  TemplateURL* bang = turl.get();
++  template_urls_.push_back(std::move(turl));
++  AddToMaps(bang);
++
++  return bang;
++}
++
++bool TemplateURLService::CanCreateBang(size_t id,
++                                       const std::u16string& keyword) const {
++  // Like when all bangs were created at once, a bang whose keyword was free
++  // then sits next to engines that take the keyword later. Others wait until
++  // no engine has it.
++  return !created_bangs_[id] &&
++         (bang_free_at_index_[id] || !keyword_to_turl_.contains(keyword));
++}
++
++void TemplateURLService::CreateBangsForHost(std::string_view host) {
++  if (!bang_index_) {
++    return;
++  }
++
++  const auto bangs = std::ranges::equal_range(bang_index_->hosts, host, {},
++                                              &BangIndex::Host::first);
++
++  for (const auto& [bang_host, position] : bangs) {
++    const auto& [keyword, id] = bang_index_->keywords[position];
++    CreateBang(keyword, id);
++  }
++}
++
 +void TemplateURLService::LoadBangs() {
 +  if (!loaded_ || !bang_manager_) {
 +    return;
@@ -238,30 +456,19 @@
 +  bang_weak_ptr_factory_.InvalidateWeakPtrs();
 +
 +  if (bangs->entries.empty()) {
-+    OnBangsPrepared({});
++    OnBangsIndexed(nullptr);
 +    return;
 +  }
 +
 +  base::ThreadPool::PostTaskAndReplyWithResult(
 +      FROM_HERE, {base::TaskPriority::USER_VISIBLE},
-+      base::BindOnce(&PrepareBangEntries, bangs,
++      base::BindOnce(&IndexBangs, bangs,
 +                     SearchTermsData::MakeSnapshot(search_terms_data_.get())),
-+      base::BindOnce(
-+          [](base::WeakPtr<TemplateURLService> service,
-+             TemplateURL::OwnedTemplateURLVector entries) {
-+            if (service) {
-+              service->OnBangsPrepared(std::move(entries));
-+            } else {
-+              base::ThreadPool::PostTask(
-+                  FROM_HERE, {base::TaskPriority::USER_VISIBLE},
-+                  base::DoNothingWithBoundArgs(std::move(entries)));
-+            }
-+          },
-+          bang_weak_ptr_factory_.GetWeakPtr()));
++      base::BindOnce(&TemplateURLService::OnBangsIndexed,
++                     bang_weak_ptr_factory_.GetWeakPtr()));
 +}
 +
-+void TemplateURLService::OnBangsPrepared(
-+    TemplateURL::OwnedTemplateURLVector entries) {
++void TemplateURLService::OnBangsIndexed(std::unique_ptr<BangIndex> index) {
 +  TemplateURL::OwnedTemplateURLVector removed;
 +  {
 +    Scoper scoper(this);
@@ -285,28 +492,66 @@
 +      model_mutated_notification_pending_ = true;
 +    }
 +
-+    template_urls_.reserve(template_urls_.size() + entries.size());
-+    for (auto& turl : entries) {
-+      if (GetTemplateURLForKeyword(turl->keyword())) {
-+        continue;
++    // Bangs used in earlier sessions can have search terms saved under their
++    // ids without having been created in this one.
++    if (client_ && bang_index_) {
++      for (const auto& [keyword, id] : bang_index_->keywords) {
++        if (!created_bangs_[id]) {
++          client_->DeleteAllSearchTermsForKeyword(
++              TemplateURLID(first_bang_id_.value() + bang_id_offsets_[id]));
++        }
 +      }
-+      next_id_ = TemplateURLID(next_id_.value() + 1);
-+      turl->set_id(next_id_);
-+      auto* turl_ptr = turl.get();
-+      template_urls_.push_back(std::move(turl));
-+      AddToMaps(turl_ptr);
++    }
++
++    // Bangs that weren't created yet still count, e.g. for saved shortcuts.
++    if (bang_index_ || index) {
 +      model_mutated_notification_pending_ = true;
 +    }
++
++    // Replace the index before the scoper notifies observers, so that they
++    // can't create bangs from the old one.
++    bang_index_ = std::move(index);
++    const size_t bang_count =
++        bang_index_ ? bang_index_->catalogue->entries.size() : 0;
++    created_bangs_.assign(bang_count, false);
++    bangs_indexed_time_ = base::Time::Now();
++
++    // Reserve an id for every bang up front, so that a bang gets the same id
++    // whichever bangs are looked up first. Search terms are saved by id.
++    first_bang_id_ = TemplateURLID(next_id_.value() + 1);
++    next_id_ = TemplateURLID(next_id_.value() + bang_count);
++
++    // The bangs that would have been created if they all were at once: the
++    // first one for each keyword that no other engine has.
++    bang_free_at_index_.assign(bang_count, false);
++    if (bang_index_) {
++      for (const auto& [keyword, id] : bang_index_->keywords) {
++        bang_free_at_index_[id] = !keyword_to_turl_.contains(keyword);
++      }
++    }
++
++    // Number them like back then, so that search terms saved by older versions
++    // stay with their bang: those bangs in catalogue order, then the rest.
++    bang_id_offsets_.assign(bang_count, 0);
++    uint32_t offset = 0;
++    for (const bool free : {true, false}) {
++      for (size_t id = 0; id < bang_count; ++id) {
++        if (bang_free_at_index_[id] == free) {
++          bang_id_offsets_[id] = offset++;
++        }
++      }
++    }
 +  }
++
 +  base::ThreadPool::PostTask(
 +      FROM_HERE, {base::TaskPriority::USER_VISIBLE},
-+      base::DoNothingWithBoundArgs(std::move(removed), std::move(entries)));
++      base::DoNothingWithBoundArgs(std::move(removed)));
 +}
 +
  base::CallbackListSubscription TemplateURLService::RegisterOnLoadedCallback(
      base::OnceClosure callback) {
    return loaded_ ? base::CallbackListSubscription()
-@@ -1945,6 +2071,8 @@ void TemplateURLService::OnHistoryURLVis
+@@ -1945,6 +2277,8 @@ void TemplateURLService::OnHistoryURLVis
  }
  
  void TemplateURLService::Shutdown() {
@@ -315,7 +560,7 @@
    for (auto& observer : model_observers_) {
      observer.OnTemplateURLServiceShuttingDown();
    }
-@@ -2581,6 +2709,13 @@ void TemplateURLService::Init() {
+@@ -2581,6 +2915,13 @@ void TemplateURLService::Init() {
            &TemplateURLService::OnDefaultSearchProviderGUIDChanged,
            base::Unretained(this)));
  
@@ -329,7 +574,7 @@
    DefaultSearchManager::Source source = DefaultSearchManager::FROM_USER;
    const TemplateURLData* dse =
        default_search_manager_.GetDefaultSearchEngine(&source);
-@@ -2625,7 +2760,8 @@ void TemplateURLService::ApplyInitialize
+@@ -2625,7 +2966,8 @@ void TemplateURLService::ApplyInitialize
    }
  }
  
@@ -339,7 +584,7 @@
    const std::u16string& keyword = template_url->keyword();
  
    // Remove from |keyword_to_turl_|. No need to find the best
-@@ -2663,7 +2799,7 @@ void TemplateURLService::RemoveFromMaps(
+@@ -2663,7 +3005,7 @@ void TemplateURLService::RemoveFromMaps(
    }
  
    // |provider_map_| is only initialized after loading has completed.
@@ -348,7 +593,7 @@
      provider_map_->Remove(template_url);
    }
  }
-@@ -2733,6 +2869,11 @@ void TemplateURLService::ChangeToLoadedS
+@@ -2733,6 +3075,11 @@ void TemplateURLService::ChangeToLoadedS
    ApplyEnterpriseSearchChanges(pre_loading_providers_->TakeSearchEngines());
    pre_loading_providers_.reset();
  
@@ -360,6 +605,24 @@
    if (on_loaded_callback_for_sync_) {
      std::move(on_loaded_callback_for_sync_).Run();
    }
+@@ -2745,6 +3092,8 @@ bool TemplateURLService::CanAddAutogener
+   if (!should_autocollect_)
+     return false;
+ 
++  const_cast<TemplateURLService*>(this)->CreateBangsForHost(host);
++
+   const TemplateURLSet* urls = provider_map_->GetURLsForHost(host);
+   if (!urls) {
+     return true;
+@@ -2848,6 +3197,8 @@ void TemplateURLService::UpdateKeywordSe
+     return;
+   }
+ 
++  CreateBangsForHost(details.url.GetHost());
++
+   const TemplateURLSet* urls_for_host =
+       provider_map_->GetURLsForHost(details.url.GetHost());
+   if (!urls_for_host) {
 --- a/components/search_engines/template_url_service.h
 +++ b/components/search_engines/template_url_service.h
 @@ -39,10 +39,16 @@
@@ -395,7 +658,21 @@
        search_engines::SearchEngineChoiceService& search_engine_choice_service,
        TemplateURLPrepopulateData::Resolver& prepopulate_data_resolver,
        regional_capabilities::RegionalCapabilitiesService&
-@@ -323,6 +331,9 @@ class TemplateURLService final : public
+@@ -224,6 +232,13 @@ class TemplateURLService final : public
+                            bool supports_replacement_only,
+                            TemplateURLVector* turls);
+ 
++  // Like AddMatchingKeywords(), and also adds the shortest bangs with `prefix`,
++  // creating their TemplateURLs, since bangs are only created when they're
++  // looked up.
++  void AddMatchingKeywordsAndBangs(const std::u16string& prefix,
++                                   bool supports_replacement_only,
++                                   TemplateURLVector* turls);
++
+   // Looks up `keyword` and returns the best `TemplateURL` for it. Returns
+   // `nullptr` if the keyword was not found. The caller should not try to delete
+   // the returned pointer; the data store retains ownership of it.
+@@ -323,6 +338,9 @@ class TemplateURLService final : public
    // by TemplateURLService and should not be deleted.
    TemplateURLVector GetTemplateURLs();
  
@@ -405,7 +682,7 @@
    // Returns key information needed to show a search engine choice screen, like
    // the template URLs for the engines to show. See
    // `search_engines::ChoiceScreenData` for more details.
-@@ -540,6 +551,8 @@ class TemplateURLService final : public
+@@ -540,6 +558,8 @@ class TemplateURLService final : public
    // OnTemplateURLServiceChanged.
    void Load();
  
@@ -414,12 +691,24 @@
    // Registers a callback to be called when the service has loaded.
    //
    // If the service has already loaded, this function does nothing.
-@@ -754,13 +767,17 @@ class TemplateURLService final : public
+@@ -754,13 +774,29 @@ class TemplateURLService final : public
  
    void Init();
  
++  // Bangs only become TemplateURLs when their keyword or host is looked up.
++  struct BangIndex;
++  static std::unique_ptr<BangIndex> IndexBangs(
++      scoped_refptr<const Bangs::Catalogue> catalogue,
++      std::unique_ptr<SearchTermsData> search_terms_data);
++
 +  void BangsLoadedCallback(const scoped_refptr<const Bangs::Catalogue>& bangs);
-+  void OnBangsPrepared(TemplateURL::OwnedTemplateURLVector entries);
++  void OnBangsIndexed(std::unique_ptr<BangIndex> index);
++
++  // Adds the TemplateURL for the bang with `id` and `keyword`, if
++  // CanCreateBang().
++  TemplateURL* CreateBang(const std::u16string& keyword, size_t id);
++  bool CanCreateBang(size_t id, const std::u16string& keyword) const;
++  void CreateBangsForHost(std::string_view host);
 +
    // Simulate a loaded `TemplateURLService`.
    void ApplyInitializersForTesting(
@@ -433,17 +722,26 @@
  
    // Adds `template_url` to various internal maps
    // (`keyword_to_turl_`, `guid_to_turl_`, `id_to_turl_`, `provider_map_`) if
-@@ -959,6 +976,9 @@ class TemplateURLService final : public
+@@ -959,6 +995,18 @@ class TemplateURLService final : public
    // Service used to store entries.
    scoped_refptr<KeywordWebDataService> web_data_service_;
  
 +  std::unique_ptr<Bangs::BangManager> bang_manager_;
 +  scoped_refptr<const Bangs::Catalogue> bang_catalogue_;
++  std::unique_ptr<BangIndex> bang_index_;
++  std::vector<bool> created_bangs_;
++  TemplateURLID first_bang_id_;
++  // By bang id, the bang's TemplateURLID minus `first_bang_id_`.
++  std::vector<uint32_t> bang_id_offsets_;
++  // By bang id, whether no other engine had the bang's keyword when the index
++  // was installed.
++  std::vector<bool> bang_free_at_index_;
++  base::Time bangs_indexed_time_;
 +
    std::unique_ptr<TemplateURLServiceClient> client_;
  
    // This closure is run when the default search provider is set to Google.
-@@ -1104,6 +1124,7 @@ class TemplateURLService final : public
+@@ -1104,6 +1152,7 @@ class TemplateURLService final : public
    std::unique_ptr<TemplateUrlServiceAndroid> template_url_service_android_;
  #endif
  
