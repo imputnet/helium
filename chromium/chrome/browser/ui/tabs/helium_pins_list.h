@@ -25,6 +25,9 @@ struct Pin {
   // The id of the first pin of the split that this pin is part of, if any.
   std::string split;
   split_tabs::SplitTabVisualData split_visual_data;
+
+  // The id of the container that the pin's tabs are in, if any.
+  std::string container_id;
 };
 
 // Returns a new, unique pin id.
