@@ -12,6 +12,7 @@
 
 #include "base/byte_size.h"
 #include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
 #include "components/translate/core/common/translate_errors.h"
 
 class GURL;
@@ -30,6 +31,8 @@ struct TranslationRun {
 // A sentence or paragraph of a page, or the value of an attribute.
 struct TranslationSegment {
   TranslationSegment();
+  TranslationSegment(const TranslationSegment&);
+  TranslationSegment& operator=(const TranslationSegment&);
   TranslationSegment(TranslationSegment&&);
   TranslationSegment& operator=(TranslationSegment&&);
   ~TranslationSegment();
@@ -44,6 +47,8 @@ struct TranslationSegment {
 
 struct TranslationRequest {
   TranslationRequest();
+  TranslationRequest(const TranslationRequest&);
+  TranslationRequest& operator=(const TranslationRequest&);
   TranslationRequest(TranslationRequest&&);
   TranslationRequest& operator=(TranslationRequest&&);
   ~TranslationRequest();
@@ -96,13 +101,45 @@ class PlainTextTranslationSession : public TranslationSession {
 
   // TranslationSession:
   void Translate(const TranslationRequest& request,
-                 TranslateCallback callback) final;
+                 TranslateCallback callback) override;
 
  protected:
   virtual void TranslateTexts(const std::string& source_lang,
                               const std::string& target_lang,
                               std::vector<std::u16string> texts,
                               TextsCallback callback) = 0;
+};
+
+// For providers that translate HTML and keep its tags. A segment with several
+// runs, like a sentence around a link, is sent whole as HTML with a tag around
+// each run, and split by those tags again. Other segments, and any whose runs
+// come back missing or out of order, are translated run by run.
+class HtmlTranslationSession : public PlainTextTranslationSession {
+ public:
+  HtmlTranslationSession();
+  ~HtmlTranslationSession() override;
+
+  // TranslationSession:
+  void Translate(const TranslationRequest& request,
+                 TranslateCallback callback) override;
+
+ protected:
+  // Like TranslateTexts(), for HTML whose tags have to come back.
+  virtual void TranslateHtml(const std::string& source_lang,
+                             const std::string& target_lang,
+                             std::vector<std::u16string> html,
+                             TextsCallback callback) = 0;
+
+ private:
+  void OnHtmlTranslated(
+      TranslationRequest request,
+      std::vector<size_t> whole,
+      TranslateCallback callback,
+      const std::optional<std::vector<std::u16string>>& translations,
+      const std::string& source_lang,
+      TranslateErrors error);
+
+  base::WeakPtrFactory<HtmlTranslationSession> weak_ptr_factory_{this};
 };
 
 // How much text a provider is sent at once, with characters counted across all
