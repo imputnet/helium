@@ -30,6 +30,7 @@ using google::protobuf::io::ZeroCopyInputStream;
 using google::protobuf::io::ZeroCopyOutputStream;
 
 constexpr uint32_t kFormatVersion = 1;
+constexpr size_t kRetainedBookmarkTombstones = 1024;
 // Bounds the size of each update response.
 constexpr int kGetUpdatesBatchSize = 1000;
 
@@ -149,8 +150,12 @@ LoopbackServerVaultState::~LoopbackServerVaultState() = default;
 void LoopbackServerVaultState::CollectGarbage(base::Time history_cutoff) {
   const int64_t cutoff_micros =
       history_cutoff.ToDeltaSinceWindowsEpoch().InMicroseconds();
+  std::vector<int64_t> tombstone_versions;
   std::erase_if(server_.entities_, [&](const auto& entry) {
     const LoopbackServerEntity& entity = *entry.second;
+    if (entity.GetDataType() == BOOKMARKS && entity.IsDeleted()) {
+      tombstone_versions.push_back(entity.GetVersion());
+    }
     if (entity.GetDataType() != HISTORY || entity.IsDeleted()) {
       return false;
     }
@@ -158,6 +163,23 @@ void LoopbackServerVaultState::CollectGarbage(base::Time history_cutoff) {
     if (visit_time && *visit_time >= cutoff_micros) {
       return false;
     }
+    removed_entity_ids_.insert(entry.first);
+    return true;
+  });
+
+  if (tombstone_versions.size() <= kRetainedBookmarkTombstones) {
+    return;
+  }
+  auto oldest_retained = tombstone_versions.end() - kRetainedBookmarkTombstones;
+  std::ranges::nth_element(tombstone_versions, oldest_retained);
+  std::erase_if(server_.entities_, [&](const auto& entry) {
+    const LoopbackServerEntity& entity = *entry.second;
+    if (entity.GetDataType() != BOOKMARKS || !entity.IsDeleted() ||
+        entity.GetVersion() >= *oldest_retained) {
+      return false;
+    }
+    server_.bookmark_tombstone_gc_version_ =
+        std::max(server_.bookmark_tombstone_gc_version_, entity.GetVersion());
     removed_entity_ids_.insert(entry.first);
     return true;
   });
@@ -243,6 +265,8 @@ LoopbackServerVaultState::ReadResult LoopbackServerVaultState::Read(
   server_.bookmarks_migrated_to_client_tag_hash_ =
       header.bookmarks_migrated_to_client_tag_hash();
   server_.version_ = header.last_version_assigned();
+  server_.bookmark_tombstone_gc_version_ =
+      header.bookmark_tombstone_gc_version();
   server_.keystore_keys_.clear();
   for (const std::string& key : header.keystore_keys()) {
     server_.keystore_keys_.emplace_back(key.begin(), key.end());
@@ -275,6 +299,8 @@ bool LoopbackServerVaultState::Write(bool snapshot, Writer writer) const {
   header.set_bookmarks_migrated_to_client_tag_hash(
       server_.bookmarks_migrated_to_client_tag_hash_);
   header.set_last_version_assigned(server_.version_);
+  header.set_bookmark_tombstone_gc_version(
+      server_.bookmark_tombstone_gc_version_);
   for (const std::vector<uint8_t>& key : server_.keystore_keys_) {
     header.add_keystore_keys(key.data(), key.size());
   }

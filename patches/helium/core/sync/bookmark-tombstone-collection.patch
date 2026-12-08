@@ -1,0 +1,114 @@
+--- a/components/sync/engine/loopback_server/loopback_server.cc
++++ b/components/sync/engine/loopback_server/loopback_server.cc
+@@ -168,6 +168,19 @@ class UpdateSieve {
+     force_full_update_types_ = types;
+   }
+ 
++  bool IsBehindVersion(DataType type, int64_t version) const {
++    auto it = request_version_map_.find(type);
++    return it != request_version_map_.end() &&
++           it->second.entity_version() < version;
++  }
++
++  void AdvanceProgressMarker(DataType type, int64_t version) {
++    if (auto it = response_version_map_.find(type);
++        it != response_version_map_.end()) {
++      it->second.UpdateWithEntity(version);
++    }
++  }
++
+   // Sets the progress markers in `get_updates_response` based on the highest
+   // version between request progress markers and response entities.
+   void SetProgressMarkers(
+@@ -545,6 +558,11 @@ bool LoopbackServer::HandleGetUpdatesReq
+       full_update_types_with_new_updates.Put(type);
+     }
+   }
++  const bool refresh_bookmarks =
++      sieve->IsBehindVersion(BOOKMARKS, bookmark_tombstone_gc_version_);
++  if (refresh_bookmarks) {
++    full_update_types_with_new_updates.Put(BOOKMARKS);
++  }
+   sieve->SetForceFullUpdateTypes(full_update_types_with_new_updates);
+ 
+   // Note that for data types configured as full update types and having new
+@@ -567,7 +585,27 @@ bool LoopbackServer::HandleGetUpdatesReq
+     }
+   }
+ 
+-  if (static_cast<int>(wanted_entities.size()) > max_get_updates_batch_size_) {
++  // The client treats missing bookmarks in a full update as deletions, so
++  // that response must contain all live bookmarks. Other types wait for the
++  // next request, which is paged as usual.
++  if (refresh_bookmarks) {
++    const size_t wanted = wanted_entities.size();
++    std::erase_if(wanted_entities, [](const LoopbackServerEntity* entity) {
++      return entity->GetDataType() != BOOKMARKS;
++    });
++    if (wanted_entities.size() < wanted) {
++      response->set_changes_remaining(wanted - wanted_entities.size());
++    }
++    // Tombstones the client hasn't seen give it the versions to commit edits
++    // it keeps over those deletions at.
++    for (const auto& [id, entity] : entities_) {
++      if (entity->GetDataType() == BOOKMARKS && entity->IsDeleted() &&
++          sieve->IsBehindVersion(BOOKMARKS, entity->GetVersion())) {
++        wanted_entities.push_back(entity.get());
++      }
++    }
++  } else if (static_cast<int>(wanted_entities.size()) >
++             max_get_updates_batch_size_) {
+     response->set_changes_remaining(wanted_entities.size() -
+                                     max_get_updates_batch_size_);
+     std::partial_sort(wanted_entities.begin(),
+@@ -597,6 +635,7 @@ bool LoopbackServer::HandleGetUpdatesReq
+     }
+   }
+ 
++  sieve->AdvanceProgressMarker(BOOKMARKS, bookmark_tombstone_gc_version_);
+   sieve->SetProgressMarkers(response);
+   // During initial bookmark sync, we create new entities for bookmark permanent
+   // folders, and hence we should inform the observers.
+@@ -620,9 +659,20 @@ string LoopbackServer::CommitEntity(
+       GetDataTypeFromSpecifics(client_entity.specifics());
+   const int migration_version = GetMigrationVersion(type);
+ 
+-  const LoopbackServerEntity* const server_entity =
++  const LoopbackServerEntity* server_entity =
+       base::FindPtrOrNull(entities_, client_entity.id_string());
+ 
++  // Clients keep their edits over remote deletions, so an edited bookmark
++  // whose tombstone was collected is undeleted as if the tombstone were here.
++  std::unique_ptr<LoopbackServerEntity> collected_tombstone;
++  if (type == BOOKMARKS && bookmark_tombstone_gc_version_ > 0 &&
++      !server_entity && client_entity.version() > 0 &&
++      !client_entity.deleted()) {
++    collected_tombstone =
++        PersistentTombstoneEntity::CreateFromEntity(client_entity);
++    server_entity = collected_tombstone.get();
++  }
++
+   // Verify that updates (version > 0) committed after a migration has occurred
+   // (migration_version > 0) use the expected versioned ID prefix. This prevents
+   // committing legacy IDs post-migration. Creations (version == 0) are skipped
+@@ -817,6 +867,7 @@ void LoopbackServer::ClearServerData() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   entities_.clear();
+   keystore_keys_.clear();
++  bookmark_tombstone_gc_version_ = 0;
+   store_birthday_ = base::Time::Now().InMillisecondsSinceUnixEpoch();
+   base::DeleteFile(persistent_file_);
+   Init();
+--- a/components/sync/engine/loopback_server/loopback_server.h
++++ b/components/sync/engine/loopback_server/loopback_server.h
+@@ -277,6 +277,10 @@ class LoopbackServer : public base::Impo
+   int64_t store_birthday_ = 0;
+   bool bookmarks_migrated_to_client_tag_hash_ = false;
+ 
++  // Bookmark tombstones up to this version may have been removed, so clients
++  // behind it need a full bookmark update.
++  int64_t bookmark_tombstone_gc_version_ = 0;
++
+   DataTypeSet throttled_types_;
+   DataTypeSet full_update_types_;
+ 
