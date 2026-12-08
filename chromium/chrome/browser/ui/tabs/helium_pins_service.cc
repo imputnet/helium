@@ -12,9 +12,13 @@
 #include "base/auto_reset.h"
 #include "base/check.h"
 #include "base/containers/map_util.h"
+#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/task/sequenced_task_runner.h"
+#include "brave/browser/containers/container_specifier_utils.h"
+#include "brave/components/containers/content/browser/storage_partition_utils.h"
+#include "brave/components/containers/core/common/features.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/tab_list/tab_removed_reason.h"
@@ -39,6 +43,7 @@
 #include "content/public/browser/invalidate_type.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/web_contents.h"
 #include "url/url_constants.h"
 
@@ -52,6 +57,44 @@ constexpr base::TimeDelta kReconcileRetryDelay = base::Milliseconds(250);
 GURL GetNewPinUrl(content::WebContents* contents) {
   const GURL url = GetPinnableUrl(contents);
   return url.is_valid() ? url : GURL(url::kAboutBlankURL);
+}
+
+// Returns the id of the container that contents is in, if any.
+std::string GetContainerId(content::WebContents* contents) {
+  return base::FeatureList::IsEnabled(containers::features::kContainers)
+             ? containers::GetContainerIdForWebContents(contents)
+             : std::string();
+}
+
+// Returns the storage partition of the pin's container, unless it has none or
+// the container can't be used, e.g. because it was deleted.
+std::optional<content::StoragePartitionConfig> GetPinStoragePartitionConfig(
+    Profile* profile,
+    const Pin& pin) {
+  if (pin.container_id.empty()) {
+    return std::nullopt;
+  }
+
+  return containers::GetStoragePartitionConfigForContainerSpecifier(
+      profile, containers::ContainerId(pin.container_id));
+}
+
+// Returns whether a tab showing url in the container container_id belongs to
+// pin.
+bool PinMatches(Profile* profile,
+                const Pin& pin,
+                const GURL& url,
+                const std::string& container_id) {
+  if (pin.url != url) {
+    return false;
+  }
+
+  // Pins whose container is gone are opened outside of it.
+  if (!GetPinStoragePartitionConfig(profile, pin)) {
+    return container_id.empty();
+  }
+
+  return pin.container_id == container_id;
 }
 
 // Returns the controllers of the pinned tabs of browser, in tab strip order.
@@ -509,7 +552,11 @@ void HeliumPinsService::AdoptPins(BrowserWindowInterface* browser) {
     }
 
     if (pins_.Find(id) == pins_.end()) {
-      pins_.insert(pins_.end(), {.id = id, .url = controller->pinned_url()});
+      pins_.insert(
+          pins_.end(),
+          {.id = id,
+           .url = controller->pinned_url(),
+           .container_id = GetContainerId(controller->tab().GetContents())});
     }
     present.insert(id);
   }
@@ -520,9 +567,12 @@ void HeliumPinsService::AdoptPins(BrowserWindowInterface* browser) {
       continue;
     }
 
-    const GURL url = GetPinnableUrl(controller->tab().GetContents());
+    content::WebContents* const contents = controller->tab().GetContents();
+    const GURL url = GetPinnableUrl(contents);
+    const std::string container_id = GetContainerId(contents);
     const auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
-      return pin.url == url && !present.contains(pin.id);
+      return !present.contains(pin.id) &&
+             PinMatches(profile_, pin, url, container_id);
     });
     if (match != pins_.end()) {
       controller->SetPin(match->id, match->url);
@@ -817,7 +867,8 @@ std::string HeliumPinsService::InsertNewPin(
     BrowserWindowInterface* browser,
     HeliumPinsTabController* controller) {
   tabs::TabInterface* const tab = &controller->tab();
-  const Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
+  Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
+  pin.container_id = GetContainerId(tab->GetContents());
   pins_.insert(pins_.begin() + GetNewPinPosition(browser, tab), pin);
   controller->SetPin(pin.id, pin.url);
 
@@ -933,8 +984,10 @@ void HeliumPinsService::Reconcile(BrowserWindowInterface* browser) {
   for (HeliumPinsTabController* controller : unidentified) {
     content::WebContents* const contents = controller->tab().GetContents();
     const GURL url = GetPinnableUrl(contents);
+    const std::string container_id = GetContainerId(contents);
     auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
-      return pin.url == url && !present.contains(pin.id);
+      return !present.contains(pin.id) &&
+             PinMatches(profile_, pin, url, container_id);
     });
 
     // Pin lists saved before pins had ids kept the page URL of source views,
@@ -1218,7 +1271,8 @@ void HeliumPinsService::InsertHibernatedPin(BrowserWindowInterface* browser,
   }
 
   content::WebContents* const contents =
-      chrome::AddDeferredTab(browser, pin.url, title, index, /*pin=*/true);
+      chrome::AddDeferredTab(browser, pin.url, title, index, /*pin=*/true,
+                             GetPinStoragePartitionConfig(profile_, pin));
   tabs::TabInterface* const tab = tabs::TabInterface::GetFromContents(contents);
   HeliumPinsTabController::From(tab)->SetPin(pin.id, pin.url);
 
