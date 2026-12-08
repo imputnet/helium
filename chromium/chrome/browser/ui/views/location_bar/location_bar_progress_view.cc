@@ -11,7 +11,7 @@
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
 #include "base/time/time.h"
-#include "cc/paint/paint_filter.h"
+#include "cc/paint/draw_looper.h"
 #include "cc/paint/paint_flags.h"
 #include "cc/paint/paint_shader.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
@@ -84,6 +84,13 @@ SkColor WithOpacity(SkColor color, double opacity) {
 
 SkColor4f WithOpacity4f(SkColor color, double opacity) {
   return SkColor4f::FromColor(WithOpacity(color, opacity));
+}
+
+sk_sp<cc::DrawLooper> MakeGlowLooper(SkColor color) {
+  cc::DrawLooperBuilder builder;
+  builder.AddShadow(SkPoint::Make(0, 0), kGeometry.glow_sigma,
+                    SkColor4f::FromColor(color), 0);
+  return builder.Detach();
 }
 
 }  // namespace
@@ -338,8 +345,7 @@ void LocationBarProgressView::OnPaint(gfx::Canvas* canvas) {
   flags.setShader(cc::PaintShader::MakeLinearGradient(
       glow_points, glow_colors, kAppearance.gradient_positions,
       std::size(glow_colors), SkTileMode::kClamp));
-  flags.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
-      kGeometry.glow_sigma, kGeometry.glow_sigma, SkTileMode::kDecal, nullptr));
+  flags.setLooper(MakeGlowLooper(primary_color));
   canvas->DrawRoundRect(
       gfx::RectF(glow_start, bottom - kGeometry.glow_height, glow_width,
                  kGeometry.glow_height),
@@ -347,11 +353,12 @@ void LocationBarProgressView::OnPaint(gfx::Canvas* canvas) {
 
   flags.setShader(nullptr);
   flags.setColor(WithOpacity(shine_color, glow_opacity));
+  flags.setLooper(MakeGlowLooper(shine_color));
   canvas->DrawCircle(
       gfx::PointF(glow_head, bottom - kGeometry.bar_height / 2.0f),
       kGeometry.edge_glow_radius, flags);
 
-  flags.setImageFilter(nullptr);
+  flags.setLooper(nullptr);
   const double pulsing_head_opacity = gfx::Tween::DoubleValueBetween(
       pulse, kAppearance.head_min_opacity, kAppearance.head_max_opacity);
   const double head_opacity = fade * pulsing_head_opacity;
