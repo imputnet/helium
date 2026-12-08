@@ -18,7 +18,7 @@
      },
 --- a/extensions/common/api/dns.webidl
 +++ b/extensions/common/api/dns.webidl
-@@ -2,22 +2,31 @@
+@@ -2,22 +2,33 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
@@ -52,16 +52,18 @@
 +  // |requestUrl|: The request URL used for proxy selection. Required unless
 +  // hostname is an IP literal. Resolution is skipped with ERR_DNS_DIRECT_ONLY
 +  // unless proxy selection succeeds with a direct connection or SOCKS4 proxy.
++  // |requestId|: The webRequest ID of the blocked request for |requestUrl|.
++  // Lets the browser start the request's own lookup at the same time.
 +  // |PromiseValue|: record
 +  static Promise<DNSRecord> resolve(
 +      DOMString hostname, optional sequence<ResolveFlag> flags,
-+      optional DOMString requestUrl);
++      optional DOMString requestUrl, optional DOMString requestId);
  };
  
  partial interface Browser {
 --- a/extensions/browser/api/dns/dns_api.h
 +++ b/extensions/browser/api/dns/dns_api.h
-@@ -5,20 +5,27 @@
+@@ -5,20 +5,28 @@
  #ifndef EXTENSIONS_BROWSER_API_DNS_DNS_API_H_
  #define EXTENSIONS_BROWSER_API_DNS_DNS_API_H_
  
@@ -71,6 +73,7 @@
 +#include "base/timer/timer.h"
  #include "extensions/browser/extension_function.h"
  #include "extensions/buildflags/buildflags.h"
++#include "url/gurl.h"
  #include "mojo/public/cpp/bindings/receiver.h"
  #include "net/base/address_list.h"
  #include "net/dns/public/host_resolver_results.h"
@@ -90,7 +93,7 @@
   public:
    DECLARE_EXTENSION_FUNCTION("dns.resolve", DNS_RESOLVE)
  
-@@ -29,8 +36,16 @@ class DnsResolveFunction : public Extens
+@@ -29,8 +37,17 @@ class DnsResolveFunction : public Extens
  
    // ExtensionFunction:
    ResponseAction Run() override;
@@ -98,6 +101,7 @@
  
   private:
 +  void ResolveHost();
++  void PrefetchRequestHost();
 +
 +  // network::mojom::ProxyLookupClient implementation:
 +  void OnProxyLookupComplete(
@@ -107,7 +111,7 @@
    // network::mojom::ResolveHostClient implementation:
    void OnComplete(
        int result,
-@@ -38,8 +53,14 @@ class DnsResolveFunction : public Extens
+@@ -38,8 +55,16 @@ class DnsResolveFunction : public Extens
        const net::AddressList& resolved_addresses,
        const net::HostResolverEndpointResults& alternative_endpoints) override;
  
@@ -115,6 +119,8 @@
 -  // receiver so the object is alive when the request completes.
 +  std::string hostname_;
 +  bool include_canonical_name_ = false;
++  GURL request_url_;
++  std::optional<uint64_t> request_id_;
 +  bool request_pending_ = false;
 +  base::OneShotTimer proxy_lookup_timer_;
 +
@@ -126,7 +132,7 @@
  
 --- a/extensions/browser/api/dns/dns_api.cc
 +++ b/extensions/browser/api/dns/dns_api.cc
-@@ -4,20 +4,29 @@
+@@ -4,25 +4,125 @@
  
  #include "extensions/browser/api/dns/dns_api.h"
  
@@ -134,13 +140,20 @@
 +
  #include "base/functional/bind.h"
 +#include "base/location.h"
++#include "base/strings/string_number_conversions.h"
 +#include "base/strings/string_util.h"
 +#include "base/time/time.h"
++#include "base/unguessable_token.h"
  #include "base/values.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/global_routing_id.h"
++#include "content/public/browser/render_frame_host.h"
  #include "content/public/browser/storage_partition.h"
++#include "extensions/browser/api/web_request/extension_web_request_event_router.h"
++#include "extensions/browser/api/web_request/web_request_info.h"
  #include "extensions/common/api/dns.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
  #include "net/base/host_port_pair.h"
 +#include "net/base/ip_address.h"
  #include "net/base/net_errors.h"
@@ -149,8 +162,11 @@
 +#include "net/base/proxy_chain.h"
 +#include "net/base/proxy_server.h"
  #include "net/dns/public/resolve_error_info.h"
++#include "services/network/public/cpp/constants.h"
 +#include "url/gurl.h"
  #include "url/origin.h"
++#include "url/scheme_host_port.h"
++#include "url/url_constants.h"
  
  using content::BrowserThread;
 -using extensions::api::dns::ResolveCallbackResolveInfo;
@@ -158,7 +174,93 @@
  
  namespace Resolve = extensions::api::dns::Resolve;
  
-@@ -32,9 +41,110 @@ ExtensionFunction::ResponseAction DnsRes
+ namespace extensions {
+ 
++namespace {
++
++// Keeps a speculative lookup alive until it completes, since closing the pipe
++// cancels it.
++class RequestHostPrefetch : public network::mojom::ResolveHostClient {
++ public:
++  void OnComplete(int result,
++                  const net::ResolveErrorInfo& resolve_error_info,
++                  const net::AddressList& resolved_addresses,
++                  const net::HostResolverEndpointResults&
++                      alternative_endpoints) override {}
++  void OnTextResults(const std::vector<std::string>& text_results) override {}
++  void OnHostnameResults(const std::vector<net::HostPortPair>& hosts) override {
++  }
++};
++
++// The warmup's proxy lookup can do DNS lookups of its own (PAC) before
++// anything checks the request against a Connection-Allowlist, so it leaves out
++// pages that have one, or whose policies aren't known.
++bool MayHaveConnectionAllowlist(content::RenderFrameHost* frame) {
++  if (!frame->HasPolicyContainerHost()) {
++    return true;
++  }
++
++  const network::ConnectionAllowlists& allowlists =
++      frame->GetConnectionAllowlists();
++  return allowlists.enforced.has_value() || allowlists.report_only.has_value();
++}
++
++// Looks up the request's proxy in its own partition, and starts the request's
++// host lookup there if it connects directly. Other proxies resolve the host
++// remotely, and SOCKS4 resolves it with a different cache key.
++class RequestHostProxyCheck : public network::mojom::ProxyLookupClient {
++ public:
++  RequestHostProxyCheck(content::GlobalRenderFrameHostId frame_id,
++                        const GURL& url,
++                        const net::NetworkAnonymizationKey&
++                            network_anonymization_key,
++                        const base::UnguessableToken& network_restrictions_id)
++      : frame_id_(frame_id),
++        url_(url),
++        network_anonymization_key_(network_anonymization_key),
++        network_restrictions_id_(network_restrictions_id) {}
++
++  void OnProxyLookupComplete(
++      int32_t net_error,
++      const std::optional<net::ProxyInfo>& proxy_info) override {
++    if (net_error != net::OK || !proxy_info || proxy_info->is_empty() ||
++        !proxy_info->proxy_chain().is_direct()) {
++      return;
++    }
++
++    content::RenderFrameHost* frame =
++        content::RenderFrameHost::FromID(frame_id_);
++    if (!frame) {
++      return;
++    }
++
++    auto parameters = network::mojom::ResolveHostParameters::New();
++    parameters->network_restrictions_id = network_restrictions_id_;
++    parameters->is_speculative = true;
++    parameters->purpose =
++        network::mojom::ResolveHostParameters::Purpose::kPreconnect;
++    mojo::PendingRemote<network::mojom::ResolveHostClient> client;
++    mojo::MakeSelfOwnedReceiver(std::make_unique<RequestHostPrefetch>(),
++                                client.InitWithNewPipeAndPassReceiver());
++    frame->GetStoragePartition()->GetNetworkContext()->ResolveHost(
++        network::mojom::HostResolverHost::NewSchemeHostPort(
++            url::SchemeHostPort(url_)),
++        network_anonymization_key_, std::move(parameters), std::move(client));
++  }
++
++ private:
++  const content::GlobalRenderFrameHostId frame_id_;
++  const GURL url_;
++  const net::NetworkAnonymizationKey network_anonymization_key_;
++  const base::UnguessableToken network_restrictions_id_;
++};
++
++}  // namespace
++
+ DnsResolveFunction::DnsResolveFunction() = default;
+ 
+ DnsResolveFunction::~DnsResolveFunction() = default;
+@@ -32,9 +132,122 @@ ExtensionFunction::ResponseAction DnsRes
    std::optional<Resolve::Params> params = Resolve::Params::Create(args());
    EXTENSION_FUNCTION_VALIDATE(params);
  
@@ -189,10 +291,19 @@
 +    return RespondNow(Error(net::ErrorToString(net::ERR_ABORTED)));
 +  }
 +
++  request_url_ = request_url;
++  uint64_t request_id;
++  if (params->request_id && base::StringToUint64(*params->request_id,
++                                                 &request_id)) {
++    request_id_ = request_id;
++  }
++
 +  // Balanced in OnComplete() or OnBrowserContextShutdown().
 +  AddRef();
 +  request_pending_ = true;
 +  if (request_url.is_valid()) {
++    PrefetchRequestHost();
++
 +    auto proxy_client = proxy_receiver_.BindNewPipeAndPassRemote();
 +    proxy_receiver_.set_disconnect_handler(
 +        base::BindOnce(&DnsResolveFunction::OnProxyLookupComplete,
@@ -244,12 +355,14 @@
 +                (chain.is_single_proxy() &&
 +                 chain.First().scheme() == net::ProxyServer::SCHEME_SOCKS4);
 +  }
++
 +  if (!local_dns) {
 +    OnComplete(net::ERR_DNS_DIRECT_ONLY,
 +               net::ResolveErrorInfo(net::ERR_DNS_DIRECT_ONLY),
 +               net::AddressList(), net::HostResolverEndpointResults());
 +    return;
 +  }
++
 +  ResolveHost();
 +}
 +
@@ -260,6 +373,7 @@
 +               net::AddressList(), net::HostResolverEndpointResults());
 +    return;
 +  }
++
 +  auto parameters = network::mojom::ResolveHostParameters::New();
 +  parameters->include_canonical_name_for_uncloaking = include_canonical_name_;
 +
@@ -270,7 +384,7 @@
    net::SchemefulSite site = net::SchemefulSite(extension_->origin());
    browser_context()
        ->GetDefaultStoragePartition()
-@@ -43,15 +153,11 @@ ExtensionFunction::ResponseAction DnsRes
+@@ -43,15 +256,70 @@ ExtensionFunction::ResponseAction DnsRes
            network::mojom::HostResolverHost::NewHostPortPair(
                std::move(host_port_pair)),
            net::NetworkAnonymizationKey::CreateSameSite(std::move(site)),
@@ -280,14 +394,72 @@
        &DnsResolveFunction::OnComplete, base::Unretained(this),
        net::ERR_NAME_NOT_RESOLVED, net::ResolveErrorInfo(net::ERR_FAILED),
        net::AddressList(), net::HostResolverEndpointResults()));
--
++}
+ 
 -  // Balanced in OnComplete().
 -  AddRef();
 -  return RespondLater();
++void DnsResolveFunction::PrefetchRequestHost() {
++  // HSTS can still upgrade an http request, which changes its proxy route and
++  // its lookup, so only https requests are warmed up.
++  if (!browser_context() || !request_id_ ||
++      !request_url_.SchemeIs(url::kHttpsScheme)) {
++    return;
++  }
++
++  const WebRequestInfo* request =
++      WebRequestEventRouter::Get(browser_context())
++          ->GetBlockedRequestInfo(browser_context(), *request_id_);
++  if (!request || request->url.host() != request_url_.host()) {
++    return;
++  }
++
++  // The lookup has to go to the request's own storage partition, e.g. a
++  // container's, which only its frame knows.
++  content::RenderFrameHost* frame =
++      content::RenderFrameHost::FromID(request->global_id);
++  if (!frame) {
++    return;
++  }
++
++  // It must also follow the same Connection-Allowlist as the request, so skip
++  // it if that can't be found. Workers have their own, which the frame doesn't
++  // know.
++  std::optional<base::UnguessableToken> network_restrictions_id;
++  if (request->is_navigation_request) {
++    // Browser-initiated navigations, like address-bar loads, have no
++    // restrictions, and their navigation data can be built without the
++    // navigation, so it may not say so.
++    network_restrictions_id =
++        request->initiator ? request->initiator_network_restrictions_id
++                           : network::GetNoOpNetworkRestrictionsId();
++  } else if (request->is_document_subresource &&
++             !MayHaveConnectionAllowlist(frame)) {
++    network_restrictions_id = frame->GetNetworkRestrictionsID();
++  }
++
++  if (!network_restrictions_id || network_restrictions_id->is_empty()) {
++    return;
++  }
++
++  const net::NetworkAnonymizationKey network_anonymization_key =
++      request->network_anonymization_key
++          ? *request->network_anonymization_key
++          : frame->GetIsolationInfoForSubresources()
++                .network_anonymization_key();
++
++  mojo::PendingRemote<network::mojom::ProxyLookupClient> client;
++  mojo::MakeSelfOwnedReceiver(
++      std::make_unique<RequestHostProxyCheck>(
++          request->global_id, request->url, network_anonymization_key,
++          *network_restrictions_id),
++      client.InitWithNewPipeAndPassReceiver());
++  frame->GetStoragePartition()->GetNetworkContext()->LookUpProxyForURL(
++      request->url, network_anonymization_key, std::move(client));
  }
  
  void DnsResolveFunction::OnComplete(
-@@ -60,17 +166,37 @@ void DnsResolveFunction::OnComplete(
+@@ -60,17 +328,37 @@ void DnsResolveFunction::OnComplete(
      const net::AddressList& resolved_addresses,
      const net::HostResolverEndpointResults& alternative_endpoints) {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -549,3 +721,316 @@
    // Hint to the resolver that resolution is only being requested for loopback
    // hosts.
    bool loopback_only = false;
+--- a/extensions/browser/api/web_request/extension_web_request_event_router.cc
++++ b/extensions/browser/api/web_request/extension_web_request_event_router.cc
+@@ -2968,6 +2968,19 @@ WebRequestEventRouter::BlockedRequest* W
+   return it == blocked_requests_.end() ? nullptr : &it->second;
+ }
+ 
++const WebRequestInfo* WebRequestEventRouter::GetBlockedRequestInfo(
++    content::BrowserContext* browser_context,
++    uint64_t request_id) {
++  BlockedRequest* blocked_request = GetBlockedRequest(request_id);
++  if (!blocked_request || !blocked_request->request ||
++      !ExtensionsBrowserClient::Get()->IsSameContext(
++          blocked_request->browser_context, browser_context)) {
++    return nullptr;
++  }
++
++  return blocked_request->request;
++}
++
+ WebRequestEventRouter::BlockedRequest*
+ WebRequestEventRouter::GetBlockedRequestForEvent(
+     uint64_t request_id,
+--- a/extensions/browser/api/web_request/extension_web_request_event_router.h
++++ b/extensions/browser/api/web_request/extension_web_request_event_router.h
+@@ -383,6 +383,12 @@ class WebRequestEventRouter : public Key
+   size_t GetListenerCountForTesting(content::BrowserContext* browser_context,
+                                     const std::string& event_name);
+ 
++  // Returns the request with `request_id` while it is blocked on an event in
++  // `browser_context`, or nullptr.
++  const WebRequestInfo* GetBlockedRequestInfo(
++      content::BrowserContext* browser_context,
++      uint64_t request_id);
++
+   // Get the number of blocked requests owned by `browser_context` - for
+   // testing only.
+   size_t GetBlockedRequestCountForTesting(
+--- a/extensions/browser/api/web_request/web_request_info.cc
++++ b/extensions/browser/api/web_request/web_request_info.cc
+@@ -271,6 +271,13 @@ WebRequestInfoInitParams::WebRequestInfo
+ 
+   DCHECK_EQ(is_navigation_request, this->navigation_id.has_value());
+ 
++  if (request.trusted_params &&
++      !request.trusted_params->isolation_info.network_anonymization_key()
++           .IsEmpty()) {
++    network_anonymization_key =
++        request.trusted_params->isolation_info.network_anonymization_key();
++  }
++
+   InitializeWebViewAndFrameData(navigation_ui_data.get());
+ 
+   // Determine whether this request is for privileged content (see //chrome's
+@@ -283,6 +290,8 @@ WebRequestInfoInitParams::WebRequestInfo
+   // and is consulted directly.
+   if (navigation_ui_data) {
+     is_privileged = navigation_ui_data->is_privileged();
++    initiator_network_restrictions_id =
++        navigation_ui_data->initiator_network_restrictions_id();
+   } else if (content::RenderProcessHost* process =
+                  content::RenderProcessHost::FromID(global_id.child_id)) {
+     is_privileged = process->IsPrivileged();
+@@ -372,7 +381,11 @@ WebRequestInfo::WebRequestInfo(WebReques
+       is_service_worker_script(params.is_service_worker_script),
+       navigation_id(std::move(params.navigation_id)),
+       parent_routing_id(params.parent_routing_id),
+-      is_privileged(params.is_privileged) {}
++      is_privileged(params.is_privileged),
++      network_anonymization_key(std::move(params.network_anonymization_key)),
++      initiator_network_restrictions_id(
++          std::move(params.initiator_network_restrictions_id)),
++      is_document_subresource(params.is_document_subresource) {}
+ 
+ WebRequestInfo::~WebRequestInfo() = default;
+ 
+--- a/extensions/browser/api/web_request/web_request_info.h
++++ b/extensions/browser/api/web_request/web_request_info.h
+@@ -14,6 +14,7 @@
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/memory/scoped_refptr.h"
++#include "base/unguessable_token.h"
+ #include "base/values.h"
+ #include "content/public/browser/global_routing_id.h"
+ #include "content/public/common/child_process_id.h"
+@@ -22,6 +23,7 @@
+ #include "extensions/buildflags/buildflags.h"
+ #include "extensions/common/api/web_request/web_request_resource_type.h"
+ #include "ipc/constants.mojom-forward.h"
++#include "net/base/network_anonymization_key.h"
+ #include "net/http/http_request_headers.h"
+ #include "net/http/http_response_headers.h"
+ #include "net/ssl/ssl_info.h"
+@@ -79,6 +81,9 @@ struct WebRequestInfoInitParams {
+   std::optional<int64_t> navigation_id;
+   content::GlobalRenderFrameHostId parent_routing_id;
+   bool is_privileged = false;
++  std::optional<net::NetworkAnonymizationKey> network_anonymization_key;
++  std::optional<base::UnguessableToken> initiator_network_restrictions_id;
++  bool is_document_subresource = false;
+ 
+  private:
+   void InitializeWebViewAndFrameData(
+@@ -214,6 +219,20 @@ struct WebRequestInfo {
+   // since a navigation may have no live renderer process to consult later.
+   const bool is_privileged;
+ 
++  // The key of the isolation info the request carries in its trusted params,
++  // which navigations have. Unset for requests that get it from their
++  // URLLoaderFactory instead.
++  const std::optional<net::NetworkAnonymizationKey> network_anonymization_key;
++
++  // For navigations, the Connection-Allowlist restrictions of their initiator.
++  // Unset for other requests, and for navigations where they're not known.
++  const std::optional<base::UnguessableToken>
++      initiator_network_restrictions_id;
++
++  // Whether a document's subresource loader made the request, rather than a
++  // worker's, so that the frame's policies are the ones the request follows.
++  const bool is_document_subresource;
++
+   // For SecurityInfo object.
+   std::optional<net::SSLInfo> ssl_info;
+ };
+--- a/extensions/browser/extension_navigation_ui_data.cc
++++ b/extensions/browser/extension_navigation_ui_data.cc
+@@ -4,11 +4,16 @@
+ 
+ #include "extensions/browser/extension_navigation_ui_data.h"
+ 
++#include <map>
++
+ #include "base/memory/ptr_util.h"
++#include "base/no_destructor.h"
+ #include "components/guest_view/buildflags/buildflags.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "services/network/public/cpp/constants.h"
+ 
+ #if BUILDFLAG(ENABLE_GUEST_VIEW)
+ #include "content/public/common/content_features.h"
+@@ -19,6 +24,48 @@ namespace extensions {
+ 
+ namespace {
+ 
++// Like the loading predictor: browser-initiated navigations have no
++// restrictions, others get their initiator's. History navigations are left out,
++// since checking them could tell the initiator about the history entry.
++std::optional<base::UnguessableToken> GetInitiatorNetworkRestrictionsId(
++    content::NavigationHandle* navigation_handle) {
++  const auto initiator_token = navigation_handle->GetInitiatorFrameToken();
++  if (!initiator_token) {
++    return network::GetNoOpNetworkRestrictionsId();
++  }
++
++  if (navigation_handle->IsHistory()) {
++    return std::nullopt;
++  }
++
++  content::RenderFrameHost* initiator =
++      content::RenderFrameHost::FromFrameToken(
++          content::GlobalRenderFrameHostToken(
++              navigation_handle->GetInitiatorProcessId(), *initiator_token));
++  if (!initiator || !initiator->HasPolicyContainerHost()) {
++    return std::nullopt;
++  }
++
++  // The DNS warmup's proxy lookup could do lookups of its own before the
++  // allowlist is checked, so leave out initiators that have one.
++  const network::ConnectionAllowlists& allowlists =
++      initiator->GetConnectionAllowlists();
++  if (allowlists.enforced.has_value() || allowlists.report_only.has_value()) {
++    return std::nullopt;
++  }
++
++  return initiator->GetNetworkRestrictionsID();
++}
++
++// The restrictions of ongoing navigations, by navigation id.
++std::map<int64_t, std::optional<base::UnguessableToken>>&
++NavigationRestrictions() {
++  static base::NoDestructor<
++      std::map<int64_t, std::optional<base::UnguessableToken>>>
++      restrictions;
++  return *restrictions;
++}
++
+ content::GlobalRenderFrameHostId GetFrameRoutingId(
+     content::RenderFrameHost* host) {
+   if (!host) {
+@@ -89,6 +136,26 @@ ExtensionNavigationUIData::ExtensionNavi
+           navigation_handle->GetFrameTreeNodeId()) {
+   // TODO(clamy): See if it would be possible to have just one source for the
+   // FrameData that works both for navigations and subresources loads.
++
++  initiator_network_restrictions_id_ =
++      GetInitiatorNetworkRestrictionsId(navigation_handle);
++  navigation_id_ = navigation_handle->GetNavigationId();
++  NavigationRestrictions()[*navigation_id_] =
++      initiator_network_restrictions_id_;
++}
++
++ExtensionNavigationUIData::~ExtensionNavigationUIData() {
++  if (navigation_id_) {
++    NavigationRestrictions().erase(*navigation_id_);
++  }
++}
++
++void ExtensionNavigationUIData::CopyInitiatorNetworkRestrictionsId(
++    int64_t navigation_id) {
++  const auto it = NavigationRestrictions().find(navigation_id);
++  if (it != NavigationRestrictions().end()) {
++    initiator_network_restrictions_id_ = it->second;
++  }
+ }
+ 
+ ExtensionNavigationUIData::ExtensionNavigationUIData(
+@@ -145,6 +212,8 @@ std::unique_ptr<ExtensionNavigationUIDat
+   copy->parent_routing_id_ = parent_routing_id_;
+   copy->is_privileged_ = is_privileged_;
+   copy->frame_tree_node_id_ = frame_tree_node_id_;
++  copy->initiator_network_restrictions_id_ =
++      initiator_network_restrictions_id_;
+   return copy;
+ }
+ 
+--- a/extensions/browser/extension_navigation_ui_data.h
++++ b/extensions/browser/extension_navigation_ui_data.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <optional>
+ 
++#include "base/unguessable_token.h"
+ #include "content/public/browser/frame_tree_node_id.h"
+ #include "content/public/browser/global_routing_id.h"
+ #include "extensions/browser/extension_api_frame_id_map.h"
+@@ -37,6 +38,8 @@ class ExtensionNavigationUIData {
+   ExtensionNavigationUIData& operator=(const ExtensionNavigationUIData&) =
+       delete;
+ 
++  ~ExtensionNavigationUIData();
++
+   static std::unique_ptr<ExtensionNavigationUIData>
+   CreateForMainFrameNavigation(content::WebContents* web_contents,
+                                int tab_id,
+@@ -78,6 +81,18 @@ class ExtensionNavigationUIData {
+     return frame_tree_node_id_;
+   }
+ 
++  // The Connection-Allowlist restrictions of whatever started the navigation,
++  // for speculative work done on its behalf. Unset if they're not known.
++  const std::optional<base::UnguessableToken>&
++  initiator_network_restrictions_id() const {
++    return initiator_network_restrictions_id_;
++  }
++
++  // webRequest builds its own copy of this data from the frame, which can't
++  // know the initiator, so it takes the restrictions from the data of the
++  // ongoing navigation with `navigation_id`.
++  void CopyInitiatorNetworkRestrictionsId(int64_t navigation_id);
++
+  private:
+   ExtensionNavigationUIData(
+       content::WebContents* web_contents,
+@@ -105,6 +120,12 @@ class ExtensionNavigationUIData {
+   content::GlobalRenderFrameHostId parent_routing_id_;
+ 
+   content::FrameTreeNodeId frame_tree_node_id_;
++
++  std::optional<base::UnguessableToken> initiator_network_restrictions_id_;
++
++  // Set if this was created for a navigation, while it's registered for
++  // CopyInitiatorNetworkRestrictionsId().
++  std::optional<int64_t> navigation_id_;
+ };
+ 
+ }  // namespace extensions
+--- a/extensions/browser/api/web_request/web_request_api.cc
++++ b/extensions/browser/api/web_request/web_request_api.cc
+@@ -888,6 +888,7 @@ WebRequestAPI::ProxyDecision WebRequestA
+         content::WebContents::FromRenderFrameHost(frame), &tab_id, &window_id);
+     navigation_ui_data =
+         std::make_unique<ExtensionNavigationUIData>(frame, tab_id, window_id);
++    navigation_ui_data->CopyInitiatorNetworkRestrictionsId(*navigation_id);
+   }
+ 
+   mojo::PendingReceiver<network::mojom::TrustedURLLoaderHeaderClient>
+--- a/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc
++++ b/extensions/browser/api/web_request/web_request_proxying_url_loader_factory.cc
+@@ -284,7 +284,7 @@ void WebRequestProxyingURLLoaderFactory:
+   network::ResourceRequest request_for_info = request_;
+   request_for_info.request_initiator = original_initiator_;
+   // TODO(crbug.com/379869738): Port render_process_id_ to ChildProcessId.
+-  info_.emplace(WebRequestInfoInitParams(
++  WebRequestInfoInitParams info_params(
+       profile_request_id_,
+       content::GlobalRenderFrameHostId(factory_->render_process_id_,
+                                        frame_routing_id_),
+@@ -292,7 +292,11 @@ void WebRequestProxyingURLLoaderFactory:
+                                     : nullptr,
+       request_for_info, factory_->IsForDownload(),
+       !(options_ & network::mojom::kURLLoadOptionSynchronous),
+-      factory_->IsForServiceWorkerScript(), factory_->navigation_id_));
++      factory_->IsForServiceWorkerScript(), factory_->navigation_id_);
++  info_params.is_document_subresource =
++      factory_->loader_factory_type_ ==
++      content::ContentBrowserClient::URLLoaderFactoryType::kDocumentSubResource;
++  info_.emplace(std::move(info_params));
+ 
+   // The value of `has_any_extra_headers_listeners_` is constant for the
+   // lifetime of InProgressRequest and determines whether the request is made
