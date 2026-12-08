@@ -57,7 +57,9 @@ struct TranslationRequest {
 };
 
 // The translation of each run of each segment of a request. Strings for runs
-// that aren't translated are ignored, and empty strings keep the original.
+// that aren't translated are ignored. An empty string keeps the original of a
+// segment with one run. In a segment with several, a run can lose all its
+// words to the runs around it, so only all of them being empty does.
 using TranslationResult = std::vector<std::vector<std::u16string>>;
 
 // Translates one document. Lives as long as the document, so it can keep state
