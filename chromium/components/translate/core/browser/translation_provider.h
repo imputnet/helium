@@ -13,6 +13,7 @@
 #include "base/byte_size.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
 #include "components/translate/core/common/translate_errors.h"
 
 class GURL;
@@ -224,6 +225,23 @@ class TranslationProvider {
   virtual TranslationBatchLimits GetBatchLimits() const;
 
   virtual std::unique_ptr<TranslationSession> StartSession(const GURL& url) = 0;
+
+  // A model that the provider downloaded to translate on the device.
+  struct DownloadedModel {
+    std::string source_lang;
+    std::string target_lang;
+    base::ByteSize size;
+    base::Time last_used;
+  };
+
+  // Lists the models that the provider downloaded, if it downloads any.
+  virtual void GetDownloadedModels(
+      base::OnceCallback<void(std::vector<DownloadedModel>)> callback);
+
+  // Deletes a downloaded model, which is downloaded again if it's needed.
+  virtual void RemoveDownloadedModel(const std::string& source_lang,
+                                     const std::string& target_lang,
+                                     base::OnceClosure callback);
 };
 
 // Adds |provider| after the ones registered before it. Must be called before

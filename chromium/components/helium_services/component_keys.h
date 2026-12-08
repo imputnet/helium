@@ -11,6 +11,7 @@
 #include <array>
 
 #include "base/containers/span.h"
+#include "components/helium_services/translation_packs.h"
 
 namespace helium {
 
@@ -25,7 +26,8 @@ inline constexpr std::array<uint8_t, 32> kOpenCRLSetPublicKeySHA256 = {
 // Whether a component is signed by Helium's components server instead of
 // published by Google, so it carries no Google publisher proof.
 inline bool IsSignedByHelium(base::span<const uint8_t> public_key_sha256) {
-  return std::ranges::equal(public_key_sha256, kOpenCRLSetPublicKeySHA256);
+  return std::ranges::equal(public_key_sha256, kOpenCRLSetPublicKeySHA256) ||
+         IsTranslationPack(public_key_sha256);
 }
 
 // The ML-DSA-44 SubjectPublicKeyInfo that Helium's components server signs

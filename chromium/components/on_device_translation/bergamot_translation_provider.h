@@ -13,22 +13,34 @@
 
 #include "base/files/file_path.h"
 #include "base/functional/callback_forward.h"
+#include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "components/on_device_translation/public/mojom/on_device_translation_service.mojom.h"
 #include "components/on_device_translation/public/mojom/translator.mojom.h"
 #include "components/translate/core/browser/translation_provider.h"
 #include "mojo/public/cpp/bindings/remote.h"
 
+class PrefService;
+
+namespace component_updater {
+class ComponentUpdateService;
+}
+
+namespace helium {
+struct TranslationPack;
+}
+
 namespace on_device_translation {
 
 // Translates pages with bergamot in the on-device translation service, using
-// Firefox's models from |models_dir|. The model that translates from one
-// language to another is in |models_dir|/<from>/<to>, named like Firefox's
-// without their languages: model.bin, lex.bin, and vocab.spm or
-// srcvocab.spm and trgvocab.spm.
+// Firefox's models. Each model is a component that is only downloaded once
+// the user agrees to it, when they first translate between its languages, and
+// removed again when it isn't used for a while.
 class BergamotTranslationProvider : public translate::TranslationProvider {
  public:
-  explicit BergamotTranslationProvider(base::FilePath models_dir);
+  BergamotTranslationProvider(
+      component_updater::ComponentUpdateService* component_updater,
+      PrefService* local_state);
   ~BergamotTranslationProvider() override;
 
   BergamotTranslationProvider(const BergamotTranslationProvider&) = delete;
@@ -38,14 +50,27 @@ class BergamotTranslationProvider : public translate::TranslationProvider {
   // translate::TranslationProvider:
   bool IsAvailable() const override;
   bool SendsTextOffDevice() const override;
+  PairState GetPairState(const std::string& source_lang,
+                         const std::string& target_lang) const override;
+  void PrepareTranslation(const std::string& source_lang,
+                          const std::string& target_lang,
+                          const PrefService& prefs,
+                          ConfirmSetupCallback confirm_setup,
+                          PrepareCallback callback) override;
   std::unique_ptr<translate::TranslationSession> StartSession(
       const GURL& url) override;
+  void GetDownloadedModels(
+      base::OnceCallback<void(std::vector<DownloadedModel>)> callback) override;
+  void RemoveDownloadedModel(const std::string& source_lang,
+                             const std::string& target_lang,
+                             base::OnceClosure callback) override;
 
  private:
   class Session;
 
   using LanguagePair = std::pair<std::string, std::string>;
   using TextsCallback = translate::PlainTextTranslationSession::TextsCallback;
+  using InstallCallback = base::OnceCallback<void(bool)>;
 
   // Translates for all sessions, which share the service and its translators.
   // With |html|, |texts| and the translations are HTML.
@@ -55,17 +80,46 @@ class BergamotTranslationProvider : public translate::TranslationProvider {
                  bool html,
                  TextsCallback callback);
 
-  void LaunchService(
-      std::vector<std::pair<LanguagePair, base::FilePath>> packages);
+  // Returns the packs to translate with in order, which is empty if there are
+  // none.
+  std::vector<const helium::TranslationPack*> GetRoute(
+      const std::string& source_lang,
+      const std::string& target_lang) const;
+
+  // Whether the user agreed to download |pack|. Each pack they agreed to has
+  // its last use recorded, until it's removed.
+  bool IsAgreed(const helium::TranslationPack& pack) const;
+  void MarkPacksUsed(const std::vector<const helium::TranslationPack*>& packs);
+
+  void RegisterPack(const helium::TranslationPack* pack,
+                    base::OnceClosure callback);
+  void OnStartupPackRegistered(const helium::TranslationPack* pack,
+                               bool expired);
+  void InstallPacks(std::vector<const helium::TranslationPack*> packs,
+                    SetupProgressCallback progress_callback,
+                    InstallCallback callback);
+  void InstallPack(const helium::TranslationPack* pack,
+                   InstallCallback callback);
+  void UpdatePack(const helium::TranslationPack* pack,
+                  InstallCallback callback);
+  void OnPackUpdated(const helium::TranslationPack* pack,
+                     InstallCallback callback,
+                     bool success);
+  void OnPackReady(const helium::TranslationPack* pack,
+                   const base::FilePath& install_dir);
+  // Unregisters |pack|, which deletes its files, and forgets that the user
+  // agreed to it.
+  void ForgetPack(const helium::TranslationPack* pack);
+
+  void LaunchService();
   void OnServiceDisconnected();
 
-  const base::FilePath models_dir_;
+  const raw_ptr<component_updater::ComponentUpdateService> component_updater_;
+  const raw_ptr<PrefService> local_state_;
+  std::map<const helium::TranslationPack*, base::FilePath> installed_packs_;
 
   mojo::Remote<mojom::OnDeviceTranslationService> service_;
   std::map<LanguagePair, mojo::Remote<mojom::OnDeviceTranslator>> translators_;
-  // Requests that wait for the service to launch, if it is launching.
-  std::vector<base::OnceClosure> pending_requests_;
-  bool launching_ = false;
 
   base::WeakPtrFactory<BergamotTranslationProvider> weak_ptr_factory_{this};
 };

@@ -287,6 +287,17 @@ TranslationBatchLimits TranslationProvider::GetBatchLimits() const {
   return {};
 }
 
+void TranslationProvider::GetDownloadedModels(
+    base::OnceCallback<void(std::vector<DownloadedModel>)> callback) {
+  std::move(callback).Run({});
+}
+
+void TranslationProvider::RemoveDownloadedModel(const std::string& source_lang,
+                                                const std::string& target_lang,
+                                                base::OnceClosure callback) {
+  std::move(callback).Run();
+}
+
 void RegisterTranslationProvider(
     std::unique_ptr<TranslationProvider> provider) {
   GetProviders().push_back(std::move(provider));
