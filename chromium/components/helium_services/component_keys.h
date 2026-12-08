@@ -22,10 +22,27 @@ inline constexpr std::array<uint8_t, 32> kOpenCRLSetPublicKeySHA256 = {
     0x16, 0x8e, 0x7e, 0x9e, 0xee, 0xcb, 0x9e, 0x10, 0xae, 0x22,
 };
 
-// Whether a component is signed by Helium's components server instead of
-// published by Google, so it carries no Google publisher proof.
+// The SubjectPublicKeyInfo that imputnet/uBlock's releases are signed with,
+// which Helium's components server serves as they are. uBlock Origin's own
+// manifest has no key, so Helium gives it this one.
+// The extension id is: blockkimnmffmmiiiikgeeoohkcccoob
+inline constexpr char kUBlockOriginPublicKey[] =
+    "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEcKcd+ddl7pUdOOP/okS5LLONQimBrYhtfq2W"
+    "wsVFcmcOlihLV5X9xmSlNX2bXc5WEN2SAE26D/bKwT1K5EUU5A==";
+
+// The SHA256 of kUBlockOriginPublicKey.
+inline constexpr std::array<uint8_t, 32> kUBlockOriginPublicKeySHA256 = {
+    0x1b, 0xe2, 0xaa, 0x8c, 0xdc, 0x55, 0xcc, 0x88, 0x88, 0xa6, 0x44,
+    0xee, 0x7a, 0x22, 0x2e, 0xe1, 0xa4, 0x73, 0x6a, 0x25, 0x66, 0xb8,
+    0x24, 0x0b, 0xfb, 0xcc, 0x20, 0x41, 0xa0, 0x8e, 0x4b, 0x1c,
+};
+
+// Whether a component is signed by Helium, by its components server or by
+// uBlock Origin's releases, instead of published by Google, so it carries no
+// Google publisher proof.
 inline bool IsSignedByHelium(base::span<const uint8_t> public_key_sha256) {
-  return std::ranges::equal(public_key_sha256, kOpenCRLSetPublicKeySHA256);
+  return std::ranges::equal(public_key_sha256, kOpenCRLSetPublicKeySHA256) ||
+         std::ranges::equal(public_key_sha256, kUBlockOriginPublicKeySHA256);
 }
 
 // The ML-DSA-44 SubjectPublicKeyInfo that Helium's components server signs
