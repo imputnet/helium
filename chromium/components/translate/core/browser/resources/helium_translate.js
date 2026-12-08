@@ -1177,13 +1177,14 @@ cr.googleTranslate = (function() {
         return;
       }
 
-      // A translation for each run of each sent segment.
-      const isWellFormed = Array.isArray(translations) &&
-          translations.length === items.length &&
-          translations.every(
-              (runs, i) =>
-                  Array.isArray(runs) && runs.length === items[i].runs.length);
-      if (code !== ERROR['NONE'] || !isWellFormed) {
+      // A translation for each run of each sent segment, or null for a
+      // segment that wasn't translated.
+      const isWellFormed =
+          Array.isArray(translations) && translations.length === items.length;
+      const failedItems = items.filter(
+          (item, i) => !isWellFormed || !Array.isArray(translations[i]) ||
+              translations[i].length !== item.runs.length);
+      if (code !== ERROR['NONE'] || failedItems.length === items.length) {
         if (code === ERROR['NONE']) {
           code = ERROR['TRANSLATION_ERROR'];
         }
@@ -1217,7 +1218,12 @@ cr.googleTranslate = (function() {
         handleMutations(observer.takeRecords());
       }
 
-      items.forEach((item, i) => applyRuns(item.runs, translations[i]));
+      items.forEach((item, i) => {
+        if (!failedItems.includes(item)) {
+          applyRuns(item.runs, translations[i]);
+        }
+      });
+      retryItems(failedItems);
 
       if (observer) {
         // Our own writes are ignored through |translated|, but the page may

@@ -38,7 +38,7 @@ void OnTextsTranslated(
   result.reserve(shape.size());
   auto translation = translations->begin();
   for (const std::vector<bool>& runs : shape) {
-    std::vector<std::u16string>& segment = result.emplace_back();
+    std::vector<std::u16string>& segment = result.emplace_back().emplace();
     segment.reserve(runs.size());
     for (bool translate : runs) {
       if (!translate) {

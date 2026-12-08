@@ -56,11 +56,13 @@ struct TranslationRequest {
   std::vector<TranslationSegment> segments;
 };
 
-// The translation of each run of each segment of a request. Strings for runs
-// that aren't translated are ignored. An empty string keeps the original of a
-// segment with one run. In a segment with several, a run can lose all its
-// words to the runs around it, so only all of them being empty does.
-using TranslationResult = std::vector<std::vector<std::u16string>>;
+// The translation of each run of each segment of a request, or nullopt for a
+// segment that couldn't be translated, which the page tries again. Strings for
+// runs that aren't translated are ignored. A run can lose all its words to the
+// runs around it, so only a segment whose runs all come back empty keeps its
+// original.
+using TranslationResult =
+    std::vector<std::optional<std::vector<std::u16string>>>;
 
 // Translates one document. Lives as long as the document, so it can keep state
 // across batches.
