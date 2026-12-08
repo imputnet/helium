@@ -10,6 +10,8 @@
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "components/prefs/pref_service.h"
+#include "components/translate/core/browser/translate_pref_names.h"
 #include "components/translate/core/common/translate_features.h"
 
 namespace translate {
@@ -127,15 +129,39 @@ bool HasTranslationProvider() {
          !GetProviders().empty();
 }
 
-TranslationProvider* GetTranslationProvider() {
+std::vector<TranslationProvider*> GetTranslationProviders() {
+  std::vector<TranslationProvider*> providers;
   if (!HasTranslationProvider()) {
-    return nullptr;
+    return providers;
   }
 
-  const auto& providers = GetProviders();
+  for (const auto& provider : GetProviders()) {
+    providers.push_back(provider.get());
+  }
+
+  return providers;
+}
+
+TranslationProvider* GetDefaultTranslationProvider() {
+  const std::vector<TranslationProvider*> providers = GetTranslationProviders();
   const auto it = std::ranges::find_if(
-      providers, [](const auto& provider) { return provider->IsAvailable(); });
-  return it == providers.end() ? nullptr : it->get();
+      providers,
+      [](TranslationProvider* provider) { return provider->IsAvailable(); });
+  return it == providers.end() ? nullptr : *it;
+}
+
+TranslationProvider* GetTranslationProvider(const PrefService& prefs) {
+  const std::string& id = prefs.GetString(prefs::kTranslationProvider);
+  const std::vector<TranslationProvider*> providers = GetTranslationProviders();
+  const auto it = std::ranges::find_if(
+      providers,
+      [&](TranslationProvider* provider) { return provider->GetId() == id; });
+  if (it == providers.end()) {
+    return GetDefaultTranslationProvider();
+  }
+
+  // Not another one, which may send text where the user didn't want it.
+  return (*it)->IsAvailable() ? *it : nullptr;
 }
 
 }  // namespace translate
