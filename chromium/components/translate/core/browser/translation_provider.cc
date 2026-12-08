@@ -99,6 +99,20 @@ void PlainTextTranslationSession::Translate(const TranslationRequest& request,
                                 std::move(callback)));
 }
 
+TranslationProvider::PairState TranslationProvider::GetPairState(
+    const std::string& source_lang,
+    const std::string& target_lang) const {
+  return PairState::kReady;
+}
+
+void TranslationProvider::PrepareTranslation(const std::string& source_lang,
+                                             const std::string& target_lang,
+                                             const PrefService& prefs,
+                                             ConfirmSetupCallback confirm_setup,
+                                             PrepareCallback callback) {
+  std::move(callback).Run(PrepareResult::kReady);
+}
+
 TranslationBatchLimits TranslationProvider::GetBatchLimits() const {
   return {};
 }
