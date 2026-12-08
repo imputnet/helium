@@ -12,6 +12,7 @@
 #include "brave/browser/ui/containers/container_model.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -111,7 +112,7 @@ void ContainersMenuModel::ExecuteCommand(int command_id, int event_flags) {
 
 void ContainersMenuModel::OpenContainerSettingsPage() {
   chrome::ShowSettingsSubPage(delegate_->GetBrowserToOpenSettings(),
-                              "containers");
+                              chrome::kPeopleSubPage);
 }
 
 void ContainersMenuModel::ContainerSelected(int command_id) {
