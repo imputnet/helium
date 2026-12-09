@@ -1,0 +1,339 @@
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -59,6 +59,7 @@ static_library("utility") {
+     "//content/public/child",
+     "//content/public/common",
+     "//content/public/utility",
++    "//crypto",
+     "//extensions/buildflags",
+     "//ipc",
+     "//media",
+@@ -112,6 +113,8 @@ static_library("utility") {
+       "importer/importer_creator.h",
+       "importer/profile_import_impl.cc",
+       "importer/profile_import_impl.h",
++      "importer/source_decryptor.cc",
++      "importer/source_decryptor.h",
+     ]
+     if (!is_chromeos) {
+       sources += [
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -24,6 +24,7 @@ source_set("importer") {
+   public_deps = [
+     "//base",
+     "//chrome/app:generated_resources",
++    "//chrome/browser/profiles:profile",
+     "//chrome/common/importer",
+     "//chrome/common/importer:interfaces",
+     "//components/bookmarks/browser",
+@@ -50,6 +51,8 @@ source_set("impl") {
+     "importer_uma.cc",
+     "in_process_importer_bridge.cc",
+     "profile_writer.cc",
++    "source_encryption_keys.cc",
++    "source_encryption_keys.h",
+   ]
+ 
+   deps = [
+@@ -71,6 +74,28 @@ source_set("impl") {
+     "//components/password_manager/core/browser/password_store:password_store_interface",
+   ]
+ 
++  if (is_mac) {
++    sources += [ "source_encryption_keys_mac.mm" ]
++    deps += [
++      "//components/os_crypt/common:switches",
++      "//crypto",
++      "//crypto:mock_apple_keychain",
++      "//third_party/boringssl",
++    ]
++  } else if (is_win) {
++    sources += [ "source_encryption_keys_win.cc" ]
++    libs = [ "crypt32.lib" ]
++  } else if (is_linux) {
++    sources += [ "source_encryption_keys_linux.cc" ]
++    deps += [
++      "//chrome/app:branded_strings",
++      "//components/dbus",
++      "//dbus",
++      "//third_party/boringssl",
++      "//ui/base",
++    ]
++  }
++
+   if (is_win) {
+     sources += [ "firefox_profile_lock_win.cc" ]
+   } else {
+--- a/chrome/browser/importer/external_process_importer_host.cc
++++ b/chrome/browser/importer/external_process_importer_host.cc
+@@ -5,8 +5,10 @@
+ #include "chrome/browser/importer/external_process_importer_host.h"
+ 
+ #include <memory>
++#include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/task/thread_pool.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/importer/brave_external_process_importer_client.h"
+ #include "chrome/browser/importer/brave_in_process_importer_bridge.h"
+@@ -15,6 +17,7 @@
+ #include "chrome/browser/importer/importer_lock_dialog.h"
+ #include "chrome/browser/importer/importer_progress_observer.h"
+ #include "chrome/browser/importer/in_process_importer_bridge.h"
++#include "chrome/browser/importer/source_encryption_keys.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "components/bookmarks/browser/bookmark_model.h"
+@@ -52,6 +55,7 @@ void ExternalProcessImporterHost::StartI
+   CHECK(target_profile, base::NotFatalUntil::M161);
+ 
+   profile_ = target_profile;
++  profile_observation_.Observe(profile_);
+   writer_ = writer;
+   source_profile_ = source_profile;
+   items_ = items;
+@@ -63,6 +67,65 @@ void ExternalProcessImporterHost::StartI
+ 
+   CheckForLoadedModels(items);
+ 
++  // Chromium-based browsers encrypt their cookies, so read their key first.
++  // This can show a prompt, so it's only done once the user starts the import.
++  if ((items_ & user_data_importer::COOKIES) &&
++      importer::CanFetchSourceEncryptionKeys(source_profile_)) {
++    waiting_for_encryption_keys_ = true;
++    importer::FetchSourceEncryptionKeys(
++        source_profile_,
++        base::BindOnce(&ExternalProcessImporterHost::OnEncryptionKeysFetched,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
++
++  LaunchImportIfReady();
++}
++
++void ExternalProcessImporterHost::OnEncryptionKeysFetched(
++    std::vector<user_data_importer::SourceEncryptionKey> keys) {
++  waiting_for_encryption_keys_ = false;
++  if (keys.empty()) {
++    items_ &= ~user_data_importer::COOKIES;
++  }
++  source_profile_.encryption_keys = std::move(keys);
++  if (items_ & user_data_importer::COOKIES) {
++    CheckCookieDatabase();
++  }
++  LaunchImportIfReady();
++}
++
++void ExternalProcessImporterHost::CheckCookieDatabase() {
++  waiting_for_cookie_database_ = true;
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(&importer::IsSourceCookieDatabaseLocked, source_profile_),
++      base::BindOnce(&ExternalProcessImporterHost::OnCookieDatabaseChecked,
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++void ExternalProcessImporterHost::OnCookieDatabaseChecked(bool locked) {
++  if (!locked) {
++    waiting_for_cookie_database_ = false;
++    LaunchImportIfReady();
++  } else if (headless_ || !observer_) {
++    // Without an observer, the page that started the import is gone, and
++    // with it the view the dialog would be shown in.
++    OnCookieLockDialogEnd(/*is_continue=*/false);
++  } else {
++    importer::ShowImportLockDialog(
++        parent_view_, parent_window_,
++        base::BindOnce(&ExternalProcessImporterHost::OnCookieLockDialogEnd,
++                       weak_ptr_factory_.GetWeakPtr()));
++  }
++}
++
++void ExternalProcessImporterHost::OnCookieLockDialogEnd(bool is_continue) {
++  if (is_continue) {
++    CheckCookieDatabase();
++    return;
++  }
++  items_ &= ~user_data_importer::COOKIES;
++  waiting_for_cookie_database_ = false;
+   LaunchImportIfReady();
+ }
+ 
+@@ -93,9 +156,15 @@ void ExternalProcessImporterHost::Notify
+ 
+ ExternalProcessImporterHost::~ExternalProcessImporterHost() = default;
+ 
++bool ExternalProcessImporterHost::IsReadyToLaunch() const {
++  return !bookmark_model_observation_for_loading_.IsObserving() &&
++         !template_service_subscription_ && is_source_readable_ &&
++         !cancelled_ && !waiting_for_encryption_keys_ &&
++         !waiting_for_cookie_database_;
++}
++
+ void ExternalProcessImporterHost::LaunchImportIfReady() {
+-  if (bookmark_model_observation_for_loading_.IsObserving() ||
+-      template_service_subscription_ || !is_source_readable_ || cancelled_) {
++  if (!IsReadyToLaunch()) {
+     return;
+   }
+ 
+@@ -125,6 +194,11 @@ void ExternalProcessImporterHost::Bookma
+ void ExternalProcessImporterHost::BookmarkModelChanged() {
+ }
+ 
++void ExternalProcessImporterHost::OnProfileWillBeDestroyed(Profile* profile) {
++  profile_observation_.Reset();
++  Cancel();
++}
++
+ void ExternalProcessImporterHost::OnTemplateURLServiceLoaded() {
+   template_service_subscription_ = {};
+   LaunchImportIfReady();
+--- a/chrome/browser/importer/external_process_importer_host.h
++++ b/chrome/browser/importer/external_process_importer_host.h
+@@ -15,6 +15,7 @@
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/importer/importer_progress_observer.h"
+ #include "chrome/browser/importer/profile_writer.h"
++#include "chrome/browser/profiles/profile_observer.h"
+ #include "components/bookmarks/browser/base_bookmark_model_observer.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
+@@ -34,8 +35,8 @@ struct SourceProfile;
+ 
+ // This class manages the import process. It creates the in-process half of the
+ // importer bridge and the external process importer client.
+-class ExternalProcessImporterHost
+-    : public bookmarks::BaseBookmarkModelObserver {
++class ExternalProcessImporterHost : public bookmarks::BaseBookmarkModelObserver,
++                                    public ProfileObserver {
+  public:
+   ExternalProcessImporterHost();
+ 
+@@ -96,14 +97,33 @@ class ExternalProcessImporterHost
+   // complete.
+   virtual void LaunchImportIfReady();
+ 
++  // Whether nothing holds back the import any more, such as a model that's
++  // still loading or a dialog that waits on the user.
++  bool IsReadyToLaunch() const;
++
+   // bookmarks::BaseBookmarkModelObserver:
+   void BookmarkModelLoaded(bool ids_reassigned) override;
+   void BookmarkModelBeingDeleted() override;
+   void BookmarkModelChanged() override;
+ 
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
+   // Called when TemplateURLService has been loaded.
+   void OnTemplateURLServiceLoaded();
+ 
++  // Called with the keys for decrypting the source's cookies, or none if the
++  // user declined to share them.
++  void OnEncryptionKeysFetched(
++      std::vector<user_data_importer::SourceEncryptionKey> keys);
++
++  // Makes sure the source isn't running with its cookie database locked, as
++  // Chromium-based browsers keep it on Windows. Otherwise, asks the user to
++  // close the source browser, or to import everything else.
++  void CheckCookieDatabase();
++  void OnCookieDatabaseChecked(bool locked);
++  void OnCookieLockDialogEnd(bool is_continue);
++
+   // ShowWarningDialog() asks user to close the application that is owning the
+   // lock. They can retry or skip the importing process.
+   // This method should not be called if the importer is in headless mode.
+@@ -155,6 +175,16 @@ class ExternalProcessImporterHost
+   // True if source profile is readable.
+   bool is_source_readable_;
+ 
++  // True while reading the keys the source encrypts its cookies with.
++  bool waiting_for_encryption_keys_ = false;
++
++  // True until the source's cookie database is known to be readable.
++  bool waiting_for_cookie_database_ = false;
++
++  // Cancels the import when the profile it writes to goes away, since the
++  // import can wait on the user for a long time.
++  base::ScopedObservation<Profile, ProfileObserver> profile_observation_{this};
++
+   // Writes data from the importer back to the profile.
+   scoped_refptr<ProfileWriter> writer_;
+ 
+--- a/chrome/common/importer/profile_import_process_param_traits_macros.h
++++ b/chrome/common/importer/profile_import_process_param_traits_macros.h
+@@ -34,6 +34,16 @@ IPC_ENUM_TRAITS_MIN_MAX_VALUE(user_data_
+                               user_data_importer::NONE,
+                               user_data_importer::ALL)
+ 
++IPC_ENUM_TRAITS_MAX_VALUE(
++    user_data_importer::SourceEncryptionKey::Algorithm,
++    user_data_importer::SourceEncryptionKey::Algorithm::kMaxValue)
++
++IPC_STRUCT_TRAITS_BEGIN(user_data_importer::SourceEncryptionKey)
++  IPC_STRUCT_TRAITS_MEMBER(prefix)
++  IPC_STRUCT_TRAITS_MEMBER(algorithm)
++  IPC_STRUCT_TRAITS_MEMBER(key)
++IPC_STRUCT_TRAITS_END()
++
+ IPC_STRUCT_TRAITS_BEGIN(user_data_importer::SourceProfile)
+   IPC_STRUCT_TRAITS_MEMBER(importer_name)
+   IPC_STRUCT_TRAITS_MEMBER(importer_type)
+@@ -41,6 +51,7 @@ IPC_STRUCT_TRAITS_BEGIN(user_data_import
+   IPC_STRUCT_TRAITS_MEMBER(app_path)
+   IPC_STRUCT_TRAITS_MEMBER(services_supported)
+   IPC_STRUCT_TRAITS_MEMBER(locale)
++  IPC_STRUCT_TRAITS_MEMBER(encryption_keys)
+ IPC_STRUCT_TRAITS_END()
+ 
+ IPC_STRUCT_TRAITS_BEGIN(user_data_importer::ImporterURLRow)
+--- a/components/user_data_importer/common/importer_data_types.h
++++ b/components/user_data_importer/common/importer_data_types.h
+@@ -33,6 +33,20 @@ enum ImportItem {
+   ALL = (1 << 8) - 1  // All the bits should be 1, hence the -1.
+ };
+ 
++// A key that a Chromium-based browser encrypts its profile data with. Values
++// encrypted with it start with |prefix|, such as "v10".
++struct SourceEncryptionKey {
++  enum class Algorithm {
++    kAes128Cbc,
++    kAes256Gcm,
++    kMaxValue = kAes256Gcm,
++  };
++
++  std::string prefix;
++  Algorithm algorithm;
++  std::vector<uint8_t> key;
++};
++
+ // Information about a profile needed by an importer to do import work.
+ struct SourceProfile {
+   SourceProfile();
+@@ -48,6 +62,10 @@ struct SourceProfile {
+   // thread on the browser process. This is only used by the Firefox importer.
+   std::string locale;
+   std::u16string profile;
++  // Keys for decrypting the data of a Chromium-based source, such as its
++  // cookies. The browser process fills them in just before it starts the
++  // import.
++  std::vector<SourceEncryptionKey> encryption_keys;
+ };
+ 
+ // Contains information needed for importing search engine urls.
+--- a/chrome/utility/importer/profile_import_impl.cc
++++ b/chrome/utility/importer/profile_import_impl.cc
+@@ -80,6 +80,11 @@ void ProfileImportImpl::ReportImportItem
+ }
+ 
+ void ProfileImportImpl::ImporterCleanup() {
++  // The browser can still cancel after the last item, such as when the profile
++  // it imports into goes away.
++  if (!importer_) {
++    return;
++  }
+   importer_->Cancel();
+   importer_.reset();
+   bridge_.reset();
