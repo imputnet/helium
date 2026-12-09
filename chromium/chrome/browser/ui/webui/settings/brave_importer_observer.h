@@ -31,6 +31,9 @@ class BraveImporterObserver : public importer::ImporterProgressObserver {
   void ImportItemEnded(user_data_importer::ImportItem item) override;
   void ImportEnded() override;
 
+  bool finished() const { return !importer_host_; }
+  bool imported_any_item() const { return imported_any_item_; }
+
  private:
   FRIEND_TEST_ALL_PREFIXES(BraveImporterObserverUnitTest, ImportEvents);
 
@@ -42,6 +45,7 @@ class BraveImporterObserver : public importer::ImporterProgressObserver {
   // By some reasons ImportStarted event is called few times from different
   // places, we expect only one call.
   bool import_started_called_ = false;
+  bool imported_any_item_ = false;
   // If non-null it means importing is in progress. ImporterHost takes care
   // of deleting itself when import is complete.
   raw_ptr<ExternalProcessImporterHost> importer_host_;  // weak

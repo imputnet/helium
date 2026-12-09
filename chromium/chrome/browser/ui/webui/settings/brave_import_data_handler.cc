@@ -119,9 +119,7 @@ void BraveImportDataHandler::NotifyImportProgress(
   if (!event) {
     return;
   }
-  if (*event == "ImportItemEnded") {
-    import_did_succeed_ = true;
-  } else if (*event == "ImportEnded") {
+  if (*event == "ImportEnded") {
     content::GetUIThreadTaskRunner({})->PostTask(
         FROM_HERE, base::BindOnce(&BraveImportDataHandler::OnImportEnded,
                                   weak_factory_.GetWeakPtr(), source_profile));
@@ -134,10 +132,16 @@ void BraveImportDataHandler::HandleImportData(const base::ListValue& args) {
 
 void BraveImportDataHandler::OnImportEnded(
     const user_data_importer::SourceProfile& source_profile) {
-  import_observers_.erase(source_profile.source_path);
+  auto it = import_observers_.find(source_profile.source_path);
+  if (it == import_observers_.end() || !it->second->finished()) {
+    return;
+  }
+
+  const bool succeeded = it->second->imported_any_item();
+  import_observers_.erase(it);
   FireWebUIListener("import-data-status-changed",
-                    base::Value(import_did_succeed_ ? kImportStatusSucceeded
-                                                    : kImportStatusFailed));
+                    base::Value(succeeded ? kImportStatusSucceeded
+                                          : kImportStatusFailed));
 }
 
 void BraveImportDataHandler::OnJavascriptDisallowed() {
