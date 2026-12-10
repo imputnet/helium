@@ -42,7 +42,8 @@ class LoopbackServerVaultState {
   LoopbackServer& server() { return server_; }
   size_t entity_count() const { return server_.entities_.size(); }
 
-  // Removes history older than `history_cutoff`.
+  // Removes history older than `history_cutoff`, and all but the newest
+  // bookmark tombstones. Clients behind those receive a full bookmark update.
   void CollectGarbage(base::Time history_cutoff);
 
   // Whether the server changed since the last payload was read or written.
