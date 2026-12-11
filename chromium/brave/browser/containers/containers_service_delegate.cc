@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "base/check_deref.h"
@@ -18,10 +19,13 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/types/to_address.h"
+#include "brave/browser/containers/container_specifier_utils.h"
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/tab_contents/tab_contents_iterator.h"
 #include "chrome/common/buildflags.h"
+#include "chrome/common/pref_names.h"
+#include "components/prefs/pref_service.h"
 #include "components/sessions/core/serialized_navigation_entry.h"
 #include "components/sessions/core/session_types.h"
 #include "components/sessions/core/tab_restore_service.h"
@@ -81,6 +85,24 @@ void AppendOpenTabReferencedContainerIds(Profile* profile,
     }
     return true;
   });
+}
+
+// Appends the container ids of the saved pinned tabs, which are opened in them
+// later, to the given set.
+void AppendPinnedTabReferencedContainerIds(Profile* profile,
+                                           base::flat_set<std::string>& ids) {
+  if (!profile) {
+    return;
+  }
+
+  for (const base::Value& pinned_tab :
+       profile->GetPrefs()->GetList(prefs::kPinnedTabs)) {
+    containers::ContainerSpecifier specifier;
+    containers::DeserializeContainerSpecifier(pinned_tab, specifier);
+    if (const auto* id = std::get_if<containers::ContainerId>(&specifier)) {
+      ids.insert(id->value());
+    }
+  }
 }
 
 // Appends the container ids referenced by the serialized navigation entries to
@@ -332,6 +354,8 @@ void ContainersServiceDelegate::MaybeRunOnReferencedContainerIdsLoaded() {
 
   AppendOpenTabReferencedContainerIds(base::to_address(profile_),
                                       pending_referenced_container_ids_);
+  AppendPinnedTabReferencedContainerIds(base::to_address(profile_),
+                                        pending_referenced_container_ids_);
 
   // Reply via a task runner to avoid a synchronous reply in case everything is
   // ready immediately.

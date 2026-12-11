@@ -59,14 +59,7 @@ blink::HeliumNoiseToken DeriveTokenFromSite(blink::HeliumNoiseToken token,
 }
 }  // namespace
 
-HeliumNoiseTokenData::HeliumNoiseTokenData() {
-  session_tokens_[blink::HeliumNoiseFeature::kCanvas] =
-      blink::HeliumNoiseToken(base::RandUint64());
-  session_tokens_[blink::HeliumNoiseFeature::kAudio] =
-      blink::HeliumNoiseToken(base::RandUint64());
-  session_tokens_[blink::HeliumNoiseFeature::kHardware] =
-      blink::HeliumNoiseToken(base::RandUint64());
-}
+HeliumNoiseTokenData::HeliumNoiseTokenData() = default;
 
 HeliumNoiseTokenData::~HeliumNoiseTokenData() = default;
 
@@ -80,12 +73,34 @@ HeliumNoiseTokenData* HeliumNoiseTokenData::GetBrowserTokens(
     return data;
   }
 
-  return RegenerateTokens(context);
+  auto new_data = std::make_unique<HeliumNoiseTokenData>();
+  data = new_data.get();
+  context->SetUserData(&kBrowserContextNoiseTokenKeys, std::move(new_data));
+
+  return data;
+}
+
+const blink::HeliumNoiseTokenMap& HeliumNoiseTokenData::GetSessionTokens(
+    const StoragePartitionConfig& storage_partition_config) {
+  auto [it, inserted] =
+      session_tokens_.try_emplace(storage_partition_config);
+
+  if (inserted) {
+    it->second[blink::HeliumNoiseFeature::kCanvas] =
+        blink::HeliumNoiseToken(base::RandUint64());
+    it->second[blink::HeliumNoiseFeature::kAudio] =
+        blink::HeliumNoiseToken(base::RandUint64());
+    it->second[blink::HeliumNoiseFeature::kHardware] =
+        blink::HeliumNoiseToken(base::RandUint64());
+  }
+
+  return it->second;
 }
 
 // static
 blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokens(
     BrowserContext* context,
+    const StoragePartitionConfig& storage_partition_config,
     const net::SchemefulSite& top_level_site) {
   HeliumNoiseTokenData* data = GetBrowserTokens(context);
 
@@ -94,7 +109,8 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokens(
                          : base::UnguessableToken::Create().ToString();
 
   blink::HeliumNoiseTokenMap result;
-  for (const auto& [feature, session_token] : data->session_tokens_) {
+  for (const auto& [feature, session_token] :
+       data->GetSessionTokens(storage_partition_config)) {
     result.insert({feature, DeriveTokenFromSite(session_token, site)});
   }
 
@@ -104,6 +120,7 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokens(
 // static
 blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForMainFrame(
     BrowserContext* context,
+    const StoragePartitionConfig& storage_partition_config,
     const url::Origin& origin) {
   // An origin without a precursor results in an opaque origin, which falls
   // back to a random token in GetTokens().
@@ -114,12 +131,14 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForMainFrame(
     return blink::HeliumNoiseTokenMap();
   }
 
-  return GetTokens(context, net::SchemefulSite(site_origin));
+  return GetTokens(context, storage_partition_config,
+                   net::SchemefulSite(site_origin));
 }
 
 // static
 blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForWorker(
     BrowserContext* context,
+    const StoragePartitionConfig& storage_partition_config,
     const blink::StorageKey& storage_key) {
   // Use the StorageKey that third-party storage partitioning would produce, so
   // that third-party workers stay keyed by the embedding site even when
@@ -140,18 +159,22 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForWorker(
     return blink::HeliumNoiseTokenMap();
   }
 
-  return GetTokens(context, partitioned_key.top_level_site());
+  return GetTokens(context, storage_partition_config,
+                   partitioned_key.top_level_site());
 }
 
 // static
-HeliumNoiseTokenData* HeliumNoiseTokenData::RegenerateTokens(
-    BrowserContext* context) {
-  auto new_data = std::make_unique<HeliumNoiseTokenData>();
-  HeliumNoiseTokenData* result = new_data.get();
-  context->SetUserData(&kBrowserContextNoiseTokenKeys,
-                       std::move(new_data));
+void HeliumNoiseTokenData::RegenerateTokens(
+    BrowserContext* context,
+    const std::optional<StoragePartitionConfig>& storage_partition_config) {
+  // Tokens are created again the next time they're needed.
+  HeliumNoiseTokenData* data = GetBrowserTokens(context);
 
-  return result;
+  if (storage_partition_config) {
+    data->session_tokens_.erase(*storage_partition_config);
+  } else {
+    data->session_tokens_.clear();
+  }
 }
 
 }  // namespace content

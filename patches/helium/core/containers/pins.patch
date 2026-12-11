@@ -1,0 +1,149 @@
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "base/containers/span.h"
++#include "brave/components/containers/content/browser/containers_web_contents_user_data.h"
+ #include "brave/components/containers/content/browser/tab_restore_utils.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+@@ -82,6 +83,7 @@ std::unique_ptr<WebContents> CreateResto
+   WebContents::CreateParams create_params(browser->GetProfile());
+   // Tabs from a container go back into it. WebUI gets its SiteInstance when
+   // it navigates, see https://crrev.com/c/8287626.
++  std::string webui_container_id;
+   if (auto storage_partition_config =
+           containers::GetStoragePartitionConfigToRestore(
+               browser->GetProfile(), navigations, selected_navigation)) {
+@@ -92,6 +94,8 @@ std::unique_ptr<WebContents> CreateResto
+               browser->GetProfile(),
+               content::SiteInstance::ShouldAssignSiteForURL(url) ? url : GURL(),
+               *storage_partition_config);
++    } else {
++      webui_container_id = storage_partition_config->partition_name();
+     }
+   }
+   create_params.initially_hidden = initially_hidden;
+@@ -102,6 +106,12 @@ std::unique_ptr<WebContents> CreateResto
+   std::unique_ptr<WebContents> web_contents =
+       WebContents::CreateWithSessionStorage(create_params,
+                                             session_storage_namespace_map);
++
++  if (!webui_container_id.empty()) {
++    containers::ContainersWebContentsUserData::CreateForWebContents(
++        web_contents.get(), std::move(webui_container_id));
++  }
++
+   apps::SetAppIdForWebContents(browser->GetProfile(), web_contents.get(),
+                                extension_app_id);
+ 
+@@ -330,15 +340,25 @@ WebContents* AddRestoredTab(
+       from_session_restore, is_active_browser, load_policy);
+ }
+ 
+-WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                            const GURL& url,
+-                            const std::u16string& title,
+-                            int tab_index,
+-                            bool pin) {
++WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::optional<content::StoragePartitionConfig>&
++        storage_partition_config) {
+   SerializedNavigationEntry navigation;
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+   navigation.set_title(title);
++
++  if (storage_partition_config) {
++    navigation.set_storage_partition_key(
++        {storage_partition_config->partition_domain(),
++         storage_partition_config->partition_name()});
++  }
++
+   return AddRestoredTab(
+       browser, base::span_from_ref(navigation), tab_index,
+       /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -6,12 +6,14 @@
+ #define CHROME_BROWSER_UI_BROWSER_TABRESTORE_H_
+ 
+ #include <map>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+ #include "base/containers/span.h"
+ #include "base/token.h"
+ #include "components/sessions/core/session_types.h"
++#include "content/public/browser/storage_partition_config.h"
+ 
+ class BrowserWindowInterface;
+ class GURL;
+@@ -73,12 +75,16 @@ content::WebContents* AddRestoredTab(
+ 
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
+-// is pinned. Returns the WebContents of the tab.
+-content::WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                                     const GURL& url,
+-                                     const std::u16string& title,
+-                                     int tab_index,
+-                                     bool pin);
++// is pinned. The tab uses storage_partition_config's storage partition, if
++// any. Returns the WebContents of the tab.
++content::WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::optional<content::StoragePartitionConfig>&
++        storage_partition_config);
+ 
+ // Replaces the state of the currently selected tab with the session
+ // history restored from the SessionRestore and TabRestoreService systems.
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -444,7 +444,7 @@ BrowserWindowInterface* StartupBrowserCr
+       chrome::AddDeferredTab(
+           browser, tab.url, /*title=*/std::u16string(),
+           browser->GetTabStripModel()->IndexOfFirstNonPinnedTab(),
+-          /*pin=*/true);
++          /*pin=*/true, tab.storage_partition_config);
+       continue;
+     }
+ 
+@@ -731,10 +731,12 @@ StartupBrowserCreatorImpl::DetermineStar
+ 
+     // Filter out tabs from preferences that are already pinned.
+     std::erase_if(prefs_tabs, [&pinned_tabs](const StartupTab& pref_tab) {
+-      return std::ranges::any_of(pinned_tabs,
+-                                 [&pref_tab](const StartupTab& pinned_tab) {
+-                                   return pref_tab.url == pinned_tab.url;
+-                                 });
++      return std::ranges::any_of(
++          pinned_tabs, [&pref_tab](const StartupTab& pinned_tab) {
++            return pref_tab.url == pinned_tab.url &&
++                   pref_tab.storage_partition_config ==
++                       pinned_tab.storage_partition_config;
++          });
+     });
+ 
+     AppendTabs(prefs_tabs, &tabs);
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -555,6 +555,7 @@ if (!is_android) {
+       ":tabs",
+       ":utils",
+       "//brave/browser/containers",
++      "//brave/components/containers/content/browser",
+       "//brave/components/containers/core/common",
+       "//chrome/app:command_ids",
+       "//chrome/app/vector_icons",

@@ -21,6 +21,8 @@ constexpr char kSplitKey[] = "split";
 constexpr char kSplitLayoutKey[] = "split_layout";
 constexpr char kSplitRatioKey[] = "split_ratio";
 constexpr char kStackedLayout[] = "stacked";
+// Shared with PinnedTabCodec, which opens pins at startup in their container.
+constexpr char kContainerIdKey[] = "container_id";
 
 }  // namespace
 
@@ -53,6 +55,11 @@ PinList PinList::FromPref(const base::ListValue& value) {
     const std::string* const id = dict->FindString(kIdKey);
     if (id && !id->empty() && list.Find(*id) == list.end()) {
       list.pins_.push_back({*id, pin_url});
+      if (const std::string* const container_id =
+              dict->FindString(kContainerIdKey)) {
+        list.pins_.back().container_id = *container_id;
+      }
+
       if (const std::string* const split = dict->FindString(kSplitKey)) {
         Pin& pin = list.pins_.back();
         pin.split = *split;
@@ -84,6 +91,10 @@ base::ListValue PinList::ToPref() const {
   for (const Pin& pin : pins_) {
     base::DictValue entry =
         base::DictValue().Set(kUrlKey, pin.url.spec()).Set(kIdKey, pin.id);
+    if (!pin.container_id.empty()) {
+      entry.Set(kContainerIdKey, pin.container_id);
+    }
+
     if (!pin.split.empty()) {
       entry.Set(kSplitKey, pin.split);
       if (pin.split_visual_data.split_layout() ==
