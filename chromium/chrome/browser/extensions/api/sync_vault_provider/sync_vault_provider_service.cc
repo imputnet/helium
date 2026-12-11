@@ -38,7 +38,6 @@ namespace provider_api = api::sync_vault_provider;
 using Host = browser_sync::PrivateSyncProviderHost;
 
 constexpr base::TimeDelta kRequestTimeout = base::Minutes(2);
-constexpr size_t kMaximumDisplayNameBytes = 128;
 constexpr size_t kMaximumFailureMessageBytes = 1024;
 constexpr char kKeepaliveActivity[] = "syncVaultProvider.request";
 
@@ -146,6 +145,17 @@ void SyncVaultProviderService::CreateVault(const std::string& provider_id,
                                            const std::string& vault_uuid,
                                            const std::string& name,
                                            ResponseCallback callback) {
+  // Listing rejects names it can't sanitize, so the provider mustn't store
+  // them.
+  if (!SanitizeSyncVaultProviderDisplayText(name,
+                                            Host::kMaximumVaultNameBytes)) {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(std::move(callback),
+                       base::unexpected(Failure{Error::kInvalidData})));
+    return;
+  }
+
   provider_api::CreateVaultRequest request;
   request.request_id = NextRequestId();
   request.vault_uuid = vault_uuid;
@@ -467,7 +477,7 @@ std::optional<Host::Result> SyncVaultProviderService::ToResult(
       }
       for (provider_api::VaultInfo& vault : *success.vaults) {
         std::optional<std::string> name = SanitizeSyncVaultProviderDisplayText(
-            vault.display_name, kMaximumDisplayNameBytes);
+            vault.display_name, Host::kMaximumVaultNameBytes);
         if (!name || !IsValidVaultUuid(vault.vault_uuid)) {
           return std::nullopt;
         }
