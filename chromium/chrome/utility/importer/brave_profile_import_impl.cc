@@ -110,6 +110,11 @@ void BraveProfileImportImpl::ReportImportItemFinished(
 }
 
 void BraveProfileImportImpl::ImporterCleanup() {
+  // The browser can still cancel after the last item, such as when the profile
+  // it imports into goes away.
+  if (!importer_) {
+    return;
+  }
   importer_->Cancel();
   importer_.reset();
   bridge_.reset();

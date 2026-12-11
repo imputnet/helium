@@ -1,0 +1,378 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -3125,6 +3125,7 @@ inline constexpr char kSharedWorkerExten
+ 
+ inline constexpr char kImportDialogExtensions[] =
+     "import_dialog_extensions";
++inline constexpr char kImportDialogCookies[] = "import_dialog_cookies";
+ 
+ // Boolean indicating whether clearing window.name when the navigation is
+ // top-level, cross-site and swaps BrowsingContextGroup is allowed or not.
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -105,6 +105,8 @@ static_library("utility") {
+       "importer/arc_sidebar_importer.h",
+       "importer/chrome_importer.cc",
+       "importer/chrome_importer.h",
++      "importer/cookie_import_util.cc",
++      "importer/cookie_import_util.h",
+       "importer/external_process_importer_bridge.cc",
+       "importer/external_process_importer_bridge.h",
+       "importer/importer.cc",
+--- a/chrome/browser/importer/BUILD.gn
++++ b/chrome/browser/importer/BUILD.gn
+@@ -72,6 +72,9 @@ source_set("impl") {
+     "//components/favicon/core",
+     "//components/password_manager/core/browser:password_form",
+     "//components/password_manager/core/browser/password_store:password_store_interface",
++    "//content/public/browser",
++    "//net",
++    "//services/network/public/mojom:cookies_mojom",
+   ]
+ 
+   if (is_mac) {
+--- a/chrome/browser/importer/external_process_importer_client.cc
++++ b/chrome/browser/importer/external_process_importer_client.cc
+@@ -257,6 +257,15 @@ void ExternalProcessImporterClient::OnAu
+     bridge_->SetAutofillFormData(autofill_form_data_);
+ }
+ 
++void ExternalProcessImporterClient::OnCookiesImportGroup(
++    const std::vector<net::CanonicalCookie>& cookies_group) {
++  if (cancelled_) {
++    return;
++  }
++
++  bridge_->SetCookies(cookies_group);
++}
++
+ ExternalProcessImporterClient::~ExternalProcessImporterClient() = default;
+ 
+ void ExternalProcessImporterClient::Cleanup() {
+--- a/chrome/browser/importer/external_process_importer_client.h
++++ b/chrome/browser/importer/external_process_importer_client.h
+@@ -81,6 +81,8 @@ class ExternalProcessImporterClient
+   void OnAutofillFormDataImportGroup(
+       const std::vector<ImporterAutofillFormDataEntry>&
+           autofill_form_data_entry_group) override;
++  void OnCookiesImportGroup(
++      const std::vector<net::CanonicalCookie>& cookies_group) override;
+ 
+  friend class BraveExternalProcessImporterClient;
+ 
+--- a/chrome/browser/importer/in_process_importer_bridge.cc
++++ b/chrome/browser/importer/in_process_importer_bridge.cc
+@@ -174,6 +174,11 @@ void InProcessImporterBridge::SetAutofil
+   writer_->AddAutocompleteFormDataEntries(autocomplete_entries);
+ }
+ 
++void InProcessImporterBridge::SetCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  writer_->AddCookies(cookies);
++}
++
+ void InProcessImporterBridge::NotifyStarted() {
+   host_->NotifyImportStarted();
+ }
+--- a/chrome/browser/importer/in_process_importer_bridge.h
++++ b/chrome/browser/importer/in_process_importer_bridge.h
+@@ -52,6 +52,8 @@ class InProcessImporterBridge : public I
+   void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) override;
+ 
++  void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/chrome/browser/importer/profile_writer.cc
++++ b/chrome/browser/importer/profile_writer.cc
+@@ -11,6 +11,9 @@
+ #include <set>
+ #include <string>
+ 
++#include "base/containers/flat_set.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -38,6 +41,12 @@
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
++#include "content/public/browser/storage_partition.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_options.h"
++#include "net/cookies/cookie_util.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "url/url_constants.h"
+ 
+ using bookmarks::BookmarkModel;
+ using bookmarks::BookmarkNode;
+@@ -76,6 +85,31 @@ void ShowBookmarkBar(Profile* profile) {
+   profile->GetPrefs()->SetBoolean(bookmarks::prefs::kShowBookmarkBar, true);
+ }
+ 
++// Adds the imported |cookies| that the profile has no equivalent of. Replacing
++// one it has could sign the user out of a site, or into another account.
++void AddMissingCookies(
++    network::mojom::CookieManager* cookie_manager,
++    const std::vector<net::CanonicalCookie>& cookies,
++    const std::vector<net::CanonicalCookie>& profile_cookies) {
++  const base::flat_set<net::CanonicalCookie> existing(profile_cookies.begin(),
++                                                      profile_cookies.end());
++  for (const net::CanonicalCookie& cookie : cookies) {
++    if (existing.contains(cookie)) {
++      continue;
++    }
++    // Pretend each cookie was set by its own site, over a secure connection
++    // if it was originally set over one.
++    const bool secure =
++        cookie.SecureAttribute() ||
++        cookie.SourceScheme() == net::CookieSourceScheme::kSecure;
++    cookie_manager->SetCanonicalCookie(
++        cookie,
++        net::cookie_util::SimulatedCookieSource(
++            cookie, secure ? url::kHttpsScheme : url::kHttpScheme),
++        net::CookieOptions::MakeAllInclusive(), base::DoNothing());
++  }
++}
++
+ }  // namespace
+ 
+ ProfileWriter::ProfileWriter(Profile* profile) : profile_(profile) {}
+@@ -338,4 +372,14 @@ void ProfileWriter::AddAutocompleteFormD
+     web_data_service->UpdateAutocompleteEntries(autocomplete_entries);
+ }
+ 
++void ProfileWriter::AddCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  network::mojom::CookieManager* cookie_manager =
++      profile_->GetDefaultStoragePartition()
++          ->GetCookieManagerForBrowserProcess();
++  // The cookie manager drops the callback if it goes away first.
++  cookie_manager->GetAllCookies(base::BindOnce(
++      &AddMissingCookies, base::Unretained(cookie_manager), cookies));
++}
++
+ ProfileWriter::~ProfileWriter() = default;
+--- a/chrome/browser/importer/profile_writer.h
++++ b/chrome/browser/importer/profile_writer.h
+@@ -22,6 +22,10 @@ namespace autofill {
+ class AutocompleteEntry;
+ }
+ 
++namespace net {
++class CanonicalCookie;
++}  // namespace net
++
+ namespace password_manager {
+ struct PasswordForm;
+ }  // namespace password_manager
+@@ -92,6 +96,9 @@ class ProfileWriter : public base::RefCo
+   virtual void AddAutocompleteFormDataEntries(
+       const std::vector<autofill::AutocompleteEntry>& autocomplete_entries);
+ 
++  // Adds the imported cookies to the profile's cookie store.
++  virtual void AddCookies(const std::vector<net::CanonicalCookie>& cookies);
++
+  protected:
+   friend class base::RefCountedThreadSafe<ProfileWriter>;
+ 
+--- a/chrome/common/importer/BUILD.gn
++++ b/chrome/common/importer/BUILD.gn
+@@ -17,6 +17,7 @@ mojom("interfaces") {
+     "//components/user_data_importer/mojom",
+     "//mojo/public/mojom/base",
+     "//sandbox/policy/mojom",
++    "//services/network/public/mojom:cookies_mojom",
+     "//url/mojom:url_mojom_gurl",
+   ]
+ 
+--- a/chrome/common/importer/importer_bridge.h
++++ b/chrome/common/importer/importer_bridge.h
+@@ -17,6 +17,10 @@
+ class GURL;
+ struct ImporterAutofillFormDataEntry;
+ 
++namespace net {
++class CanonicalCookie;
++}  // namespace net
++
+ namespace user_data_importer {
+ struct ImportedBookmarkEntry;
+ }  // namespace user_data_importer
+@@ -51,6 +55,9 @@ class ImporterBridge : public base::RefC
+   virtual void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) = 0;
+ 
++  // Only the bridges between the importer and the browser carry cookies.
++  virtual void SetCookies(const std::vector<net::CanonicalCookie>& cookies) {}
++
+   // Notifies the coordinator that the import operation has begun.
+   virtual void NotifyStarted() = 0;
+ 
+--- a/chrome/common/importer/profile_import.mojom
++++ b/chrome/common/importer/profile_import.mojom
+@@ -7,6 +7,7 @@ module chrome.mojom;
+ import "components/user_data_importer/mojom/bookmark_html_parser.mojom";
+ import "mojo/public/mojom/base/string16.mojom";
+ import "sandbox/policy/mojom/sandbox.mojom";
++import "services/network/public/mojom/cookie_manager.mojom";
+ import "url/mojom/url.mojom";
+ 
+ [Native]
+@@ -83,6 +84,7 @@ interface ProfileImportObserver {
+   OnAutofillFormDataImportStart(uint32 total_autofill_form_data_entry_count);
+   OnAutofillFormDataImportGroup(
+       array<ImporterAutofillFormDataEntry> autofill_form_data_entry_group);
++  OnCookiesImportGroup(array<network.mojom.CanonicalCookie> cookies_group);
+ };
+ 
+ // This interface is used to control the import process.
+--- a/chrome/utility/importer/external_process_importer_bridge.cc
++++ b/chrome/utility/importer/external_process_importer_bridge.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/common/importer/importer_autofill_form_data_entry.h"
+ #include "components/user_data_importer/common/imported_bookmark_entry.h"
+ #include "components/user_data_importer/common/importer_data_types.h"
++#include "net/cookies/canonical_cookie.h"
+ 
+ namespace {
+ 
+@@ -27,6 +28,7 @@ const int kNumBookmarksToSend = 100;
+ const int kNumHistoryRowsToSend = 100;
+ const int kNumFaviconsToSend = 100;
+ const int kNumAutofillFormDataToSend = 100;
++const size_t kNumCookiesToSend = 100;
+ 
+ } // namespace
+ 
+@@ -135,6 +137,16 @@ void ExternalProcessImporterBridge::SetA
+   DCHECK_EQ(0, autofill_form_data_entries_left);
+ }
+ 
++void ExternalProcessImporterBridge::SetCookies(
++    const std::vector<net::CanonicalCookie>& cookies) {
++  base::span<const net::CanonicalCookie> remaining(cookies);
++  while (!remaining.empty()) {
++    auto group =
++        remaining.take_first(std::min(remaining.size(), kNumCookiesToSend));
++    observer_->OnCookiesImportGroup({group.begin(), group.end()});
++  }
++}
++
+ void ExternalProcessImporterBridge::NotifyStarted() {
+   observer_->OnImportStart();
+ }
+--- a/chrome/utility/importer/external_process_importer_bridge.h
++++ b/chrome/utility/importer/external_process_importer_bridge.h
+@@ -65,6 +65,8 @@ class ExternalProcessImporterBridge : pu
+   void SetAutofillFormData(
+       const std::vector<ImporterAutofillFormDataEntry>& entries) override;
+ 
++  void SetCookies(const std::vector<net::CanonicalCookie>& cookies) override;
++
+   void NotifyStarted() override;
+   void NotifyItemStarted(user_data_importer::ImportItem item) override;
+   void NotifyItemEnded(user_data_importer::ImportItem item) override;
+--- a/components/user_data_importer/common/importer_data_types.h
++++ b/components/user_data_importer/common/importer_data_types.h
+@@ -24,7 +24,7 @@ enum ImportItem {
+   NONE = 0,
+   HISTORY = 1 << 0,
+   FAVORITES = 1 << 1,
+-  COOKIES = 1 << 2,  // Not supported yet.
++  COOKIES = 1 << 2,
+   PASSWORDS = 1 << 3,
+   SEARCH_ENGINES = 1 << 4,
+   HOME_PAGE = 1 << 5,
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -1242,6 +1242,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kImportDialogExtensions] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kImportDialogCookies] =
++      settings_api::PrefType::kBoolean;
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   // Supervised Users.  This setting is queried in our Tast tests (b/241943380).
+--- a/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_browser_proxy.ts
+@@ -20,6 +20,7 @@ export interface BrowserProfile {
+   search: boolean;
+   autofillFormData: boolean;
+   extensions: boolean;
++  cookies: boolean;
+ }
+ 
+ /**
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.html.ts
+@@ -72,6 +72,11 @@ export function getHtml(this: SettingsIm
+             pref-key="import_dialog_extensions"
+             label="$i18n{importExtensions}" no-set-pref>
+         </settings-checkbox>
++        <settings-checkbox id="importDialogCookies"
++            ?hidden="${!this.selected_.cookies}"
++            pref-key="import_dialog_cookies"
++            label="$i18n{importCookies}" no-set-pref>
++        </settings-checkbox>
+       </div>
+     </div>
+   </div>
+--- a/chrome/browser/resources/settings/people_page/import_data_dialog.ts
++++ b/chrome/browser/resources/settings/people_page/import_data_dialog.ts
+@@ -79,6 +79,7 @@ export class SettingsImportDataDialogEle
+     search: false,
+     autofillFormData: false,
+     extensions: false,
++    cookies: false,
+   };
+   private accessor noImportDataTypeSelected_: boolean = false;
+   private accessor importStatus_: ImportDataStatus = ImportDataStatus.INITIAL;
+--- a/chrome/browser/ui/webui/settings/import_data_handler.cc
++++ b/chrome/browser/ui/webui/settings/import_data_handler.cc
+@@ -158,6 +158,10 @@ void ImportDataHandler::HandleImportData
+   if (*type_dict.FindBool(prefs::kImportDialogExtensions)) {
+     selected_items |= user_data_importer::EXTENSIONS;
+   }
++  // Callers other than the settings dialog may not know about cookies yet.
++  if (type_dict.FindBool(prefs::kImportDialogCookies).value_or(false)) {
++    selected_items |= user_data_importer::COOKIES;
++  }
+ 
+   const user_data_importer::SourceProfile& source_profile =
+       importer_list_->GetSourceProfileAt(browser_index);
+@@ -241,6 +245,8 @@ void ImportDataHandler::SendBrowserProfi
+         (browser_services & user_data_importer::AUTOFILL_FORM_DATA) != 0);
+     browser_profile.Set("extensions",
+                         (browser_services & user_data_importer::EXTENSIONS) != 0);
++    browser_profile.Set("cookies",
++                        (browser_services & user_data_importer::COOKIES) != 0);
+ 
+     browser_profiles.Append(std::move(browser_profile));
+   }
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1278,6 +1278,7 @@ void AddImportDataStrings(content::WebUI
+       {"importPasswords", IDS_SETTINGS_IMPORT_PASSWORDS_CHECKBOX},
+       // abusing some strings here so _we_ don't have to localize them
+       {"importExtensions", IDS_EXTENSIONS_TOOLBAR_TITLE},
++      {"importCookies", IDS_PAGE_INFO_COOKIES},
+       {"importSearch", IDS_SETTINGS_IMPORT_SEARCH_ENGINES_CHECKBOX},
+       {"importAutofillFormData",
+        IDS_SETTINGS_IMPORT_AUTOFILL_FORM_DATA_CHECKBOX},
+--- a/chrome/browser/ui/webui/settings/settings_ui.cc
++++ b/chrome/browser/ui/webui/settings/settings_ui.cc
+@@ -254,6 +254,8 @@ void SettingsUI::RegisterProfilePrefs(
+   registry->RegisterBooleanPref(prefs::kImportDialogSavedPasswords, true);
+   registry->RegisterBooleanPref(prefs::kImportDialogSearchEngine, true);
+   registry->RegisterBooleanPref(prefs::kImportDialogExtensions, true);
++  // Copying sign-ins over is opt-in.
++  registry->RegisterBooleanPref(prefs::kImportDialogCookies, false);
+ }
+ 
+ SettingsUI::SettingsUI(content::WebUI* web_ui)
