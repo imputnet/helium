@@ -8,74 +8,6 @@
  inline constexpr char kChromeNativeScheme[] = "chrome-native";
  inline constexpr char kChromeUIUntrustedScheme[] = "chrome-untrusted";
  inline constexpr char kViewSourceScheme[] = "view-source";
---- a/chrome/browser/profiles/profile_io_data.cc
-+++ b/chrome/browser/profiles/profile_io_data.cc
-@@ -44,6 +44,7 @@ bool ProfileIOData::IsHandledProtocol(st
-       extensions::kExtensionScheme,
- #endif
-       content::kChromeUIScheme,
-+      content::kHeliumUIScheme,
-       content::kChromeUIUntrustedScheme,
-       url::kDataScheme,
- #if BUILDFLAG(IS_CHROMEOS)
---- a/content/common/url_schemes.cc
-+++ b/content/common/url_schemes.cc
-@@ -31,6 +31,7 @@ const char* const kDefaultSavableSchemes
-   url::kFileSystemScheme,
-   kChromeDevToolsScheme,
-   kChromeUIScheme,
-+  kHeliumUIScheme,
-   url::kDataScheme
- };
- 
-@@ -61,6 +62,7 @@ void RegisterContentSchemes(bool should_
- 
-   url::AddStandardScheme(kChromeDevToolsScheme, url::SCHEME_WITH_HOST);
-   url::AddStandardScheme(kChromeUIScheme, url::SCHEME_WITH_HOST);
-+  url::AddStandardScheme(kHeliumUIScheme, url::SCHEME_WITH_HOST);
-   url::AddStandardScheme(kChromeUIUntrustedScheme, url::SCHEME_WITH_HOST);
-   url::AddStandardScheme(kChromeErrorScheme, url::SCHEME_WITH_HOST);
-   for (auto& scheme : schemes.standard_schemes)
-@@ -71,6 +73,7 @@ void RegisterContentSchemes(bool should_
- 
-   schemes.secure_schemes.push_back(kChromeDevToolsScheme);
-   schemes.secure_schemes.push_back(kChromeUIScheme);
-+  schemes.secure_schemes.push_back(kHeliumUIScheme);
-   schemes.secure_schemes.push_back(kChromeUIUntrustedScheme);
-   schemes.secure_schemes.push_back(kChromeErrorScheme);
-   for (auto& scheme : schemes.secure_schemes)
-@@ -99,6 +102,7 @@ void RegisterContentSchemes(bool should_
-     url::AddNoAccessScheme(scheme.c_str());
- 
-   schemes.cors_enabled_schemes.push_back(kChromeUIScheme);
-+  schemes.cors_enabled_schemes.push_back(kHeliumUIScheme);
-   schemes.cors_enabled_schemes.push_back(kChromeUIUntrustedScheme);
-   for (auto& scheme : schemes.cors_enabled_schemes)
-     url::AddCorsEnabledScheme(scheme.c_str());
-@@ -127,6 +131,7 @@ void RegisterContentSchemes(bool should_
-   // service workers don't work for chrome[-untrusted]:// when the flag is not
-   // enabled.
-   schemes.service_worker_schemes.push_back(kChromeUIScheme);
-+  schemes.service_worker_schemes.push_back(kHeliumUIScheme);
-   schemes.service_worker_schemes.push_back(kChromeUIUntrustedScheme);
- 
-   // Prevent future modification of the scheme lists. This is to prevent
---- a/content/renderer/render_thread_impl.cc
-+++ b/content/renderer/render_thread_impl.cc
-@@ -893,6 +893,13 @@ void RenderThreadImpl::RegisterSchemes()
-       chrome_scheme);
-   WebSecurityPolicy::RegisterURLSchemeAsWebUI(chrome_scheme);
- 
-+  // helium:
-+  WebString helium_scheme(WebString::FromAscii(kHeliumUIScheme));
-+  WebSecurityPolicy::RegisterURLSchemeAsDisplayIsolated(helium_scheme);
-+  WebSecurityPolicy::RegisterURLSchemeAsNotAllowingJavascriptURLs(
-+      helium_scheme);
-+  WebSecurityPolicy::RegisterURLSchemeAsWebUI(helium_scheme);
-+
-   WebString chrome_untrusted_scheme(
-       WebString::FromAscii(kChromeUIUntrustedScheme));
- 
 --- a/chrome/browser/history/history_utils.cc
 +++ b/chrome/browser/history/history_utils.cc
 @@ -25,6 +25,7 @@ bool CanAddURLToHistory(const GURL& url)
@@ -100,11 +32,12 @@
  
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -766,6 +766,12 @@ base::WeakPtr<content::NavigationHandle>
+@@ -766,6 +766,13 @@ base::WeakPtr<content::NavigationHandle>
    }
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
-+  if (params->url.scheme() == content::kHeliumUIScheme) {
++  if (!params->initiator_origin &&
++      params->url.scheme() == content::kHeliumUIScheme) {
 +    GURL::Replacements replacements;
 +    replacements.SetSchemeStr(content::kChromeUIScheme);
 +    params->url = params->url.ReplaceComponents(replacements);
@@ -125,31 +58,6 @@
      return false;
    }
  
---- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-+++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -868,6 +868,13 @@ void BrowserWebContentsDelegate::SetCont
- 
- void BrowserWebContentsDelegate::UpdateTargetURL(content::WebContents* source,
-                                                  const GURL& url) {
-+  GURL patched_url = url;
-+  if (patched_url.SchemeIs(content::kChromeUIScheme)) {
-+    GURL::Replacements replacements;
-+    replacements.SetSchemeStr(content::kHeliumUIScheme);
-+    patched_url = patched_url.ReplaceComponents(replacements);
-+  }
-+
-   std::vector<StatusBubble*> status_bubbles =
-       browser_ui_controller_->GetStatusBubbles();
-   for (StatusBubble* status_bubble : status_bubbles) {
-@@ -876,7 +883,7 @@ void BrowserWebContentsDelegate::UpdateT
-     ContentsWebView* anchor =
-         static_cast<ContentsWebView*>(status_bubble_views->base_view());
-     if (source == anchor->GetWebContents()) {
--      status_bubble->SetURL(url);
-+      status_bubble->SetURL(patched_url);
-       break;
-     }
-   }
 --- a/components/omnibox/browser/omnibox_text_util.cc
 +++ b/components/omnibox/browser/omnibox_text_util.cc
 @@ -153,6 +153,12 @@ GURL GetUrlForCopyOfUnmodifiedText(
@@ -167,15 +75,7 @@
    // expect that to be what is copied to the clipboard.
 --- a/components/url_formatter/url_formatter.cc
 +++ b/components/url_formatter/url_formatter.cc
-@@ -20,6 +20,7 @@
- #include "base/strings/utf_string_conversions.h"
- #include "base/threading/thread_local_storage.h"
- #include "build/build_config.h"
-+#include "content/public/common/url_constants.h"
- #include "components/url_formatter/spoof_checks/idn_spoof_checker.h"
- #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
- #include "third_party/icu/source/common/unicode/uidna.h"
-@@ -561,6 +562,7 @@ const FormatUrlType kFormatUrlTrimAfterH
+@@ -561,6 +561,7 @@ const FormatUrlType kFormatUrlTrimAfterH
  const FormatUrlType kFormatUrlOmitFileScheme = 1 << 7;
  const FormatUrlType kFormatUrlOmitMailToScheme = 1 << 8;
  const FormatUrlType kFormatUrlOmitMobilePrefix = 1 << 9;
@@ -183,20 +83,16 @@
  
  const FormatUrlType kFormatUrlOmitDefaults =
      kFormatUrlOmitUsernamePassword | kFormatUrlOmitHTTP |
-@@ -623,6 +625,18 @@ std::u16string FormatUrlWithAdjustments(
+@@ -623,6 +624,14 @@ std::u16string FormatUrlWithAdjustments(
                                 prefix_end, adjustments);
    }
  
-+  if ((format_types & kFormatReplaceChromeProtocol) != 0) {
-+    if (url.SchemeIs(content::kChromeUIScheme)) {
-+      GURL url_;
-+      GURL::Replacements replacements;
-+      replacements.SetSchemeStr(content::kHeliumUIScheme);
-+      url_ = url.ReplaceComponents(replacements);
-+
-+      return FormatUrlWithAdjustments(url_, format_types, unescape_rules,
-+                                      new_parsed, prefix_end, adjustments);
-+    }
++  if ((format_types & kFormatReplaceChromeProtocol) && url.SchemeIs("chrome")) {
++    std::u16string result = FormatUrlWithAdjustments(
++        url, format_types & ~kFormatReplaceChromeProtocol, unescape_rules,
++        new_parsed, prefix_end, adjustments);
++    base::ReplaceFirstSubstringAfterOffset(&result, 0, u"chrome", u"helium");
++    return result;
 +  }
 +
    // We handle both valid and invalid URLs (this will give us the spec
@@ -239,7 +135,20 @@
  
 --- a/components/url_formatter/elide_url.cc
 +++ b/components/url_formatter/elide_url.cc
-@@ -426,7 +426,8 @@ std::u16string FormatUrlForDisplayOmitSc
+@@ -147,8 +147,10 @@ std::u16string ElideUrl(const GURL& url,
+   // Get a formatted string and corresponding parsing of the url.
+   url::Parsed parsed;
+   const std::u16string url_string = url_formatter::FormatUrl(
+-      url, url_formatter::kFormatUrlOmitDefaults, base::UnescapeRule::SPACES,
+-      &parsed, nullptr, nullptr);
++      url,
++      url_formatter::kFormatUrlOmitDefaults |
++          url_formatter::kFormatReplaceChromeProtocol,
++      base::UnescapeRule::SPACES, &parsed, nullptr, nullptr);
+   if (available_pixel_width <= 0) {
+     return url_string;
+   }
+@@ -426,7 +428,8 @@ std::u16string FormatUrlForDisplayOmitSc
        url_formatter::kFormatUrlOmitDefaults |
            url_formatter::kFormatUrlTrimAfterHost |
            url_formatter::kFormatUrlOmitHTTPS |
@@ -279,7 +188,7 @@
      return scheme;
    }
  
-@@ -620,7 +623,9 @@ GURL FixupURLInternal(const std::string&
+@@ -620,11 +623,15 @@ GURL FixupURLInternal(const std::string&
  
    // For some schemes whose layouts we understand, we rebuild the URL.
    bool chrome_url =
@@ -289,8 +198,16 @@
 +      || (scheme == kHeliumUIScheme);
    bool devtools_url = (scheme == kDevToolsScheme);
    if (chrome_url || devtools_url || url::IsStandard(scheme)) {
-     // Replace the about: scheme with the chrome: scheme.
-@@ -749,7 +754,11 @@ bool IsEquivalentScheme(const std::strin
+-    // Replace the about: scheme with the chrome: scheme.
+-    std::string url(scheme == url::kAboutScheme ? kChromeUIScheme : scheme);
++    // Replace the about: and helium: schemes with the chrome: scheme.
++    std::string url(scheme == url::kAboutScheme || scheme == kHeliumUIScheme
++                        ? kChromeUIScheme
++                        : scheme);
+     url.append(url::kStandardSchemeSeparator);
+ 
+     // We need to check whether the |username| is valid because it is our
+@@ -749,7 +756,11 @@ bool IsEquivalentScheme(const std::strin
                          const std::string& scheme2) {
    return scheme1 == scheme2 ||
           (scheme1 == url::kAboutScheme && scheme2 == kChromeUIScheme) ||
@@ -303,20 +220,20 @@
  }
  
  }  // namespace url_formatter
---- a/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
-+++ b/chrome/browser/autocomplete/chrome_autocomplete_provider_client.cc
-@@ -424,7 +424,7 @@ std::string ChromeAutocompleteProviderCl
- std::string
- ChromeAutocompleteProviderClient::GetEmbedderRepresentationOfAboutScheme()
-     const {
--  return content::kChromeUIScheme;
-+  return content::kHeliumUIScheme;
- }
- 
- std::vector<std::u16string> ChromeAutocompleteProviderClient::GetBuiltinURLs() {
 --- a/components/omnibox/browser/builtin_provider.cc
 +++ b/components/omnibox/browser/builtin_provider.cc
-@@ -73,7 +73,9 @@ void BuiltinProvider::DoBuiltinAutocompl
+@@ -49,9 +49,7 @@ void BuiltinProvider::DoBuiltinAutocompl
+   const size_t kAboutSchemeLength = strlen(url::kAboutScheme);
+   const std::u16string kAbout =
+       base::StrCat({url::kAboutScheme16, url::kStandardSchemeSeparator16});
+-  const std::u16string embedderAbout = base::StrCat(
+-      {base::UTF8ToUTF16(client_->GetEmbedderRepresentationOfAboutScheme()),
+-       url::kStandardSchemeSeparator16});
++  const std::u16string embedderAbout = u"helium://";
+ 
+   const int kUrl = ACMatchClassification::URL;
+   const int kMatch = kUrl | ACMatchClassification::MATCH;
+@@ -73,7 +71,9 @@ void BuiltinProvider::DoBuiltinAutocompl
      // Include some common builtin URLs as the user types the scheme.
      for (const std::u16string& url :
           client_->GetBuiltinsToProvideAsUserTypes()) {
@@ -327,6 +244,16 @@
      }
    } else {
      // Match input about: or |embedderAbout| URL input against builtin URLs.
+@@ -164,7 +164,8 @@ void BuiltinProvider::AddBuiltinMatch(co
+   match.suggest_type = omnibox::TYPE_NAVIGATION;
+   match.fill_into_edit = match_string;
+   match.inline_autocompletion = inline_completion;
+-  match.destination_url = GURL(match_string);
++  match.destination_url =
++      url_formatter::FixupURL(base::UTF16ToUTF8(match_string));
+   match.contents = match_string;
+   match.contents_class = styles;
+   matches_.push_back(match);
 --- a/chrome/browser/ui/browser_commands.cc
 +++ b/chrome/browser/ui/browser_commands.cc
 @@ -192,6 +192,7 @@
@@ -376,3 +303,26 @@
      }
    }
  
+--- a/components/omnibox/browser/verbatim_match.cc
++++ b/components/omnibox/browser/verbatim_match.cc
+@@ -105,7 +105,9 @@ AutocompleteMatch VerbatimMatchForInput(
+             : url_formatter::kFormatUrlOmitHTTP;
+ 
+     std::u16string display_string(url_formatter::FormatUrl(
+-        destination_url, url_formatter::kFormatUrlOmitDefaults & ~format_type,
++        destination_url,
++        (url_formatter::kFormatUrlOmitDefaults & ~format_type) |
++            url_formatter::kFormatReplaceChromeProtocol,
+         base::UnescapeRule::SPACES, nullptr, nullptr, nullptr));
+     if (trim_default_scheme) {
+       AutocompleteProvider::TrimSchemePrefix(
+--- a/chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.cc
++++ b/chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.cc
+@@ -65,6 +65,7 @@ ChromeAutocompleteSchemeClassifier::GetI
+   }
+   if (base::IsStringASCII(scheme) &&
+       (ProfileIOData::IsHandledProtocol(scheme) ||
++       base::EqualsCaseInsensitiveASCII(scheme, content::kHeliumUIScheme) ||
+        base::EqualsCaseInsensitiveASCII(scheme, content::kViewSourceScheme) ||
+        base::EqualsCaseInsensitiveASCII(scheme, url::kTraceScheme) ||
+        base::EqualsCaseInsensitiveASCII(scheme, url::kJavaScriptScheme) ||
