@@ -1,0 +1,102 @@
+--- a/content/browser/speech/tts_controller_impl.cc
++++ b/content/browser/speech/tts_controller_impl.cc
+@@ -10,6 +10,7 @@
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/containers/queue.h"
+@@ -118,6 +119,52 @@ LocaleMatchLevel GetLocaleMatchLevel(
+   return LocaleMatchLevel::kExact;
+ }
+ 
++// Helium identifies as Google Chrome, which lists the voices of its network
++// speech extension, so sites expect them. List them too, and speak them with
++// local voices. Keep in sync with
++// chrome/browser/resources/network_speech_synthesis/mv3/manifest.json.
++constexpr std::pair<const char*, const char*> kGoogleVoices[] = {
++    {"Google Deutsch", "de-DE"},
++    {"Google US English", "en-US"},
++    {"Google UK English Female", "en-GB"},
++    {"Google UK English Male", "en-GB"},
++    {"Google español", "es-ES"},
++    {"Google español de Estados Unidos", "es-US"},
++    {"Google français", "fr-FR"},
++    {"Google हिन्दी", "hi-IN"},
++    {"Google Bahasa Indonesia", "id-ID"},
++    {"Google italiano", "it-IT"},
++    {"Google 日本語", "ja-JP"},
++    {"Google 한국의", "ko-KR"},
++    {"Google Nederlands", "nl-NL"},
++    {"Google polski", "pl-PL"},
++    {"Google português do Brasil", "pt-BR"},
++    {"Google русский", "ru-RU"},
++    {"Google\u00a0普通话（中国大陆）", "zh-CN"},
++    {"Google\u00a0粤語（香港）", "zh-HK"},
++    {"Google 國語（臺灣）", "zh-TW"},
++};
++
++bool IsGoogleVoice(const VoiceData& voice) {
++  return voice.native && voice.remote;
++}
++
++const char* GetGoogleVoiceLang(std::string_view name) {
++  for (const auto& [voice_name, lang] : kGoogleVoices) {
++    if (name == voice_name) {
++      return lang;
++    }
++  }
++  return nullptr;
++}
++
++bool IsLocalVoiceForLanguage(const VoiceData& voice, std::string_view lang) {
++  return voice.native &&
++         GetLocaleMatchLevel(base::i18n::GetLanguageTagFromString(voice.lang),
++                             base::i18n::GetLanguageTagFromString(lang)) !=
++             LocaleMatchLevel::kNone;
++}
++
+ }  // namespace
+ 
+ //
+@@ -457,6 +504,17 @@ void TtsControllerImpl::GetVoices(Browse
+     engine_delegate_->GetVoices(browser_context, source_url, out_voices);
+   }
+ 
++  if (std::ranges::any_of(*out_voices, &VoiceData::native)) {
++    for (const auto& [name, lang] : kGoogleVoices) {
++      VoiceData& voice = out_voices->emplace_back();
++      voice.name = name;
++      voice.lang = lang;
++      voice.events = {TTS_EVENT_START, TTS_EVENT_END, TTS_EVENT_ERROR};
++      voice.remote = true;
++      voice.native = true;
++    }
++  }
++
+   tts_platform->FinalizeVoiceOrdering(*out_voices);
+ 
+   if (!allow_remote_voices_) {
+@@ -629,6 +687,20 @@ void TtsControllerImpl::SpeakNow(std::un
+   // Get all available voices and try to find a matching voice.
+   std::vector<VoiceData> voices;
+   GetVoices(utterance->GetBrowserContext(), utterance->GetSrcUrl(), &voices);
++  std::erase_if(voices, IsGoogleVoice);
++
++  if (const char* lang = GetGoogleVoiceLang(utterance->GetVoiceName())) {
++    utterance->SetVoiceName(std::string());
++    utterance->SetLang(lang);
++    std::erase_if(voices, [lang](const VoiceData& voice) {
++      return !IsLocalVoiceForLanguage(voice, lang);
++    });
++    if (voices.empty()) {
++      utterance->OnTtsEvent(TTS_EVENT_ERROR, kInvalidCharIndex, kInvalidLength,
++                            std::string());
++      return;
++    }
++  }
+ 
+   // Get the best matching voice. If nothing matches, just set "native"
+   // to true because that might trigger deferred loading of native voices.
