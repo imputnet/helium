@@ -57,61 +57,6 @@
  
  // Controls whether to include information about the page's open popup in
  // AIPageContent.
---- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
-+++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
-@@ -78,6 +78,7 @@
- #include "third_party/blink/renderer/core/frame/settings.h"
- #include "third_party/blink/renderer/core/frame/web_feature.h"
- #include "third_party/blink/renderer/core/geometry/dom_matrix.h"
-+#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_context_creation_attributes_core.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_draw_listener.h"
-@@ -1479,6 +1480,9 @@ String HTMLCanvasElement::ToDataURLInter
- 
-   scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(source_buffer);
-   if (image_bitmap) {
-+    CanvasNoisingHelper::MaybeNoiseSnapshot(GetExecutionContext(),
-+                                            image_bitmap);
-+
-     std::unique_ptr<ImageDataBuffer> data_buffer =
-         ImageDataBuffer::Create(image_bitmap);
-     if (!data_buffer)
-@@ -1583,6 +1587,9 @@ void HTMLCanvasElement::toBlob(V8BlobCal
-   CanvasAsyncBlobCreator* async_creator = nullptr;
-   scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(kBackBuffer);
-   if (image_bitmap) {
-+    CanvasNoisingHelper::MaybeNoiseSnapshot(GetExecutionContext(),
-+                                            image_bitmap);
-+
-     auto* options = ImageEncodeOptions::Create();
-     options->setType(ImageEncoderUtils::MimeTypeName(encoding_mime_type));
-     async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
---- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
-+++ b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
-@@ -33,6 +33,7 @@
- #include "third_party/blink/renderer/core/frame/local_dom_window.h"
- #include "third_party/blink/renderer/core/frame/local_frame.h"
- #include "third_party/blink/renderer/core/geometry/dom_matrix.h"
-+#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_context_creation_attributes_core.h"
- #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
-@@ -605,11 +606,13 @@ ScriptPromise<Blob> OffscreenCanvas::con
-   base::TimeTicks start_time = base::TimeTicks::Now();
-   scoped_refptr<StaticBitmapImage> image_bitmap = context_->GetImage();
-   if (image_bitmap) {
-+    auto* execution_context = ExecutionContext::From(script_state);
-+    CanvasNoisingHelper::MaybeNoiseSnapshot(execution_context, image_bitmap);
-+
-     auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<Blob>>(
-         script_state, exception_state.GetContext());
-     CanvasAsyncBlobCreator::ToBlobFunctionType function_type =
-         CanvasAsyncBlobCreator::kOffscreenCanvasConvertToBlobPromise;
--    auto* execution_context = ExecutionContext::From(script_state);
-     auto* async_creator = MakeGarbageCollected<CanvasAsyncBlobCreator>(
-         image_bitmap, options, function_type, start_time, execution_context,
-         resolver);
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 +++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 @@ -74,6 +74,7 @@
@@ -122,13 +67,639 @@
  #include "third_party/blink/renderer/core/html/canvas/canvas_font_cache.h"
  #include "third_party/blink/renderer/core/html/canvas/canvas_performance_monitor.h"
  #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context.h"
-@@ -1519,6 +1520,9 @@ ImageData* BaseRenderingContext2D::getIm
-       SkIRect bounds =
-           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
-       DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
-+    } else {
-+      CanvasNoisingHelper::MaybeNoiseImageData(GetExecutionContext(), *snapshot,
-+                                               image_data, sx, sy);
-     }
+@@ -1763,7 +1764,8 @@ std::optional<cc::PaintRecord> BaseRende
+     return std::nullopt;
    }
  
+-  cc::PaintRecord recording = recorder->ReleaseMainRecording();
++  cc::PaintRecord recording = CanvasNoisingHelper::WithCoverageNoise(
++      recorder->ReleaseMainRecording(), GetExecutionContext());
+   DidFlushRecording(recording, clear_frame_, reason);
+   clear_frame_ = false;
+   if (shared_image_provider_ && shared_image_provider_->IsAccelerated()) {
+--- a/cc/paint/paint_op.cc
++++ b/cc/paint/paint_op.cc
+@@ -38,6 +38,7 @@
+ #include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkColorFilter.h"
+ #include "third_party/skia/include/core/SkColorSpace.h"
++#include "third_party/skia/include/core/SkGraphics.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkMatrix.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -1667,6 +1668,7 @@ void DrawPathOp::RasterWithFlags(const D
+ void DrawRecordOp::Raster(const DrawRecordOp* op,
+                           SkCanvas* canvas,
+                           const PlaybackParams& params) {
++  SkAutoCoverageNoise coverage_noise(op->coverage_noise);
+   // Don't use drawPicture here, as it adds an implicit clip.
+   op->record.Playback(canvas, params, op->local_ctm);
+ }
+@@ -2689,10 +2691,13 @@ PaintFlags::FilterQuality DrawImageRectO
+ 
+ DrawImageRectOp::~DrawImageRectOp() = default;
+ 
+-DrawRecordOp::DrawRecordOp(PaintRecord record, bool local_ctm)
++DrawRecordOp::DrawRecordOp(PaintRecord record,
++                           bool local_ctm,
++                           uint32_t coverage_noise)
+     : PaintOpBaseInternal(kType),
+       record(std::move(record)),
+-      local_ctm(local_ctm) {}
++      local_ctm(local_ctm),
++      coverage_noise(coverage_noise) {}
+ 
+ DrawRecordOp::~DrawRecordOp() = default;
+ 
+--- a/cc/paint/paint_op.h
++++ b/cc/paint/paint_op.h
+@@ -830,7 +830,9 @@ class CC_PAINT_EXPORT DrawRecordOp final
+  public:
+   static constexpr PaintOpType kType = PaintOpType::kDrawRecord;
+   static constexpr bool kIsDrawOp = true;
+-  explicit DrawRecordOp(PaintRecord record, bool local_ctm = true);
++  explicit DrawRecordOp(PaintRecord record,
++                        bool local_ctm = true,
++                        uint32_t coverage_noise = 0);
+   ~DrawRecordOp();
+   static void Raster(const DrawRecordOp* op,
+                      SkCanvas* canvas,
+@@ -860,6 +862,9 @@ class CC_PAINT_EXPORT DrawRecordOp final
+   // the parent record: transform changes are preserved after this
+   // `DrawRecordOp` is rasterized and `SetMatrixOp` ignores parent transforms.
+   bool local_ctm = true;
++
++  // Seed for noise on the coverage of text glyphs in `record`, 0 for none.
++  uint32_t coverage_noise = 0;
+ };
+ 
+ class CC_PAINT_EXPORT DrawRectOp final : public PaintOpWithFlagsBaseInternal {
+--- a/cc/paint/paint_op_buffer_serializer.cc
++++ b/cc/paint/paint_op_buffer_serializer.cc
+@@ -22,6 +22,7 @@
+ #include "cc/paint/scoped_raster_flags.h"
+ #include "skia/ext/legacy_display_globals.h"
+ #include "third_party/skia/include/core/SkColorSpace.h"
++#include "third_party/skia/include/core/SkGraphics.h"
+ #include "third_party/skia/include/utils/SkNoDrawCanvas.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
+@@ -263,6 +264,7 @@ bool PaintOpBufferSerializer::WillSerial
+     const auto& draw_record_op = static_cast<const DrawRecordOp&>(op);
+     int save_count = canvas->getSaveCount();
+     const PaintOpBuffer& buffer = draw_record_op.record.buffer();
++    SkAutoCoverageNoise coverage_noise(draw_record_op.coverage_noise);
+     if (draw_record_op.local_ctm) [[likely]] {
+       // This record has a local CTM, meaning that any transforms in `buffer`
+       // must be isolated from the parent record. Saving ensures that transforms
+--- a/third_party/skia/include/core/SkGraphics.h
++++ b/third_party/skia/include/core/SkGraphics.h
+@@ -166,4 +166,19 @@ public:
+     static OpenTypeSVGDecoderFactory GetOpenTypeSVGDecoderFactory();
+ };
+ 
++/**
++ *  While in scope, glyphs this thread starts rasterizing get noise on their partial coverage,
++ *  keyed on the seed. A zero seed keeps the enclosing scope's seed.
++ */
++class SK_API SkAutoCoverageNoise {
++public:
++    explicit SkAutoCoverageNoise(uint32_t seed);
++    ~SkAutoCoverageNoise();
++
++    static uint32_t Current();
++
++private:
++    const uint32_t fPrevious;
++};
++
+ #endif
+--- a/third_party/skia/src/core/SkGraphics.cpp
++++ b/third_party/skia/src/core/SkGraphics.cpp
+@@ -165,3 +165,15 @@ SkGraphics::OpenTypeSVGDecoderFactory Sk
+     SkSharedState* shrdState = SkContexts::GetGlobalSkContext()->priv().sharedState();
+     return shrdState->svgDecoderFactory();
+ }
++
++static thread_local uint32_t gCoverageNoise = 0;
++
++SkAutoCoverageNoise::SkAutoCoverageNoise(uint32_t seed) : fPrevious(gCoverageNoise) {
++    if (seed != 0) {
++        gCoverageNoise = seed;
++    }
++}
++
++SkAutoCoverageNoise::~SkAutoCoverageNoise() { gCoverageNoise = fPrevious; }
++
++uint32_t SkAutoCoverageNoise::Current() { return gCoverageNoise; }
+--- a/third_party/skia/src/core/SkScalerContext.cpp
++++ b/third_party/skia/src/core/SkScalerContext.cpp
+@@ -11,6 +11,7 @@
+ #include "include/core/SkDrawable.h"
+ #include "include/core/SkFont.h"
+ #include "include/core/SkFontMetrics.h"
++#include "include/core/SkGraphics.h"
+ #include "include/core/SkImageInfo.h"
+ #include "include/core/SkMaskFilter.h"
+ #include "include/core/SkPaint.h"
+@@ -30,6 +31,7 @@
+ #include "src/core/SkAutoMalloc.h"
+ #include "src/core/SkAutoPixmapStorage.h"
+ #include "src/core/SkBlitter_A8.h"
++#include "src/core/SkChecksum.h"
+ #include "src/core/SkColorData.h"
+ #include "src/core/SkDescriptor.h"
+ #include "src/core/SkDraw.h"
+@@ -704,6 +706,134 @@ void SkScalerContext::GenerateImageFromP
+     }
+ }
+ 
++// Noises a glyph image, keyed on |seed| and each pixel's 3x3 neighborhood, so
++// equal glyphs get equal noise. Coverage that is empty or full stays exact.
++static void apply_coverage_noise(uint8_t* image, int width, int height, size_t rowBytes,
++                                 SkMask::Format format, uint32_t seed) {
++    static constexpr int kNoise[] = {-2, -1, 1, 2};
++    const size_t bpp = format == SkMask::kARGB32_Format ? 4
++                     : format == SkMask::kLCD16_Format  ? 2
++                                                         : 1;
++
++    SkAutoMalloc storage(rowBytes * height);
++    const uint8_t* src = static_cast<const uint8_t*>(storage.get());
++    memcpy(storage.get(), image, rowBytes * height);
++
++    for (int y = 0; y < height; ++y) {
++        for (int x = 0; x < width; ++x) {
++            const uint8_t* pixel = src + y * rowBytes + x * bpp;
++            uint8_t* noised = image + y * rowBytes + x * bpp;
++            uint16_t lcd = 0;
++            switch (format) {
++                case SkMask::kA8_Format:
++                    if (pixel[0] == 0 || pixel[0] == 255) {
++                        continue;
++                    }
++                    break;
++                case SkMask::kLCD16_Format:
++                    memcpy(&lcd, pixel, sizeof(lcd));
++                    if (lcd == 0 || lcd == 0xFFFF) {
++                        continue;
++                    }
++                    break;
++                default:
++                    if (pixel[3] == 0) {
++                        continue;
++                    }
++                    break;
++            }
++
++            uint8_t neighborhood[9 * 4] = {};
++            int i = 0;
++            for (int ny = y - 1; ny <= y + 1; ++ny) {
++                for (int nx = x - 1; nx <= x + 1; ++nx, ++i) {
++                    if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
++                        memcpy(neighborhood + i * bpp, src + ny * rowBytes + nx * bpp, bpp);
++                    }
++                }
++            }
++            const uint32_t hash = SkChecksum::Hash32(neighborhood, 9 * bpp, seed);
++
++            switch (format) {
++                case SkMask::kA8_Format:
++                    noised[0] = SkToU8(std::clamp(pixel[0] + kNoise[hash & 3], 1, 254));
++                    break;
++                case SkMask::kLCD16_Format: {
++                    // 5, 6 and 5 bits of coverage for the three subpixels.
++                    static constexpr int kShift[] = {11, 5, 0};
++                    static constexpr int kMax[] = {31, 63, 31};
++                    int packed = lcd;
++                    for (int c = 0; c < 3; ++c) {
++                        const int coverage = (packed >> kShift[c]) & kMax[c];
++                        if (coverage == 0 || coverage == kMax[c]) {
++                            continue;
++                        }
++                        const int step = (hash >> c) & 1 ? 1 : -1;
++                        packed &= ~(kMax[c] << kShift[c]);
++                        packed |= std::clamp(coverage + step, 1, kMax[c] - 1) << kShift[c];
++                    }
++                    lcd = SkToU16(packed);
++                    memcpy(noised, &lcd, sizeof(lcd));
++                    break;
++                }
++                default: {
++                    // Premultiplied color: partial alpha moves too and the color follows
++                    // it, the noise scales with alpha, and no channel may exceed it.
++                    int alpha = pixel[3];
++                    if (alpha != 255) {
++                        alpha = std::clamp(alpha + kNoise[(hash >> 6) & 3], 1, 254);
++                    }
++                    for (int c = 0; c < 3; ++c) {
++                        const int color = (pixel[c] * alpha + pixel[3] / 2) / pixel[3];
++                        const int noise = kNoise[(hash >> (2 * c)) & 3] * alpha / 255;
++                        noised[c] = SkToU8(std::clamp(color + noise, 0, alpha));
++                    }
++                    noised[3] = SkToU8(alpha);
++                    break;
++                }
++            }
++        }
++    }
++}
++
++static bool bw_pixel(const uint8_t* image, size_t rowBytes, int x, int y) {
++    return (image[y * rowBytes + (x >> 3)] >> (7 - (x & 7))) & 1;
++}
++
++// Noises an aliased glyph image by filling in some of the empty pixels beside its
++// edges, keyed on |seed|, the pixel and its 3x3 neighborhood.
++static void apply_bw_noise(uint8_t* image, int width, int height, size_t rowBytes,
++                           uint32_t seed) {
++    SkAutoMalloc storage(rowBytes * height);
++    const uint8_t* src = static_cast<const uint8_t*>(storage.get());
++    memcpy(storage.get(), image, rowBytes * height);
++
++    for (int y = 0; y < height; ++y) {
++        for (int x = 0; x < width; ++x) {
++            const bool besideEdge = !bw_pixel(src, rowBytes, x, y) &&
++                                    ((x > 0 && bw_pixel(src, rowBytes, x - 1, y)) ||
++                                     (x + 1 < width && bw_pixel(src, rowBytes, x + 1, y)) ||
++                                     (y > 0 && bw_pixel(src, rowBytes, x, y - 1)) ||
++                                     (y + 1 < height && bw_pixel(src, rowBytes, x, y + 1)));
++            if (!besideEdge) {
++                continue;
++            }
++
++            int32_t key[3] = {x, y, 0};
++            for (int ny = y - 1; ny <= y + 1; ++ny) {
++                for (int nx = x - 1; nx <= x + 1; ++nx) {
++                    key[2] = key[2] << 1 |
++                             (nx >= 0 && nx < width && ny >= 0 && ny < height &&
++                              bw_pixel(src, rowBytes, nx, ny));
++                }
++            }
++            if (SkChecksum::Hash32(key, sizeof(key), seed) % 32 == 0) {
++                image[y * rowBytes + (x >> 3)] |= 0x80 >> (x & 7);
++            }
++        }
++    }
++}
++
+ // Rasterizes or path-renders origGlyph into its pre-allocated origGlyph.fImage buffer, applying
+ // fMaskFilter if set by regenerating the unfiltered glyph, filtering it, and clipping or zeroing
+ // origGlyph.fImage when consecutive loads diverge
+@@ -756,6 +886,20 @@ void SkScalerContext::getImage(const SkG
+         }
+     }
+ 
++    const SkMask::Format format = origGlyph.maskFormat();
++    if (fRec.fCoverageNoise != 0 && !fMaskFilter &&
++        (format == SkMask::kA8_Format || format == SkMask::kLCD16_Format ||
++         format == SkMask::kARGB32_Format)) {
++        apply_coverage_noise(static_cast<uint8_t*>(origGlyph.fImage), origGlyph.width(),
++                             origGlyph.height(), origGlyph.rowBytes(), format,
++                             fRec.fCoverageNoise);
++    }
++    if (fRec.fCoverageNoise != 0 && !fMaskFilter && format == SkMask::kBW_Format) {
++        apply_bw_noise(static_cast<uint8_t*>(origGlyph.fImage), origGlyph.width(),
++                       origGlyph.height(), origGlyph.rowBytes(), fRec.fCoverageNoise);
++    }
++    const bool noiseFilteredMask = fRec.fCoverageNoise != 0 && format == SkMask::kA8_Format;
++
+     if (fMaskFilter) {
+         // k3D_Format should not be mask filtered.
+         SkASSERT(SkMask::k3D_Format != unfilteredGlyph->fMaskFormat);
+@@ -774,6 +918,11 @@ void SkScalerContext::getImage(const SkG
+                                     unfilteredGlyph->maskFormat());
+         } else if (origGlyph.iRect() == unfilteredGlyph->iRect()) {
+             // Filter did nothing; the unfiltered mask is in origGlyph.fImage and matches.
++            if (noiseFilteredMask) {
++                apply_coverage_noise(static_cast<uint8_t*>(origGlyph.fImage), origGlyph.width(),
++                                     origGlyph.height(), origGlyph.rowBytes(), format,
++                                     fRec.fCoverageNoise);
++            }
+             return;
+         } else {
+             // Filter did nothing; the unfiltered mask is in origGlyph.fImage and conflicts.
+@@ -871,6 +1020,12 @@ void SkScalerContext::getImage(const SkG
+                 planeDst += dstRB;
+             }
+         }
++
++        if (noiseFilteredMask) {
++            apply_coverage_noise(static_cast<uint8_t*>(origGlyph.fImage), origGlyph.width(),
++                                 origGlyph.height(), origGlyph.rowBytes(), format,
++                                 fRec.fCoverageNoise);
++        }
+     }
+ }
+ 
+@@ -1321,6 +1476,7 @@ void SkScalerContext::MakeRecAndEffects(
+     // these modify fFlags, so do them after assigning fFlags
+     rec->setHinting(font.getHinting());
+     rec->setLuminanceColor(SkPaintPriv::ComputeLuminanceColor(paint));
++    rec->fCoverageNoise = SkAutoCoverageNoise::Current();
+ 
+     // The paint color is always converted to the device colr space,
+     // so the paint gamma is now always equal to the device gamma.
+--- a/third_party/skia/src/core/SkScalerContext.h
++++ b/third_party/skia/src/core/SkScalerContext.h
+@@ -78,6 +78,9 @@ struct SkScalerContextRec {
+     // COLRv1 fonts.
+     uint32_t fForegroundColor{SK_ColorBLACK};
+ 
++    // Seed for noise on partial glyph coverage, 0 for none.
++    uint32_t fCoverageNoise{0};
++
+ private:
+     //These describe the parameters to create (uniquely identify) the pre-blend.
+     uint32_t      fLumBits;
+--- a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
++++ b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
+@@ -23,6 +23,7 @@
+ #include "third_party/blink/renderer/bindings/core/v8/to_v8_traits.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_throw_dom_exception.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+ #include "third_party/blink/renderer/core/html/canvas/image_data.h"
+ #include "third_party/blink/renderer/core/html/canvas/image_element_base.h"
+@@ -648,7 +649,9 @@ ScriptPromise<ImageBitmap> ImageBitmap::
+                                preferred_color_scheme)
+       ->Draw(canvas, cc::PaintFlags(), gfx::RectF(draw_dst_rect),
+              gfx::RectF(draw_src_rect), ImageDrawOptions());
+-  PaintRecord paint_record = recorder.finishRecordingAsPicture();
++  PaintRecord paint_record = CanvasNoisingHelper::WithCoverageNoise(
++      recorder.finishRecordingAsPicture(),
++      ExecutionContext::From(script_state));
+ 
+   std::unique_ptr<ParsedOptions> passed_parsed_options =
+       std::make_unique<ParsedOptions>(parsed_options);
+--- a/third_party/blink/renderer/core/html/canvas/image_element_base.cc
++++ b/third_party/blink/renderer/core/html/canvas/image_element_base.cc
+@@ -4,10 +4,14 @@
+ 
+ #include "third_party/blink/renderer/core/html/canvas/image_element_base.h"
+ 
++#include <utility>
++
++#include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/dom/dom_exception.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+ #include "third_party/blink/renderer/core/imagebitmap/image_bitmap.h"
+ #include "third_party/blink/renderer/core/keywords.h"
+ #include "third_party/blink/renderer/core/layout/layout_object.h"
+@@ -15,6 +19,7 @@
+ #include "third_party/blink/renderer/core/svg/graphics/svg_image_for_container.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
+ #include "third_party/blink/renderer/platform/loader/fetch/resource_response.h"
++#include "v8/include/v8-isolate.h"
+ 
+ namespace blink {
+ 
+@@ -78,8 +83,16 @@ scoped_refptr<Image> ImageElementBase::G
+       *status = kZeroSizeImageSourceStatus;
+       return nullptr;
+     }
+-    source_image = SVGImageForContainer::Create(
+-        *svg_image, image_size, 1, view_info, PreferredColorScheme());
++    scoped_refptr<SVGImageForContainer> container_image =
++        SVGImageForContainer::Create(*svg_image, image_size, 1, view_info,
++                                     PreferredColorScheme());
++    v8::Isolate* isolate = v8::Isolate::TryGetCurrent();
++    ExecutionContext* context = isolate && isolate->InContext()
++                                    ? CurrentExecutionContext(isolate)
++                                    : GetElement().GetExecutionContext();
++    container_image->SetCoverageNoise(
++        CanvasNoisingHelper::CoverageNoiseSeed(context));
++    source_image = std::move(container_image);
+   }
+ 
+   if (source_image->Size().IsEmpty()) {
+--- a/third_party/blink/renderer/core/svg/graphics/svg_image.cc
++++ b/third_party/blink/renderer/core/svg/graphics/svg_image.cc
+@@ -39,6 +39,7 @@
+ #include "third_party/blink/renderer/core/frame/local_frame_view.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/visual_viewport.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+ #include "third_party/blink/renderer/core/layout/layout_view.h"
+ #include "third_party/blink/renderer/core/layout/natural_sizing_info.h"
+ #include "third_party/blink/renderer/core/layout/svg/layout_svg_root.h"
+@@ -294,12 +295,14 @@ std::optional<NaturalSizingInfo> SVGImag
+ SVGImage::DrawInfo::DrawInfo(const gfx::SizeF& container_size,
+                              float zoom,
+                              const SVGImageViewInfo* viewinfo,
+-                             bool is_dark_mode_enabled)
++                             bool is_dark_mode_enabled,
++                             uint32_t coverage_noise)
+     : container_size_(container_size),
+       rounded_container_size_(gfx::ToRoundedSize(container_size)),
+       zoom_(zoom),
+       viewinfo_(viewinfo),
+-      is_dark_mode_enabled_(is_dark_mode_enabled) {}
++      is_dark_mode_enabled_(is_dark_mode_enabled),
++      coverage_noise_(coverage_noise) {}
+ 
+ gfx::SizeF SVGImage::DrawInfo::CalculateResidualScale() const {
+   return gfx::SizeF(
+@@ -522,7 +525,8 @@ std::optional<PaintRecord> SVGImage::Pai
+     UpdateCachedAnimationState();
+   }
+ 
+-  PaintRecord record = view->GetPaintRecord(cull_rect);
++  PaintRecord record = CanvasNoisingHelper::WithCoverageNoise(
++      view->GetPaintRecord(cull_rect), draw_info.CoverageNoise());
+   if (!IsCorsSameOrigin()) {
+     record.SetIsReadBackDisallowed();
+   }
+--- a/third_party/blink/renderer/core/svg/graphics/svg_image.h
++++ b/third_party/blink/renderer/core/svg/graphics/svg_image.h
+@@ -212,7 +212,8 @@ class CORE_EXPORT SVGImage final : publi
+     DrawInfo(const gfx::SizeF& container_size,
+              float zoom,
+              const SVGImageViewInfo* viewinfo,
+-             bool is_dark_mode_enabled);
++             bool is_dark_mode_enabled,
++             uint32_t coverage_noise = 0);
+ 
+     gfx::SizeF CalculateResidualScale() const;
+     float Zoom() const { return zoom_; }
+@@ -222,6 +223,7 @@ class CORE_EXPORT SVGImage final : publi
+     }
+     const SVGImageViewInfo* View() const { return viewinfo_; }
+     bool IsDarkModeEnabled() const { return is_dark_mode_enabled_; }
++    uint32_t CoverageNoise() const { return coverage_noise_; }
+ 
+    private:
+     const gfx::SizeF container_size_;
+@@ -229,6 +231,7 @@ class CORE_EXPORT SVGImage final : publi
+     const float zoom_;
+     const SVGImageViewInfo* viewinfo_;
+     const bool is_dark_mode_enabled_;
++    const uint32_t coverage_noise_;
+   };
+ 
+   void Draw(cc::PaintCanvas*,
+--- a/third_party/blink/renderer/core/svg/graphics/svg_image_for_container.cc
++++ b/third_party/blink/renderer/core/svg/graphics/svg_image_for_container.cc
+@@ -148,7 +148,8 @@ void SVGImageForContainer::Draw(cc::Pain
+                                 const gfx::RectF& src_rect,
+                                 const ImageDrawOptions& draw_options) {
+   const SVGImage::DrawInfo draw_info(container_size_, zoom_, viewinfo_,
+-                                     draw_options.apply_dark_mode);
++                                     draw_options.apply_dark_mode,
++                                     coverage_noise_);
+   image_->DrawForContainer(draw_info, canvas, flags, dst_rect, src_rect);
+ }
+ 
+@@ -158,7 +159,8 @@ void SVGImageForContainer::DrawPattern(G
+                                        const ImageTilingInfo& tiling_info,
+                                        const ImageDrawOptions& draw_options) {
+   const SVGImage::DrawInfo draw_info(container_size_, zoom_, viewinfo_,
+-                                     draw_options.apply_dark_mode);
++                                     draw_options.apply_dark_mode,
++                                     coverage_noise_);
+   image_->DrawPatternForContainer(draw_info, context, flags, dst_rect,
+                                   tiling_info);
+ }
+@@ -168,13 +170,15 @@ bool SVGImageForContainer::ApplyShader(c
+                                        const gfx::RectF& src_rect,
+                                        const ImageDrawOptions& draw_options) {
+   const SVGImage::DrawInfo draw_info(container_size_, zoom_, viewinfo_,
+-                                     draw_options.apply_dark_mode);
++                                     draw_options.apply_dark_mode,
++                                     coverage_noise_);
+   return image_->ApplyShaderForContainer(draw_info, flags, src_rect,
+                                          local_matrix);
+ }
+ 
+ PaintImage SVGImageForContainer::PaintImageForCurrentFrame() {
+-  const SVGImage::DrawInfo draw_info(container_size_, zoom_, viewinfo_, false);
++  const SVGImage::DrawInfo draw_info(container_size_, zoom_, viewinfo_, false,
++                                     coverage_noise_);
+   auto builder = CreatePaintImageBuilder();
+   image_->PopulatePaintRecordForCurrentFrameForContainer(draw_info, builder);
+   return builder.TakePaintImage();
+--- a/third_party/blink/renderer/core/svg/graphics/svg_image_for_container.h
++++ b/third_party/blink/renderer/core/svg/graphics/svg_image_for_container.h
+@@ -147,6 +147,8 @@ class CORE_EXPORT SVGImageForContainer f
+ 
+   PaintImage PaintImageForCurrentFrame() override;
+ 
++  void SetCoverageNoise(uint32_t seed) { coverage_noise_ = seed; }
++
+  protected:
+   void DrawPattern(GraphicsContext&,
+                    const cc::PaintFlags&,
+@@ -172,6 +174,7 @@ class CORE_EXPORT SVGImageForContainer f
+   Persistent<const SVGImageViewInfo> viewinfo_;
+   const gfx::SizeF container_size_;
+   const float zoom_;
++  uint32_t coverage_noise_ = 0;
+ };
+ }  // namespace blink
+ 
+--- a/cc/paint/paint_image.cc
++++ b/cc/paint/paint_image.cc
+@@ -16,12 +16,16 @@
+ #include "base/types/optional_util.h"
+ #include "cc/paint/paint_image_builder.h"
+ #include "cc/paint/paint_image_generator.h"
++#include "cc/paint/paint_op.h"
++#include "cc/paint/paint_op_buffer_iterator.h"
+ #include "cc/paint/paint_record.h"
+ #include "cc/paint/skia_paint_image_generator.h"
+ #include "cc/paint/texture_backing.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkCanvas.h"
+ #include "third_party/skia/include/core/SkColorSpace.h"
+ #include "third_party/skia/include/core/SkImage.h"
++#include "third_party/skia/include/core/SkImageGenerator.h"
+ #include "third_party/skia/include/core/SkImageInfo.h"
+ #include "third_party/skia/include/core/SkPixmap.h"
+ #include "third_party/skia/include/core/SkRecorder.h"
+@@ -40,6 +44,52 @@ namespace {
+ base::AtomicSequenceNumberT<int64_t> g_next_image_id;
+ base::AtomicSequenceNumberT<int64_t> g_next_image_content_id;
+ base::AtomicSequenceNumberT<int64_t> g_next_generator_client_id;
++
++// Whether the glyphs |record| draws are noised, which Blink marks with a
++// DrawRecordOp that carries the seed.
++bool HasCoverageNoise(const PaintRecord& record) {
++  for (const PaintOp& op : record) {
++    if (op.GetType() != PaintOpType::kDrawRecord) {
++      continue;
++    }
++    const auto& draw_record = static_cast<const DrawRecordOp&>(op);
++    if (draw_record.coverage_noise != 0 ||
++        HasCoverageNoise(draw_record.record)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// Plays a record back when the image is rasterized. An SkPicture made from the
++// record keeps its glyphs but not their noise, which only applies while the
++// record itself is played back.
++class CoverageNoiseRecordGenerator final : public SkImageGenerator {
++ public:
++  CoverageNoiseRecordGenerator(PaintRecord record, const gfx::Size& size)
++      : SkImageGenerator(SkImageInfo::MakeN32Premul(size.width(),
++                                                    size.height(),
++                                                    SkColorSpace::MakeSRGB())),
++        record_(std::move(record)) {}
++
++ protected:
++  bool onGetPixels(const SkImageInfo& info,
++                   void* pixels,
++                   size_t row_bytes,
++                   const Options&) override {
++    std::unique_ptr<SkCanvas> canvas =
++        SkCanvas::MakeRasterDirect(info, pixels, row_bytes);
++    if (!canvas) {
++      return false;
++    }
++    canvas->clear(SK_ColorTRANSPARENT);
++    record_.Playback(canvas.get());
++    return true;
++  }
++
++ private:
++  const PaintRecord record_;
++};
+ }  // namespace
+ 
+ const PaintImage::Id PaintImage::kNonLazyStableId = -1;
+@@ -240,6 +290,10 @@ void PaintImage::CreateSkImage() {
+ 
+   if (sk_image_) {
+     cached_sk_image_ = sk_image_;
++  } else if (paint_record_ && HasCoverageNoise(*paint_record_)) {
++    cached_sk_image_ = SkImages::DeferredFromGenerator(
++        std::make_unique<CoverageNoiseRecordGenerator>(
++            *paint_record_, paint_record_rect_.size()));
+   } else if (paint_record_) {
+     cached_sk_image_ = SkImages::DeferredFromPicture(
+         paint_record_->ToSkPicture(gfx::RectToSkRect(paint_record_rect_)),
+--- a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context.cc
+@@ -34,6 +34,7 @@
+ #include "third_party/blink/renderer/core/animation_frame/worker_animation_frame_provider.h"
+ #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_context_creation_attributes_core.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_image_source.h"
+ #include "third_party/blink/renderer/core/html/canvas/element_image.h"
+@@ -337,7 +338,8 @@ scoped_refptr<StaticBitmapImage> CanvasR
+   auto draw_to_canvas = [&](cc::PaintCanvas& canvas) {
+     canvas.scale(canvas_scale.x(), canvas_scale.y());
+     canvas.translate(-src_rect.x(), -src_rect.y());
+-    canvas.drawPicture(drawable_paint_record->record);
++    canvas.drawPicture(CanvasNoisingHelper::WithCoverageNoise(
++        drawable_paint_record->record, GetExecutionContext()));
+   };
+ 
+   if (base::FeatureList::IsEnabled(kAllowAcceleratedTexElement) &&
