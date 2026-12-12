@@ -48,7 +48,8 @@ LinuxDistro GetLinuxDistro() {
     } else if (distro.starts_with(kFedora32Prefix)) {
       return LinuxDistro::kFedora32;
     } else {
-      return LinuxDistro::kUnknown;
+      // Helium: distributions without a list of their own get Ubuntu's.
+      return LinuxDistro::kUbuntu2204;
     }
   }();
   return kLinuxDistro;
