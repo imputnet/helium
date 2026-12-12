@@ -67,6 +67,9 @@ class CORE_EXPORT CanvasNoisingHelper {
                             uint64_t seed,
                             const ReadbackFormat& format);
 
+  // Moves the float in |word| one step up or down, keyed on its value.
+  static void NoiseFloat(base::span<uint8_t, 4> word, uint64_t seed);
+
   // Returns |image| with readback noise for |execution_context|.
   static scoped_refptr<StaticBitmapImage> WithReadbackNoise(
       scoped_refptr<StaticBitmapImage> image,

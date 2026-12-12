@@ -225,6 +225,17 @@ void CanvasNoisingHelper::NoiseReadback(base::span<const uint8_t> surroundings,
 }
 
 // static
+void CanvasNoisingHelper::NoiseFloat(base::span<uint8_t, 4> word,
+                                     uint64_t seed) {
+  static constexpr ReadbackFormat kFloat = {.pixel_bytes = 4,
+                                            .component_bytes = 4,
+                                            .noised_components = 1,
+                                            .mask = 0x7FFFFF,
+                                            .exponent_mask = 0x7F800000};
+  StepComponent(word, kFloat, MixPixel(seed ^ LoadComponent(word)) >> 63);
+}
+
+// static
 scoped_refptr<StaticBitmapImage> CanvasNoisingHelper::WithReadbackNoise(
     scoped_refptr<StaticBitmapImage> image,
     ExecutionContext* execution_context) {

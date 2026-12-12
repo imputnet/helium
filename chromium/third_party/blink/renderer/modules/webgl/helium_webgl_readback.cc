@@ -4,13 +4,20 @@
 
 #include "third_party/blink/renderer/modules/webgl/helium_webgl_readback.h"
 
+#include <algorithm>
 #include <optional>
+#include <utility>
 
+#include "base/compiler_specific.h"
+#include "base/containers/heap_array.h"
 #include "base/numerics/checked_math.h"
+#include "base/numerics/safe_conversions.h"
 #include "gpu/command_buffer/client/gles2_interface.h"
 #include "third_party/angle/include/GLES2/gl2ext.h"
 #include "third_party/angle/include/GLES3/gl3.h"
 #include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+#include "third_party/blink/renderer/modules/webgl/webgl_buffer.h"
+#include "third_party/blink/renderer/modules/webgl/webgl_transform_feedback.h"
 #include "third_party/blink/renderer/platform/wtf/vector.h"
 
 namespace blink {
@@ -77,6 +84,60 @@ std::optional<ReadbackFormat> FormatOf(GLenum format, GLenum type) {
       return std::nullopt;
   }
   return layout;
+}
+
+// The 32-bit words that a transform feedback varying of |type| writes, and
+// whether they are floats.
+struct Varying {
+  wtf_size_t words = 0;
+  bool is_float = false;
+};
+
+Varying VaryingOf(GLenum type) {
+  switch (type) {
+    case GL_FLOAT:
+      return {1, true};
+    case GL_FLOAT_VEC2:
+      return {2, true};
+    case GL_FLOAT_VEC3:
+      return {3, true};
+    case GL_FLOAT_VEC4:
+    case GL_FLOAT_MAT2:
+      return {4, true};
+    case GL_FLOAT_MAT2x3:
+    case GL_FLOAT_MAT3x2:
+      return {6, true};
+    case GL_FLOAT_MAT2x4:
+    case GL_FLOAT_MAT4x2:
+      return {8, true};
+    case GL_FLOAT_MAT3:
+      return {9, true};
+    case GL_FLOAT_MAT3x4:
+    case GL_FLOAT_MAT4x3:
+      return {12, true};
+    case GL_FLOAT_MAT4:
+      return {16, true};
+    case GL_INT:
+    case GL_UNSIGNED_INT:
+      return {1, false};
+    case GL_INT_VEC2:
+    case GL_UNSIGNED_INT_VEC2:
+      return {2, false};
+    case GL_INT_VEC3:
+    case GL_UNSIGNED_INT_VEC3:
+      return {3, false};
+    case GL_INT_VEC4:
+    case GL_UNSIGNED_INT_VEC4:
+      return {4, false};
+    default:
+      return {};
+  }
+}
+
+// |value| modulo |divisor|, never negative.
+int64_t Modulo(int64_t value, int64_t divisor) {
+  const int64_t remainder = value % divisor;
+  return remainder < 0 ? remainder + divisor : remainder;
 }
 
 }  // namespace
@@ -171,6 +232,112 @@ bool HeliumReadPixelsToPackBuffer(
     gl->BufferSubData(GL_PIXEL_PACK_BUFFER, offset + at, pixel_row_bytes,
                       base::span(pixels).subspan(at, pixel_row_bytes).data());
   }
+  return true;
+}
+
+void HeliumMarkFeedbackBuffers(gpu::gles2::GLES2Interface* gl,
+                               GLuint program,
+                               const WebGLTransformFeedback& feedback,
+                               uint64_t seed) {
+  if (!seed) {
+    return;
+  }
+
+  GLint varyings = 0;
+  GLint mode = 0;
+  GLint name_length = 0;
+  gl->GetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYINGS, &varyings);
+  gl->GetProgramiv(program, GL_TRANSFORM_FEEDBACK_BUFFER_MODE, &mode);
+  gl->GetProgramiv(program, GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH,
+                   &name_length);
+  if (varyings <= 0 || name_length <= 0) {
+    return;
+  }
+
+  const bool separate = mode == GL_SEPARATE_ATTRIBS;
+  Vector<Vector<bool>> layouts(separate ? varyings : 1);
+  auto name = base::HeapArray<GLchar>::WithSize(name_length);
+  for (GLint index = 0; index < varyings; ++index) {
+    GLsizei length = 0;
+    GLsizei size = 0;
+    GLenum type = 0;
+    gl->GetTransformFeedbackVarying(program, index, name_length, &length, &size,
+                                    &type, name.data());
+    const Varying varying = VaryingOf(type);
+    layouts[separate ? index : 0].Grow(
+        layouts[separate ? index : 0].size() + varying.words * size);
+    std::ranges::fill(
+        base::span(layouts[separate ? index : 0]).last(varying.words * size),
+        varying.is_float);
+  }
+
+  for (wtf_size_t index = 0; index < layouts.size(); ++index) {
+    WebGLBuffer* buffer = nullptr;
+    if (!feedback.GetBoundIndexedTransformFeedbackBuffer(index, &buffer) ||
+        !buffer) {
+      continue;
+    }
+    if (!layouts[index].Contains(true)) {
+      buffer->HeliumFeedback() = {};
+      continue;
+    }
+    GLint64 start = 0;
+    if (layouts[index].Contains(false)) {
+      gl->GetInteger64i_v(GL_TRANSFORM_FEEDBACK_BUFFER_START, index, &start);
+    }
+    buffer->HeliumFeedback() = {std::move(layouts[index]), start};
+  }
+}
+
+void HeliumCopyFeedbackLayout(WebGLBuffer& from,
+                              WebGLBuffer& to,
+                              int64_t shift) {
+  const HeliumFeedbackLayout& layout = from.HeliumFeedback();
+  if (!layout.floats.empty()) {
+    to.HeliumFeedback() = {layout.floats, layout.start + shift};
+  }
+}
+
+bool HeliumReadFeedbackBuffer(gpu::gles2::GLES2Interface* gl,
+                              GLenum target,
+                              WebGLBuffer& buffer,
+                              int64_t offset,
+                              void* data,
+                              int64_t size,
+                              uint64_t seed) {
+  const HeliumFeedbackLayout& layout = buffer.HeliumFeedback();
+  if (!seed || layout.floats.empty()) {
+    return false;
+  }
+
+  // Whole words are read, so that the noise on a word does not depend on
+  // which of its bytes are asked for.
+  const int64_t end = offset + size;
+  const int64_t begin =
+      std::max<int64_t>(offset - Modulo(offset - layout.start, 4), 0);
+  const int64_t limit =
+      std::min(end + Modulo(layout.start - end, 4), buffer.GetSize());
+  Vector<uint8_t> bytes(base::checked_cast<wtf_size_t>(limit - begin));
+  gl->GetBufferSubDataCHROMIUM(target, begin, bytes.size(), bytes.data());
+
+  const int64_t words = base::checked_cast<int64_t>(layout.floats.size());
+  for (int64_t at = begin + Modulo(layout.start - begin, 4); at + 4 <= limit;
+       at += 4) {
+    if (layout.floats[base::checked_cast<wtf_size_t>(
+            Modulo((at - layout.start) / 4, words))]) {
+      CanvasNoisingHelper::NoiseFloat(
+          base::span(bytes)
+              .subspan(base::checked_cast<size_t>(at - begin))
+              .first<4>(),
+          seed);
+    }
+  }
+  // SAFETY: the caller validated that |data| holds |size| bytes.
+  UNSAFE_BUFFERS(
+      base::span(static_cast<uint8_t*>(data), base::checked_cast<size_t>(size)))
+      .copy_from(base::span(bytes).subspan(
+          base::checked_cast<size_t>(offset - begin),
+          base::checked_cast<size_t>(size)));
   return true;
 }
 
