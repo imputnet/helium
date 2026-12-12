@@ -210,7 +210,7 @@
  #include "src/core/SkColorData.h"
  #include "src/core/SkDescriptor.h"
  #include "src/core/SkDraw.h"
-@@ -704,6 +706,134 @@ void SkScalerContext::GenerateImageFromP
+@@ -704,6 +706,162 @@ void SkScalerContext::GenerateImageFromP
      }
  }
  
@@ -234,6 +234,7 @@
 +            uint16_t lcd = 0;
 +            switch (format) {
 +                case SkMask::kA8_Format:
++                case SkMask::kSDF_Format:
 +                    if (pixel[0] == 0 || pixel[0] == 255) {
 +                        continue;
 +                    }
@@ -265,6 +266,9 @@
 +            switch (format) {
 +                case SkMask::kA8_Format:
 +                    noised[0] = SkToU8(std::clamp(pixel[0] + kNoise[hash & 3], 1, 254));
++                    break;
++                case SkMask::kSDF_Format:
++                    noised[0] = SkToU8(std::clamp(pixel[0] + (hash & 1 ? 1 : -1), 1, 254));
 +                    break;
 +                case SkMask::kLCD16_Format: {
 +                    // 5, 6 and 5 bits of coverage for the three subpixels.
@@ -342,10 +346,34 @@
 +    }
 +}
 +
++// How far outline noise moves a point, as a fraction of the em size.
++static constexpr SkScalar kOutlineNoise = 1.0f / 4096;
++
++// Moves each point of a glyph outline a little, keyed on the seed and the point, so equal
++// outlines get equal noise.
++static SkPath apply_outline_noise(const SkPath& path, const SkScalerContextRec& rec) {
++    const SkScalar amplitude =
++            rec.fTextSize * rec.getMatrixFrom2x2().getMaxScale() * kOutlineNoise;
++    SkPathBuilder builder(path);
++    for (size_t i = 0; i < builder.points().size(); ++i) {
++        const SkPoint point = builder.points()[i];
++        const uint32_t hash = SkChecksum::Hash32(&point, sizeof(point), rec.fCoverageNoise);
++        const SkVector noise = {(hash & 0xFFFF) / 32767.5f - 1, (hash >> 16) / 32767.5f - 1};
++        builder.setPoint(i, point + noise * amplitude);
++    }
++    return builder.detach();
++}
++
++// A glyph whose image would not fit the glyph cache is drawn from its outline.
++static bool too_big_for_image(const SkPath& path) {
++    const SkIRect bounds = path.getBounds().roundOut();
++    return std::max(bounds.width(), bounds.height()) >= SkGlyphDigest::kSkSideTooBigForAtlas - 2;
++}
++
  // Rasterizes or path-renders origGlyph into its pre-allocated origGlyph.fImage buffer, applying
  // fMaskFilter if set by regenerating the unfiltered glyph, filtering it, and clipping or zeroing
  // origGlyph.fImage when consecutive loads diverge
-@@ -756,6 +886,20 @@ void SkScalerContext::getImage(const SkG
+@@ -756,6 +914,22 @@ void SkScalerContext::getImage(const SkG
          }
      }
  
@@ -361,12 +389,14 @@
 +        apply_bw_noise(static_cast<uint8_t*>(origGlyph.fImage), origGlyph.width(),
 +                       origGlyph.height(), origGlyph.rowBytes(), fRec.fCoverageNoise);
 +    }
-+    const bool noiseFilteredMask = fRec.fCoverageNoise != 0 && format == SkMask::kA8_Format;
++    const bool noiseFilteredMask =
++            fRec.fCoverageNoise != 0 &&
++            (format == SkMask::kA8_Format || format == SkMask::kSDF_Format);
 +
      if (fMaskFilter) {
          // k3D_Format should not be mask filtered.
          SkASSERT(SkMask::k3D_Format != unfilteredGlyph->fMaskFormat);
-@@ -774,6 +918,11 @@ void SkScalerContext::getImage(const SkG
+@@ -774,6 +948,11 @@ void SkScalerContext::getImage(const SkG
                                      unfilteredGlyph->maskFormat());
          } else if (origGlyph.iRect() == unfilteredGlyph->iRect()) {
              // Filter did nothing; the unfiltered mask is in origGlyph.fImage and matches.
@@ -378,7 +408,7 @@
              return;
          } else {
              // Filter did nothing; the unfiltered mask is in origGlyph.fImage and conflicts.
-@@ -871,6 +1020,12 @@ void SkScalerContext::getImage(const SkG
+@@ -871,6 +1050,12 @@ void SkScalerContext::getImage(const SkG
                  planeDst += dstRB;
              }
          }
@@ -391,17 +421,54 @@
      }
  }
  
-@@ -1321,6 +1476,7 @@ void SkScalerContext::MakeRecAndEffects(
+@@ -912,6 +1097,13 @@ void SkScalerContext::internalGetPath(Sk
+     SkPath path = std::move(generatedPath->path);
+     bool pathModified = std::move(generatedPath->modified);
+ 
++    const bool drawnAsPath = (fRec.fFlags & kOutlineNoise_Flag) ||
++                             (!fGenerateImageFromPath && too_big_for_image(path));
++    if (fRec.fCoverageNoise != 0 && drawnAsPath) {
++        path = apply_outline_noise(path, fRec);
++        pathModified = true;
++    }
++
+     if (fRec.fFlags & SkScalerContext::kSubpixelPositioning_Flag) {
+         SkPackedGlyphID glyphID = glyph.getPackedID();
+         SkFixed dx = glyphID.getSubXFixed();
+@@ -972,6 +1164,9 @@ void SkScalerContext::internalGetPath(Sk
+     }
+ 
+     auto devPath = localPath.makeTransform(matrix);
++    if (fRec.fCoverageNoise != 0 && too_big_for_image(devPath)) {
++        devPath = apply_outline_noise(devPath, fRec);
++    }
+     glyph.setPath(alloc, &devPath, rec.isHairlineStyle(), pathModified);
+ }
+ 
+@@ -1321,6 +1516,11 @@ void SkScalerContext::MakeRecAndEffects(
      // these modify fFlags, so do them after assigning fFlags
      rec->setHinting(font.getHinting());
      rec->setLuminanceColor(SkPaintPriv::ComputeLuminanceColor(paint));
 +    rec->fCoverageNoise = SkAutoCoverageNoise::Current();
++    if (rec->fCoverageNoise != 0 &&
++        SkToBool(scalerContextFlags & SkScalerContextFlags::kDrawnAsPaths)) {
++        rec->fFlags |= SkScalerContext::kOutlineNoise_Flag;
++    }
  
      // The paint color is always converted to the device colr space,
      // so the paint gamma is now always equal to the device gamma.
 --- a/third_party/skia/src/core/SkScalerContext.h
 +++ b/third_party/skia/src/core/SkScalerContext.h
-@@ -78,6 +78,9 @@ struct SkScalerContextRec {
+@@ -56,6 +56,8 @@ enum class SkScalerContextFlags : uint32
+     kFakeGamma                 = 1 << 0,
+     kBoostContrast             = 1 << 1,
+     kFakeGammaAndBoostContrast = kFakeGamma | kBoostContrast,
++    // The strike's glyphs are drawn from their outlines, never from images.
++    kDrawnAsPaths              = 1 << 2,
+ };
+ SK_MAKE_BITFIELD_OPS(SkScalerContextFlags)
+ 
+@@ -78,6 +80,9 @@ struct SkScalerContextRec {
      // COLRv1 fonts.
      uint32_t fForegroundColor{SK_ColorBLACK};
  
@@ -411,6 +478,16 @@
  private:
      //These describe the parameters to create (uniquely identify) the pre-blend.
      uint32_t      fLumBits;
+@@ -282,6 +287,9 @@ public:
+         kBaselineSnap_Flag        = 0x2000,
+ 
+         kNeedsForegroundColor_Flag = 0x4000,
++
++        // The strike's outlines get the coverage noise.
++        kOutlineNoise_Flag        = 0x8000,
+     };
+ 
+     // computed values
 --- a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
 +++ b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
 @@ -23,6 +23,7 @@
@@ -703,3 +780,15 @@
    };
  
    if (base::FeatureList::IsEnabled(kAllowAcceleratedTexElement) &&
+--- a/third_party/skia/src/core/SkStrikeSpec.cpp
++++ b/third_party/skia/src/core/SkStrikeSpec.cpp
+@@ -62,7 +62,8 @@ std::tuple<SkStrikeSpec, SkScalar> SkStr
+     // the source.
+     SkScalar strikeToSourceScale = pathFont.setupForAsPaths(&pathPaint);
+ 
+-    return {SkStrikeSpec(pathFont, pathPaint, surfaceProps, scalerContextFlags, SkMatrix::I()),
++    return {SkStrikeSpec(pathFont, pathPaint, surfaceProps,
++                         scalerContextFlags | SkScalerContextFlags::kDrawnAsPaths, SkMatrix::I()),
+             strikeToSourceScale};
+ }
+ 
