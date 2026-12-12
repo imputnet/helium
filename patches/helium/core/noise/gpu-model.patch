@@ -1,0 +1,152 @@
+--- a/third_party/blink/common/features.cc
++++ b/third_party/blink/common/features.cc
+@@ -67,6 +67,9 @@ BASE_FEATURE(kHeliumNoiseAudio,
+ // navigator.hardwareConcurrency noising for fingerprint protection.
+ BASE_FEATURE(kHeliumNoiseCpuCores, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++// GPU model generalization for fingerprint protection.
++BASE_FEATURE(kHeliumNoiseGpuModel, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
+ BASE_FEATURE(kAIPageContentIncludePopupWindows,
+--- a/third_party/blink/public/common/features.h
++++ b/third_party/blink/public/common/features.h
+@@ -50,6 +50,7 @@ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCanvas);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseAudio);
+ BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseCpuCores);
++BLINK_COMMON_EXPORT BASE_DECLARE_FEATURE(kHeliumNoiseGpuModel);
+ 
+ // Controls whether to include information about the page's open popup in
+ // AIPageContent.
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -81,6 +81,7 @@
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/core/frame/web_feature.h"
+ #include "third_party/blink/renderer/core/geometry/dom_rect_read_only.h"
++#include "third_party/blink/renderer/core/helium_noise/gpu_model.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h"
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+ #include "third_party/blink/renderer/core/html/canvas/image_data.h"
+@@ -4361,7 +4362,9 @@ ScriptValue WebGLRenderingContextBase::g
+         if (base::FeatureList::IsEnabled(blink::features::kSpoofWebGLInfo))
+           return WebGLAny(script_state, String(blink::features::kSpoofWebGLRendererParam.Get()));
+         return WebGLAny(script_state,
+-                        String(ContextGL()->GetString(GL_RENDERER)));
++                        HeliumGeneralizeGpuModel(
++                            ExecutionContext::From(script_state),
++                            String(ContextGL()->GetString(GL_RENDERER))));
+       }
+       SynthesizeGLError(
+           GL_INVALID_ENUM, "getParameter",
+--- a/third_party/blink/renderer/core/BUILD.gn
++++ b/third_party/blink/renderer/core/BUILD.gn
+@@ -443,6 +443,7 @@ component("core") {
+     "//third_party/blink/public/strings:generate_permission_element_strings_mono_grd",
+     "//third_party/blink/public/strings:permission_element_generated_strings",
+     "//third_party/blink/public/strings:permission_element_strings_grit",
++    "//third_party/blink/renderer/core/helium_noise:gpu_models",
+     "//third_party/rust/xml/v1:lib",
+     "//tools/v8_context_snapshot:buildflags",
+     "//ui/base/cursor/mojom:cursor_type_blink",
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -9,6 +9,7 @@
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
++#include "third_party/blink/renderer/core/helium_noise/gpu_model.h"
+ #include "third_party/blink/renderer/core/helium_noise/helium_noise_hash.h"
+ #include "third_party/blink/renderer/core/probe/core_probes.h"
+ #include "third_party/blink/renderer/platform/runtime_enabled_features.h"
+@@ -99,7 +100,10 @@ unsigned MaybeNoiseCoreCount(ExecutionCo
+           HeliumNoiseFeature::kHardware));
+   token_hash.Update(n);
+ 
+-  auto values = PossibleValuesForCoreCount(n);
++  auto values = HeliumGpuModelCoreCounts(execution_context, n);
++  if (values.empty()) {
++    values = PossibleValuesForCoreCount(n);
++  }
+   return values[token_hash.GetValueBelow(static_cast<int>(values.size()))];
+ }
+ 
+@@ -139,7 +143,13 @@ unsigned int NavigatorBase::hardwareConc
+ 
+   probe::ApplyHardwareConcurrencyOverride(
+       probe::ToCoreProbeSink(GetExecutionContext()), hardware_concurrency);
+-  return MaybeNoiseCoreCount(GetExecutionContext(), hardware_concurrency);
++  if (!noised_core_count_ ||
++      noised_core_count_->first != hardware_concurrency) {
++    noised_core_count_ = {
++        hardware_concurrency,
++        MaybeNoiseCoreCount(GetExecutionContext(), hardware_concurrency)};
++  }
++  return noised_core_count_->second;
+ }
+ 
+ ExecutionContext* NavigatorBase::GetUAExecutionContext() const {
+--- a/chrome/common/chrome_content_client.cc
++++ b/chrome/common/chrome_content_client.cc
+@@ -54,6 +54,7 @@
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "net/http/http_util.h"
+ #include "pdf/buildflags.h"
++#include "third_party/blink/public/common/helium_noise/gpu_id.h"
+ #include "third_party/widevine/cdm/buildflags.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/resource/resource_bundle.h"
+@@ -117,6 +118,8 @@ void ChromeContentClient::SetActiveURL(c
+ 
+ void ChromeContentClient::SetGpuInfo(const gpu::GPUInfo& gpu_info) {
+   gpu::SetKeysForCrashLogging(gpu_info);
++  blink::SetHeliumGpuId(
++      {gpu_info.active_gpu().vendor_id, gpu_info.active_gpu().device_id});
+ }
+ 
+ void ChromeContentClient::AddPlugins(
+--- a/third_party/blink/common/BUILD.gn
++++ b/third_party/blink/common/BUILD.gn
+@@ -169,6 +169,7 @@ source_set("common") {
+     "frame/user_activation_state.cc",
+     "frame/view_transition_state_mojom_traits.cc",
+     "global_privacy_control/global_privacy_control_util.cc",
++    "helium_noise/gpu_id.cc",
+     "indexeddb/indexed_db_default_mojom_traits.cc",
+     "indexeddb/indexeddb_key.cc",
+     "indexeddb/indexeddb_key_path.cc",
+--- a/third_party/blink/public/common/BUILD.gn
++++ b/third_party/blink/public/common/BUILD.gn
+@@ -165,6 +165,7 @@ source_set("headers") {
+     "frame/user_activation_update_scope.h",
+     "frame/view_transition_state.h",
+     "global_privacy_control/global_privacy_control_util.h",
++    "helium_noise/gpu_id.h",
+     "helium_noise/noise_token.h",
+     "helium_noise/noise_token_mojom_traits.h",
+     "history/session_history_constants.h",
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.h
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.h
+@@ -20,6 +20,9 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_NAVIGATOR_BASE_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_EXECUTION_CONTEXT_NAVIGATOR_BASE_H_
+ 
++#include <optional>
++#include <utility>
++
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/execution_context/execution_context_lifecycle_observer.h"
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
+@@ -59,6 +62,10 @@ class CORE_EXPORT NavigatorBase : public
+  protected:
+   ExecutionContext* GetUAExecutionContext() const override;
+   UserAgentMetadata GetUserAgentMetadata() const override;
++
++ private:
++  // The last core count and what it was noised to.
++  mutable std::optional<std::pair<unsigned, unsigned>> noised_core_count_;
+ };
+ 
+ }  // namespace blink
