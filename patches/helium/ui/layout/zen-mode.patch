@@ -25,11 +25,12 @@
  #include "ui/gfx/animation/animation_runner.h"
  #include "ui/gfx/canvas.h"
  #include "ui/gfx/color_utils.h"
-@@ -443,6 +447,14 @@ namespace {
+@@ -443,6 +447,15 @@ namespace {
  // The visible height of the shadow above the tabs. Clicks in this area are
  // treated as clicks to the frame, rather than clicks to the tab.
  const int kTabShadowSize = 2;
 +constexpr int kZenModeRevealTriggerThickness = 6;
++constexpr int kZenModeDragRevealTriggerThickness = 16;
 +constexpr int kZenModeChromeHoverLeeway = 8;
 +constexpr base::TimeDelta kZenModeRevealAnimationDuration =
 +    base::Milliseconds(200);
@@ -40,7 +41,7 @@
  
  #if BUILDFLAG(IS_CHROMEOS)
  // UMA histograms that record animation smoothness for tab loading animation.
-@@ -693,7 +705,8 @@ class BrowserView::ExclusiveAccessContex
+@@ -693,7 +706,8 @@ class BrowserView::ExclusiveAccessContex
  
    void UpdateUIForTabFullscreen() override {
  #if BUILDFLAG(IS_MAC)
@@ -50,7 +51,7 @@
      browser_view_->multi_contents_view_->OnFullscreenStateChanged();
  #endif
      browser_view_->GetFrameView()->UpdateFullscreenTopUI();
-@@ -993,9 +1006,12 @@ void BrowserView::StopTabCycling() {
+@@ -993,9 +1007,12 @@ void BrowserView::StopTabCycling() {
  
  BrowserView::BrowserView(BrowserWindowInterface* browser)
      : views::ClientView(nullptr, nullptr),
@@ -64,7 +65,7 @@
    if (auto* manager = InitialWebUIWindowMetricsManager::From(browser_.get())) {
      manager->OnBrowserWindowCreated();
    }
-@@ -1035,6 +1051,20 @@ BrowserView::BrowserView(BrowserWindowIn
+@@ -1035,6 +1052,20 @@ BrowserView::BrowserView(BrowserWindowIn
    }
  
    SetProperty(views::kElementIdentifierKey, kBrowserViewElementId);
@@ -85,7 +86,7 @@
  
    browser_->GetTabStripModel()->AddObserver(this);
  
-@@ -1140,6 +1170,14 @@ BrowserView::BrowserView(BrowserWindowIn
+@@ -1140,6 +1171,14 @@ BrowserView::BrowserView(BrowserWindowIn
        prefs::kFullscreenAllowed,
        base::BindRepeating(&BrowserView::UpdateFullscreenAllowedFromPolicy,
                            base::Unretained(this), CanFullscreen()));
@@ -100,7 +101,7 @@
    UpdateFullscreenAllowedFromPolicy(CanFullscreen());
  
    WebUIContentsPreloadManager::GetInstance()->WarmupForBrowser(browser_.get());
-@@ -1229,6 +1267,8 @@ BrowserView::~BrowserView() {
+@@ -1229,6 +1268,8 @@ BrowserView::~BrowserView() {
    // Stop the animation timer explicitly here to avoid running it in a nested
    // message loop, which may run by Browser destructor.
    loading_animation_timer_.Stop();
@@ -109,7 +110,7 @@
  
    // Reset autofill bubble handler to make sure it does not out-live toolbar,
    // since it is responsible for showing autofill related bubbles from toolbar's
-@@ -1482,6 +1522,13 @@ bool BrowserView::GetTabStripVisible() c
+@@ -1482,6 +1523,13 @@ bool BrowserView::GetTabStripVisible() c
      return false;
    }
  
@@ -123,7 +124,7 @@
    // In non-fullscreen the tabstrip should always be visible.
    auto* const immersive_mode_controller =
        ImmersiveModeController::From(browser());
-@@ -1702,6 +1749,56 @@ float BrowserView::GetTopControlsSlideBe
+@@ -1702,6 +1750,56 @@ float BrowserView::GetTopControlsSlideBe
    return 1.f;
  }
  
@@ -180,7 +181,7 @@
  views::Widget* BrowserView::GetWidgetForAnchoring() {
  #if BUILDFLAG(IS_MAC)
    if (WindowFeatureController::From(browser())->UsesImmersiveFullscreenMode()) {
-@@ -1738,6 +1835,7 @@ void BrowserView::OnVerticalTabStripMode
+@@ -1738,6 +1836,7 @@ void BrowserView::OnVerticalTabStripMode
    const bool should_be_vertical = controller->ShouldDisplayVerticalTabs();
    if (vertical_initialized == should_be_vertical) {
      // Mode is unchanged; just re-layout so alignment-dependent views update.
@@ -188,7 +189,7 @@
      vertical_tab_strip_region_view_->InvalidateLayout();
      InvalidateLayout();
      return;
-@@ -1750,6 +1848,7 @@ void BrowserView::OnVerticalTabStripMode
+@@ -1750,6 +1849,7 @@ void BrowserView::OnVerticalTabStripMode
      vertical_tab_strip_region_view_->ResetTabStrip();
      horizontal_tab_strip_region_view_->InitializeTabStrip();
    }
@@ -196,7 +197,7 @@
  
    GetFrameView()->OnTabStripStateChanged();
  
-@@ -1779,10 +1878,464 @@ void BrowserView::OnToolbarTabStripState
+@@ -1779,10 +1879,536 @@ void BrowserView::OnToolbarTabStripState
      toolbar_->UpdateToolbarLayout();
    }
  
@@ -217,7 +218,7 @@
 +    // Unpinning hides the sidebar right away unless the cursor is over it.
 +    gfx::Point cursor;
 +    if (!GetCursorLocationInBrowserView(&cursor) ||
-+        (!IsPointInZenSideTrigger(cursor) &&
++        (!IsPointInZenSideTrigger(cursor, kZenModeRevealTriggerThickness) &&
 +         !IsPointInZenSideChromeBounds(cursor))) {
 +      zen_side_chrome_animation_.Reset(0);
 +    }
@@ -403,19 +404,29 @@
 +    return;
 +  }
 +
-+  const std::optional<gfx::Point> previous_cursor = zen_last_cursor_;
-+  zen_last_cursor_ = cursor;
++  UpdateZenModeRevealForPoint(cursor, kZenModeRevealTriggerThickness);
++}
 +
-+  const bool in_top_trigger = IsPointInZenTopTrigger(cursor);
-+  const bool in_top_chrome = IsPointInZenTopChromeBounds(cursor);
++void BrowserView::UpdateZenModeRevealForPoint(const gfx::Point& point,
++                                              int trigger_thickness) {
++  if (!zen_mode_enabled_) {
++    return;
++  }
++
++  const std::optional<gfx::Point> previous_cursor = zen_last_cursor_;
++  zen_last_cursor_ = point;
++
++  const bool in_top_trigger = IsPointInZenTopTrigger(point, trigger_thickness);
++  const bool in_top_chrome = IsPointInZenTopChromeBounds(point);
 +  const bool reveal_top = in_top_trigger || in_top_chrome;
 +
 +  // Top bar takes precedence: don't reveal side chrome when the cursor
 +  // is in the top trigger zone or over the revealed top chrome.
-+  const bool in_side_trigger = IsPointInZenSideTrigger(cursor);
-+  const bool in_side_chrome = IsPointInZenSideChromeBounds(cursor);
++  const bool in_side_trigger =
++      IsPointInZenSideTrigger(point, trigger_thickness);
++  const bool in_side_chrome = IsPointInZenSideChromeBounds(point);
 +  const bool moving_out_through_side_gap =
-+      previous_cursor && IsLeavingZenSideGap(*previous_cursor, cursor);
++      previous_cursor && IsLeavingZenSideGap(*previous_cursor, point);
 +  const bool reveal_side =
 +      !reveal_top && !moving_out_through_side_gap &&
 +      (in_side_trigger || in_side_chrome);
@@ -429,6 +440,55 @@
 +
 +  zen_cursor_exit_timer_.Stop();
 +  UpdateZenModeReveal(reveal_top, reveal_side);
++}
++
++void BrowserView::UpdateZenModeRevealForDrag(const gfx::Point& point) {
++  // The window edges don't get drag events, so drags use a wider trigger.
++  UpdateZenModeRevealForPoint(point, kZenModeDragRevealTriggerThickness);
++}
++
++void BrowserView::OnZenModeDragExited() {
++  if (!zen_mode_enabled_ || !zen_last_cursor_) {
++    return;
++  }
++
++  // Moving onto another drop target in the window exits too, so only let the
++  // chrome go if the drag was last seen at the side edge, on its way out. The
++  // top chrome has drop targets of its own that the drag may have moved onto.
++  const gfx::Point& last = *zen_last_cursor_;
++  if (!IsPointInZenSideTrigger(last, kZenModeDragRevealTriggerThickness) ||
++      IsPointInZenTopTrigger(last, kZenModeDragRevealTriggerThickness) ||
++      IsPointInZenTopChromeBounds(last)) {
++    return;
++  }
++
++  zen_last_cursor_.reset();
++  StartZenCollapseTimer(kZenModeCursorExitGracePeriod);
++}
++
++void BrowserView::OnZenModeTabDragLeft() {
++  if (!zen_mode_enabled_) {
++    return;
++  }
++
++  zen_last_cursor_.reset();
++  StartZenCollapseTimer(kZenModeCursorExitGracePeriod);
++}
++
++void BrowserView::OnZenModeTabDragStateChanged() {
++  // Another window may now cover this one where the tab was dropped.
++  if (IsActive() || display::Screen::Get()->IsWindowUnderCursor(
++                        GetWidget()->GetNativeWindow())) {
++    UpdateZenModeRevealFromCursor();
++  } else {
++    OnZenModeTabDragLeft();
++  }
++}
++
++bool BrowserView::IsZenModeSidebarFloatingOnSide(bool right_aligned) const {
++  return zen_mode_enabled_ && !IsZenModeSideChromePinned() &&
++         ShouldDrawVerticalTabStrip() &&
++         IsVerticalTabStripRightAligned() == right_aligned;
 +}
 +
 +void BrowserView::UpdateZenModeReveal(bool reveal_top, bool reveal_side) {
@@ -448,6 +508,17 @@
 +  // Pinned top chrome stays visible regardless of cursor position.
 +  if (IsZenModeTopChromePinned()) {
 +    reveal_top = true;
++  }
++
++  // Keep the tabs visible while they're being dragged, so that they can be
++  // dropped back into the tab strip.
++  if (browser_widget_ &&
++      browser_widget_->tab_drag_kind() != TabDragKind::kNone) {
++    if (ShouldDrawVerticalTabStrip()) {
++      reveal_side = true;
++    } else {
++      reveal_top = true;
++    }
 +  }
 +
 +  // Keep the top chrome visible while the omnibox is focused.
@@ -527,20 +598,22 @@
 +  }
 +}
 +
-+bool BrowserView::IsPointInZenTopTrigger(const gfx::Point& point) const {
-+  return point.y() >= 0 && point.y() < kZenModeRevealTriggerThickness;
++bool BrowserView::IsPointInZenTopTrigger(const gfx::Point& point,
++                                         int thickness) const {
++  return point.y() >= 0 && point.y() < thickness;
 +}
 +
-+bool BrowserView::IsPointInZenSideTrigger(const gfx::Point& point) const {
++bool BrowserView::IsPointInZenSideTrigger(const gfx::Point& point,
++                                          int thickness) const {
 +  if (!ShouldDrawVerticalTabStrip()) {
 +    return false;
 +  }
 +  auto* controller = tabs::VerticalTabStripStateController::From(browser_);
 +  const bool right_aligned = controller && controller->IsTabStripRightAligned();
 +  if (right_aligned) {
-+    return point.x() >= width() - kZenModeRevealTriggerThickness;
++    return point.x() >= width() - thickness;
 +  }
-+  return point.x() < kZenModeRevealTriggerThickness;
++  return point.x() < thickness;
 +}
 +
 +namespace {
@@ -661,7 +734,7 @@
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserView, BrowserWindow implementation:
  
-@@ -2531,6 +3084,8 @@ void BrowserView::FullscreenStateChanged
+@@ -2531,6 +3157,8 @@ void BrowserView::FullscreenStateChanged
                      !GetFocusManager()->GetFocusedView());
      }
    }
@@ -670,7 +743,7 @@
  }
  
  ToolbarButtonProvider* BrowserView::toolbar_button_provider() {
-@@ -2574,6 +3129,13 @@ void BrowserView::SetFocusToLocationBar(
+@@ -2574,6 +3202,13 @@ void BrowserView::SetFocusToLocationBar(
      return;
    }
  
@@ -684,7 +757,19 @@
    LocationBar* location_bar = GetLocationBar();
    location_bar->FocusLocation(is_user_initiated,
                                /*clear_focus_if_failed=*/true);
-@@ -3277,7 +3839,7 @@ bool BrowserView::IsToolbarVisible() con
+@@ -2698,6 +3333,11 @@ void BrowserView::TabDraggingStatusChang
+ 
+ TabDragTarget* BrowserView::GetTabDragTarget(
+     const gfx::Point& point_in_screen) {
++  // Tabs dragged from other windows reveal the tab strip like the cursor does.
++  gfx::Point point_in_view(point_in_screen);
++  views::View::ConvertPointFromScreen(this, &point_in_view);
++  UpdateZenModeRevealForDrag(point_in_view);
++
+   if (ShouldDrawVerticalTabStrip()) {
+     if (vertical_tab_strip_region_view_) {
+       if (auto* target = vertical_tab_strip_region_view_->GetTabDragTarget(
+@@ -3277,7 +3917,7 @@ bool BrowserView::IsToolbarVisible() con
    // kShowFullscreenToolbar is not set.
    if (!WindowFeatureController::From(browser())
             ->UsesImmersiveFullscreenMode()) {
@@ -693,7 +778,7 @@
          !fullscreen_utils::IsAlwaysShowToolbarEnabled(browser())) {
        return false;
      }
-@@ -3295,7 +3857,7 @@ bool BrowserView::IsToolbarVisible() con
+@@ -3295,7 +3935,7 @@ bool BrowserView::IsToolbarVisible() con
  }
  
  bool BrowserView::IsToolbarShowing() const {
@@ -702,7 +787,38 @@
  }
  
  bool BrowserView::IsLocationBarVisible() const {
-@@ -4423,6 +4985,11 @@ void BrowserView::OnWidgetActivationChan
+@@ -3513,6 +4153,21 @@ content::KeyboardEventProcessingResult B
+ 
+ void BrowserView::PreHandleDragUpdate(const content::DropData& drop_data,
+                                       const gfx::PointF& point) {
++  // In a split, `point` may be from either pane, so it's only trusted along
++  // the top edge that side by side panes share. The top chrome takes
++  // precedence there, so a misplaced x can't reveal the sidebar.
++  const gfx::Point point_in_view = views::View::ConvertPointToTarget(
++      GetActiveContentsWebView(), this, gfx::ToRoundedPoint(point));
++  if (!multi_contents_view_->IsInSplitView() ||
++      (multi_contents_view_->GetSplitLayout() ==
++           split_tabs::SplitTabLayout::kSideBySide &&
++       IsPointInZenTopTrigger(point_in_view,
++                              kZenModeDragRevealTriggerThickness))) {
++    UpdateZenModeRevealForDrag(point_in_view);
++  } else if (zen_mode_enabled_) {
++    StartZenCollapseTimer(kZenModeHoverExitGracePeriod);
++  }
++
+   if (multi_contents_view_->IsDragAndDropEnabled()) {
+     // Read the split state from the active tab because when BrowserView is in
+     // full screen it may not be rendering a split, even though the active tab
+@@ -3529,6 +4184,8 @@ void BrowserView::PreHandleDragUpdate(co
+ }
+ 
+ void BrowserView::PreHandleDragExit() {
++  OnZenModeDragExited();
++
+   if (multi_contents_view_->IsDragAndDropEnabled()) {
+     multi_contents_view_->drop_target_controller().OnWebContentsDragExit();
+   }
+@@ -4423,6 +5080,11 @@ void BrowserView::OnWidgetActivationChan
      }
    }
  
@@ -714,7 +830,7 @@
    ExtensionKeybindingRegistryViews::From(browser_)->OnHostActivationChanged(
        active);
  
-@@ -5344,6 +5911,8 @@ void BrowserView::AddedToWidget() {
+@@ -5344,6 +6006,8 @@ void BrowserView::AddedToWidget() {
              base::BindRepeating(&BrowserView::OnToolbarTabStripStateChanged,
                                  base::Unretained(this)));
      OnToolbarTabStripStateChanged(helium_layout_controller);
@@ -723,17 +839,22 @@
    }
  
    UpdateTabSearchBubbleHost();
-@@ -5431,6 +6000,9 @@ void BrowserView::AddedToWidget() {
+@@ -5431,6 +6095,14 @@ void BrowserView::AddedToWidget() {
    // once per browser instance.
    auto* toolbar_button_provider = ToolbarButtonProvider::From(browser_);
    CHECK(toolbar_button_provider);
 +  if (auto* app_menu_control = toolbar_button_provider->GetAppMenuControl()) {
 +    app_menu_control_observation_.Observe(app_menu_control);
 +  }
++
++  zen_tab_dragging_subscription_ =
++      browser_widget_->RegisterTabDraggingStatusChanged(base::IgnoreArgs<bool>(
++          base::BindRepeating(&BrowserView::OnZenModeTabDragStateChanged,
++                              base::Unretained(this))));
  
    // `AutofillBubbleHandlerImpl` depends on the ToolbarButtonProvider so it must
    // be constructed following the check above.
-@@ -5466,6 +6038,7 @@ void BrowserView::AddedToWidget() {
+@@ -5466,6 +6138,7 @@ void BrowserView::AddedToWidget() {
            tabs::VerticalTabStripStateController::From(browser_)) {
      if (vertical_tab_strip_state_controller->ShouldDisplayVerticalTabs()) {
        vertical_tab_strip_region_view_->InitializeTabStrip();
@@ -741,16 +862,17 @@
      } else {
        horizontal_tab_strip_region_view_->InitializeTabStrip();
      }
-@@ -5485,6 +6058,8 @@ void BrowserView::AddedToWidget() {
+@@ -5485,6 +6158,9 @@ void BrowserView::AddedToWidget() {
  }
  
  void BrowserView::RemovedFromWidget() {
 +  zen_mode_event_monitor_.reset();
 +  app_menu_control_observation_.Reset();
++  zen_tab_dragging_subscription_ = {};
    CHECK(GetFocusManager());
  #if BUILDFLAG(IS_WIN)
    pip_exclusion_observer_.reset();
-@@ -5517,6 +6092,14 @@ void BrowserView::OnThemeChanged() {
+@@ -5517,6 +6193,14 @@ void BrowserView::OnThemeChanged() {
    }
  
    FrameColorsChanged();
@@ -765,7 +887,7 @@
  }
  
  bool BrowserView::GetDropFormats(
-@@ -5784,6 +6367,9 @@ void BrowserView::UpdateFastResizeForCon
+@@ -5784,6 +6468,9 @@ void BrowserView::UpdateFastResizeForCon
  }
  
  int BrowserView::GetClientAreaTop() {
@@ -775,7 +897,7 @@
    views::View* top_view = toolbar_;
  
    // Get the top of the top view in browser view coordinates.
-@@ -6420,6 +7006,56 @@ void BrowserView::OnWillChangeFocus(View
+@@ -6420,6 +7107,56 @@ void BrowserView::OnWillChangeFocus(View
  }
  void BrowserView::OnDidChangeFocus(View* focused_before, View* focused_now) {
    UpdateAccessibleNameForRootView();
@@ -888,7 +1010,7 @@
    // The name of a key to store on the window handle so that other code can
    // locate this object using just the handle.
    static constexpr char kBrowserViewKey[] = "__BROWSER_VIEW__";
-@@ -431,6 +444,17 @@ class BrowserView : public BrowserWindow
+@@ -431,6 +444,30 @@ class BrowserView : public BrowserWindow
    // Returns the current shown ratio of the top browser controls.
    float GetTopControlsSlideBehaviorShownRatio() const;
  
@@ -903,10 +1025,23 @@
 +  void ToggleZenModeSideChrome();
 +  void ToggleZenModeTopChrome();
 +
++  // Reveals or hides zen mode chrome for a drag at `point`, in this view's
++  // coordinates, and lets it hide once the drag leaves the window.
++  void UpdateZenModeRevealForDrag(const gfx::Point& point);
++  void OnZenModeDragExited();
++
++  // Lets the zen mode chrome go when a tab drag moves on to another window, and
++  // follows the cursor when a drag starts or ends with this window on top.
++  void OnZenModeTabDragLeft();
++  void OnZenModeTabDragStateChanged();
++
++  // Whether the unpinned zen mode sidebar floats on the given side.
++  bool IsZenModeSidebarFloatingOnSide(bool right_aligned) const;
++
    // Returns the widget for anchoring bubbles and dialogs.
    // This returns BrowserWidget except on fullscreen macOS where the toolbar is
    // hosted in an OverlayWidget.
-@@ -787,6 +811,17 @@ class BrowserView : public BrowserWindow
+@@ -787,6 +824,17 @@ class BrowserView : public BrowserWindow
        BookmarkBar::AnimateChangeType change_type) override;
    void OnFocusBookmarksToolbar() override;
  
@@ -924,7 +1059,7 @@
    // Testing interface:
    BrowserViewLayout* GetBrowserViewLayoutForTesting() {
      return GetBrowserViewLayout();
-@@ -930,6 +965,27 @@ class BrowserView : public BrowserWindow
+@@ -930,6 +978,29 @@ class BrowserView : public BrowserWindow
  
    void OnToolbarTabStripStateChanged(HeliumLayoutStateController* controller);
  
@@ -939,11 +1074,13 @@
 +  bool IsLeavingZenSideGap(const gfx::Point& previous_point,
 +                           const gfx::Point& point) const;
 +  void UpdateZenModeRevealFromCursor();
++  void UpdateZenModeRevealForPoint(const gfx::Point& point,
++                                   int trigger_thickness);
 +  void UpdateZenModeReveal(bool reveal_top, bool reveal_side);
 +  void RevealZenModeTopChromeImmediately();
 +  bool IsZenModeEnabled() const;
-+  bool IsPointInZenTopTrigger(const gfx::Point& point) const;
-+  bool IsPointInZenSideTrigger(const gfx::Point& point) const;
++  bool IsPointInZenTopTrigger(const gfx::Point& point, int thickness) const;
++  bool IsPointInZenSideTrigger(const gfx::Point& point, int thickness) const;
 +  bool IsPointInZenTopChromeBounds(const gfx::Point& point) const;
 +  bool IsPointInZenSideChromeBounds(const gfx::Point& point) const;
 +  bool HasOpenBubbleFromTopContainer() const;
@@ -952,17 +1089,18 @@
    // Callback for the loading animation(s) associated with this view.
    void LoadingAnimationTimerCallback();
    void LoadingAnimationCallback(base::TimeTicks timestamp);
-@@ -1388,6 +1444,9 @@ class BrowserView : public BrowserWindow
+@@ -1388,6 +1459,10 @@ class BrowserView : public BrowserWindow
    base::ScopedObservation<GlobalErrorService, GlobalErrorObserver>
        global_error_observation_{this};
  
 +  base::ScopedObservation<AppMenuControl, AppMenuButtonObserver>
 +      app_menu_control_observation_{this};
++  base::CallbackListSubscription zen_tab_dragging_subscription_;
 +
    bool interactive_resize_in_progress_ = false;
  
    // The last bounds we notified about in TryNotifyWindowBoundsChanged().
-@@ -1448,6 +1507,16 @@ class BrowserView : public BrowserWindow
+@@ -1448,6 +1523,16 @@ class BrowserView : public BrowserWindow
  
    std::unique_ptr<TabCyclingEventHandler> tab_cycling_event_handler_;
  
@@ -2484,7 +2622,15 @@
      "//chrome/browser/ui/views/autofill:autofill_bubble_handler_impl",
      "//chrome/browser/ui/views/bookmarks",
      "//chrome/browser/ui/views/download",
-@@ -3062,6 +3064,7 @@ source_set("browser_view_tabbed_layout_i
+@@ -1458,6 +1460,7 @@ source_set("multi_contents_view_drop_tar
+     "//ui/views",
+   ]
+   deps = [
++    ":browser_view_header",
+     "//base:i18n",
+     "//chrome/browser/ui:ui_features",
+     "//chrome/browser/ui/tabs",
+@@ -3062,6 +3065,7 @@ source_set("browser_view_tabbed_layout_i
      "//chrome/browser/ui/tabs:tab_strip",
      "//chrome/browser/ui/views/animations",
      "//chrome/browser/ui/views/bookmarks",
@@ -2504,3 +2650,200 @@
      }
      OnAnimationEnded(params);
    }
+--- a/chrome/browser/ui/views/frame/browser_root_view.cc
++++ b/chrome/browser/ui/views/frame/browser_root_view.cc
+@@ -214,7 +214,7 @@ bool BrowserRootView::GetDropFormats(
+     int* formats,
+     std::set<ui::ClipboardFormatType>* format_types) {
+   if (browser_view_->tab_strip_view()->GetVisible() ||
+-      toolbar()->GetVisible()) {
++      toolbar()->GetVisible() || browser_view_->IsZenModeEnabledForLayout()) {
+     *formats = ui::OSExchangeData::URL | ui::OSExchangeData::STRING;
+     return true;
+   }
+@@ -232,7 +232,7 @@ bool BrowserRootView::CanDrop(const ui::
+   }
+ 
+   if (!browser_view_->tab_strip_view()->GetVisible() &&
+-      !toolbar()->GetVisible()) {
++      !toolbar()->GetVisible() && !browser_view_->IsZenModeEnabledForLayout()) {
+     return false;
+   }
+ 
+@@ -292,6 +292,9 @@ void BrowserRootView::OnDragEntered(cons
+ }
+ 
+ int BrowserRootView::OnDragUpdated(const ui::DropTargetEvent& event) {
++  browser_view_->UpdateZenModeRevealForDrag(
++      ConvertPointToTarget(this, browser_view_, event.location()));
++
+   if (!drop_info_) {
+     OnDragEntered(event);
+   }
+@@ -314,12 +317,20 @@ int BrowserRootView::OnDragUpdated(const
+                              : ui::DragDropTypes::DRAG_NONE;
+   }
+ 
+-  OnDragExited();
++  // The drag is still over the window, so keep its filtered urls and don't let
++  // the zen mode chrome go.
++  if (drop_info_->target) {
++    drop_info_->target->HandleDragExited();
++    drop_info_->target = nullptr;
++  }
++
++  drop_info_->index.reset();
+   return ui::DragDropTypes::DRAG_NONE;
+ }
+ 
+ void BrowserRootView::OnDragExited() {
+   drop_info_.reset();
++  browser_view_->OnZenModeDragExited();
+ }
+ 
+ views::View::DropCallback BrowserRootView::GetDropCallback(
+--- a/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.cc
+@@ -15,6 +15,7 @@
+ #include "base/time/time.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/ui_features.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ #include "chrome/common/pref_names.h"
+@@ -24,6 +25,7 @@
+ #include "ui/base/dragdrop/os_exchange_data.h"
+ #include "ui/compositor/layer_tree_owner.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
+ 
+ namespace {
+ static constexpr base::TimeDelta kShowDropTargetForLinkAfterHideLookbackWindow =
+@@ -31,6 +33,18 @@ static constexpr base::TimeDelta kShowDr
+ static constexpr base::TimeDelta kHideDropTargetDelay = base::Milliseconds(100);
+ static constexpr base::TimeDelta kShowNudgeDelay = base::Milliseconds(1000);
+ 
++bool IsZenModeSidebarFloatingOnSide(views::View& view, bool right_aligned) {
++  views::Widget* widget = view.GetWidget();
++  if (!widget) {
++    return false;
++  }
++
++  BrowserView* browser_view =
++      BrowserView::GetBrowserViewForNativeWindow(widget->GetNativeWindow());
++  return browser_view &&
++         browser_view->IsZenModeSidebarFloatingOnSide(right_aligned);
++}
++
+ // Returns a value between `min_value` and `max_value`, scaled linearly
+ // according to `current_size`.
+ int GetValueScaledToSize(int current_size, int min_value, int max_value) {
+@@ -367,6 +381,16 @@ void MultiContentsViewDropTargetControll
+     ResetDropTargetTimers();
+     HideDropTarget();
+     return;
++  }
++
++  // Drags towards the floating zen mode sidebar reveal it instead.
++  if (drop_side != MultiContentsDropTargetView::DropSide::BOTTOM &&
++      IsZenModeSidebarFloatingOnSide(
++          *drop_target_parent_view_,
++          drop_side == MultiContentsDropTargetView::DropSide::END)) {
++    ResetDropTargetTimers();
++    HideDropTarget();
++    return;
+   }
+ 
+   // If we are showing the drop target on the wrong side, hide the drop target.
+--- a/content/browser/web_contents/web_contents_view_aura.cc
++++ b/content/browser/web_contents/web_contents_view_aura.cc
+@@ -1638,7 +1638,8 @@ void WebContentsViewAura::DragUpdatedCal
+   }
+ 
+   if (transformed_pt.has_value()) {
+-    web_contents_->PreHandleDragUpdate(*drop_data, transformed_pt.value());
++    web_contents_->PreHandleDragUpdate(*drop_data,
++                                       drop_metadata.localized_location);
+   }
+ 
+   RenderWidgetHostImpl* target_rwh =
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc
+@@ -420,6 +420,10 @@ TabDragController::~TabDragController()
+     g_tab_drag_controller = nullptr;
+   }
+ 
++  if (zen_mode_hover_target_) {
++    zen_mode_hover_target_->OnZenModeTabDragStateChanged();
++  }
++
+   widget_observation_.Reset();
+ 
+   if (current_state_ == DragState::kDraggingWindow) {
+@@ -1443,9 +1447,12 @@ TabDragController::GetDragTargetForPoint
+     return std::tuple(Liveness::kDeleted, nullptr, nullptr);
+   }
+ 
+-  if (local_window && CanAttachTo(local_window)) {
+-    BrowserView* browser_view =
+-        BrowserView::GetBrowserViewForNativeWindow(local_window);
++  BrowserView* const browser_view =
++      local_window && CanAttachTo(local_window)
++          ? BrowserView::GetBrowserViewForNativeWindow(local_window)
++          : nullptr;
++  SetZenModeHoverTarget(browser_view);
++  if (browser_view) {
+     TabDragContext* destination_tab_strip =
+         browser_view->tab_strip_view()->GetDragContext();
+     if (destination_tab_strip) {
+@@ -1467,6 +1474,19 @@ TabDragController::GetDragTargetForPoint
+                     nullptr);
+ }
+ 
++void TabDragController::SetZenModeHoverTarget(BrowserView* browser_view) {
++  if (zen_mode_hover_target_.get() == browser_view) {
++    return;
++  }
++
++  if (zen_mode_hover_target_) {
++    zen_mode_hover_target_->OnZenModeTabDragLeft();
++  }
++
++  zen_mode_hover_target_ = browser_view ? browser_view->GetAsWeakPtr()
++                                        : base::WeakPtr<BrowserView>();
++}
++
+ bool TabDragController::DoesTabStripContain(
+     TabDragContext* context,
+     const gfx::Point& point_in_screen) const {
+--- a/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
++++ b/chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h
+@@ -57,6 +57,7 @@ class ViewTracker;
+ namespace tabs {
+ class TabModel;
+ }
++class BrowserView;
+ class BrowserWindowInterface;
+ class EventTracker;
+ class TabDragControllerTest;
+@@ -392,6 +393,9 @@ class TabDragController : public views::
+   [[nodiscard]] std::tuple<Liveness, TabDragContext*, TabDragTarget*>
+   GetDragTargetForPoint(gfx::Point point_in_screen);
+ 
++  // Lets the window under the drag know when the drag moves on to another.
++  void SetZenModeHoverTarget(BrowserView* browser_view);
++
+   // Returns true if `context` contains the specified point in screen
+   // coordinates.
+   bool DoesTabStripContain(TabDragContext* context,
+@@ -748,6 +752,9 @@ class TabDragController : public views::
+   raw_ptr<TabDragTarget> current_drag_target_;
+   base::CallbackListSubscription drag_target_destroyed_subscription_;
+ 
++  // The window under the drag, which may have revealed its zen mode chrome.
++  base::WeakPtr<BrowserView> zen_mode_hover_target_;
++
+   std::unique_ptr<ui::PresentationTimeRecorder> presentation_time_recorder_;
+ 
+   base::WeakPtrFactory<TabDragController> weak_factory_{this};
