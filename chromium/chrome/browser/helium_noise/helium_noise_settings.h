@@ -5,6 +5,8 @@
 #ifndef CHROME_BROWSER_HELIUM_NOISE_HELIUM_NOISE_SETTINGS_H_
 #define CHROME_BROWSER_HELIUM_NOISE_HELIUM_NOISE_SETTINGS_H_
 
+#include "third_party/blink/public/common/helium_noise/noise_token.h"
+
 class GURL;
 
 namespace content {
@@ -24,8 +26,9 @@ HeliumNoiseState GetHeliumNoiseState(
     content::BrowserContext* browser_context,
     const GURL& url);
 
-bool IsHeliumNoiseEnabled(content::BrowserContext* browser_context,
-                          const GURL& url);
+blink::HeliumNoiseLevel GetHeliumNoiseLevel(
+    content::BrowserContext* browser_context,
+    const GURL& url);
 
 bool CanSetHeliumNoiseForOrigin(const GURL& url);
 

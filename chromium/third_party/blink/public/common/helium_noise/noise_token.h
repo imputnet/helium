@@ -24,6 +24,16 @@ enum class HeliumNoiseFeature {
   kCanvas,
   kAudio,
   kHardware,
+  // Only handed out at the strict level.
+  kStrict,
+};
+
+enum class HeliumNoiseLevel {
+  kOff,
+  // Keeps the browser looking like a common machine.
+  kStandard,
+  // Hides what it can, which sites can notice.
+  kStrict,
 };
 
 // A wrapper class for a uint64_t noise token.

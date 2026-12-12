@@ -45,6 +45,7 @@ constexpr const char kHeliumNoiseCpuCoresCommandLine[] =
     "helium-noise-hw-concurrency";
 constexpr const char kHeliumNoiseGpuModelCommandLine[] =
     "helium-noise-gpu-model";
+constexpr const char kHeliumNoiseStrictCommandLine[] = "helium-noise-strict";
 
 constexpr const char kDisableEchCommandLine[] = "disable-ech";
 constexpr const char kHeliumSplitClientHelloCommandLine[] =

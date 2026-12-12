@@ -15,6 +15,7 @@
 #include <string_view>
 
 #include "base/containers/span.h"
+#include "base/feature_list.h"
 #include "base/numerics/byte_conversions.h"
 #include "base/rand_util.h"
 #include "base/unguessable_token.h"
@@ -23,6 +24,7 @@
 #include "content/public/common/content_client.h"
 #include "crypto/hash.h"
 #include "net/base/schemeful_site.h"
+#include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -56,6 +58,21 @@ blink::HeliumNoiseToken DeriveTokenFromSite(blink::HeliumNoiseToken token,
   token_hash *= kFnvPrime;
 
   return blink::HeliumNoiseToken(token_hash);
+}
+
+// The level set by the embedder, or the strict one where its flag forces it.
+blink::HeliumNoiseLevel LevelFor(BrowserContext* context, const GURL& url) {
+  if (!base::FeatureList::IsEnabled(blink::features::kHeliumNoise)) {
+    return blink::HeliumNoiseLevel::kOff;
+  }
+
+  const blink::HeliumNoiseLevel level =
+      GetContentClient()->browser()->HeliumNoiseLevel(context, url);
+  if (level != blink::HeliumNoiseLevel::kOff &&
+      base::FeatureList::IsEnabled(blink::features::kHeliumNoiseStrict)) {
+    return blink::HeliumNoiseLevel::kStrict;
+  }
+  return level;
 }
 }  // namespace
 
@@ -92,6 +109,8 @@ const blink::HeliumNoiseTokenMap& HeliumNoiseTokenData::GetSessionTokens(
         blink::HeliumNoiseToken(base::RandUint64());
     it->second[blink::HeliumNoiseFeature::kHardware] =
         blink::HeliumNoiseToken(base::RandUint64());
+    it->second[blink::HeliumNoiseFeature::kStrict] =
+        blink::HeliumNoiseToken(base::RandUint64());
   }
 
   return it->second;
@@ -101,7 +120,12 @@ const blink::HeliumNoiseTokenMap& HeliumNoiseTokenData::GetSessionTokens(
 blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokens(
     BrowserContext* context,
     const StoragePartitionConfig& storage_partition_config,
-    const net::SchemefulSite& top_level_site) {
+    const net::SchemefulSite& top_level_site,
+    blink::HeliumNoiseLevel level) {
+  if (level == blink::HeliumNoiseLevel::kOff) {
+    return blink::HeliumNoiseTokenMap();
+  }
+
   HeliumNoiseTokenData* data = GetBrowserTokens(context);
 
   std::string site = !top_level_site.opaque()
@@ -111,6 +135,10 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokens(
   blink::HeliumNoiseTokenMap result;
   for (const auto& [feature, session_token] :
        data->GetSessionTokens(storage_partition_config)) {
+    if (feature == blink::HeliumNoiseFeature::kStrict &&
+        level != blink::HeliumNoiseLevel::kStrict) {
+      continue;
+    }
     result.insert({feature, DeriveTokenFromSite(session_token, site)});
   }
 
@@ -126,13 +154,9 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForMainFrame(
   // back to a random token in GetTokens().
   const url::Origin site_origin =
       url::Origin::Create(origin.GetTupleOrPrecursorTupleIfOpaque().GetURL());
-  if (!GetContentClient()->browser()->HeliumNoiseEnabled(
-          context, site_origin.GetURL())) {
-    return blink::HeliumNoiseTokenMap();
-  }
-
   return GetTokens(context, storage_partition_config,
-                   net::SchemefulSite(site_origin));
+                   net::SchemefulSite(site_origin),
+                   LevelFor(context, site_origin.GetURL()));
 }
 
 // static
@@ -154,13 +178,9 @@ blink::HeliumNoiseTokenMap HeliumNoiseTokenData::GetTokensForWorker(
   const GURL top_level_url = partitioned_key.IsFirstPartyContext()
                                  ? partitioned_key.origin().GetURL()
                                  : partitioned_key.top_level_site().GetURL();
-  if (!GetContentClient()->browser()->HeliumNoiseEnabled(context,
-                                                         top_level_url)) {
-    return blink::HeliumNoiseTokenMap();
-  }
-
   return GetTokens(context, storage_partition_config,
-                   partitioned_key.top_level_site());
+                   partitioned_key.top_level_site(),
+                   LevelFor(context, top_level_url));
 }
 
 // static

@@ -32,6 +32,8 @@ struct BLINK_COMMON_EXPORT
         return blink::mojom::HeliumNoiseFeature::kAudio;
       case blink::HeliumNoiseFeature::kHardware:
         return blink::mojom::HeliumNoiseFeature::kHardware;
+      case blink::HeliumNoiseFeature::kStrict:
+        return blink::mojom::HeliumNoiseFeature::kStrict;
     }
     NOTREACHED();
   }
@@ -45,6 +47,8 @@ struct BLINK_COMMON_EXPORT
         return blink::HeliumNoiseFeature::kAudio;
       case blink::mojom::HeliumNoiseFeature::kHardware:
         return blink::HeliumNoiseFeature::kHardware;
+      case blink::mojom::HeliumNoiseFeature::kStrict:
+        return blink::HeliumNoiseFeature::kStrict;
     }
 
     NOTREACHED();

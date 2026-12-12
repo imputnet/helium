@@ -22,6 +22,7 @@
 #include "third_party/blink/public/common/helium_noise/noise_token.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
 #include "third_party/blink/renderer/core/helium_noise/gpu_models.h"
+#include "third_party/blink/renderer/core/helium_noise/noise_level.h"
 
 namespace blink {
 
@@ -190,6 +191,11 @@ String HeliumGeneralizeGpuModel(ExecutionContext* context,
 std::vector<unsigned> HeliumGpuModelCoreCounts(ExecutionContext* context,
                                                unsigned core_count) {
   constexpr size_t kMaxCounts = 3;
+  constexpr unsigned kStrictCount = 8;
+
+  if (HeliumNoiseStrict(context)) {
+    return {kStrictCount};
+  }
 
   const helium_gpu::Model* model =
       GeneralizesGpuModel(context) ? SystemModel() : nullptr;

@@ -64,10 +64,17 @@ HeliumNoiseState GetHeliumNoiseState(
   return HeliumNoiseState::kEnabled;
 }
 
-bool IsHeliumNoiseEnabled(content::BrowserContext* browser_context,
-                          const GURL& url) {
-  return GetHeliumNoiseState(browser_context, url) ==
-         HeliumNoiseState::kEnabled;
+blink::HeliumNoiseLevel GetHeliumNoiseLevel(
+    content::BrowserContext* browser_context,
+    const GURL& url) {
+  if (GetHeliumNoiseState(browser_context, url) != HeliumNoiseState::kEnabled) {
+    return blink::HeliumNoiseLevel::kOff;
+  }
+  return GetProfile(browser_context)
+                 ->GetPrefs()
+                 ->GetBoolean(prefs::kHeliumNoiseStrict)
+             ? blink::HeliumNoiseLevel::kStrict
+             : blink::HeliumNoiseLevel::kStandard;
 }
 
 bool CanSetHeliumNoiseForOrigin(const GURL& url) {

@@ -42,14 +42,15 @@ class CONTENT_EXPORT HeliumNoiseTokenData
   ~HeliumNoiseTokenData() override;
 
   // Gets a map of BrowserContext-associated & feature-specific noise tokens
-  // derived from `top_level_site`. Deriving from the site rather than the
-  // origin keeps tokens consistent between pages and workers, which only know
-  // the top-level site through their StorageKey. If the site is opaque, a
-  // random value will be used instead.
+  // derived from `top_level_site`, as far as `level` hands them out. Deriving
+  // from the site rather than the origin keeps tokens consistent between pages
+  // and workers, which only know the top-level site through their StorageKey.
+  // If the site is opaque, a random value will be used instead.
   static blink::HeliumNoiseTokenMap GetTokens(
       BrowserContext* context,
       const StoragePartitionConfig& storage_partition_config,
-      const net::SchemefulSite& top_level_site);
+      const net::SchemefulSite& top_level_site,
+      blink::HeliumNoiseLevel level);
 
   // Gets the noise tokens for a main frame document with `origin`. Opaque
   // origins use the site of their precursor origin, so that sandboxed

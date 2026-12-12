@@ -67,6 +67,12 @@
      "Reports the most common GPU model of the same vendor and generation "
      "through WebGL in place of the exact one. Helium flag.",
      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseGpuModel)},
+    {helium::kHeliumNoiseStrictCommandLine, "[Helium Noise] Strict level",
+     "Hides details of the device instead of blending in with common ones, "
+     "as Helium Noise otherwise does. Sites can tell that this is on, and "
+     "some pages get slower. Turns on for every profile what the strict "
+     "protection setting turns on for one. Helium flag.",
+     kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseStrict)},
     {"helium-containers", "Container tabs",
      "Lets tabs be opened in containers, which keep cookies and other site "
      "data separate from each other and from regular tabs. Helium flag.",
