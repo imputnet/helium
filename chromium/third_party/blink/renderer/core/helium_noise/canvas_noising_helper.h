@@ -28,6 +28,10 @@ class CORE_EXPORT CanvasNoisingHelper {
   static cc::PaintRecord WithCoverageNoise(cc::PaintRecord record,
                                            ExecutionContext* execution_context);
 
+  // Whether 2D canvases in |execution_context| draw in software, where the
+  // GPU has no say in the pixels.
+  static bool DrawsInSoftware(ExecutionContext* execution_context);
+
  private:
   CanvasNoisingHelper() = delete;
 };

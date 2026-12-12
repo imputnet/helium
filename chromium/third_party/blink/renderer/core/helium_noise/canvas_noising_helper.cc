@@ -11,6 +11,7 @@
 #include "cc/paint/paint_op_buffer.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/renderer/core/execution_context/execution_context.h"
+#include "third_party/blink/renderer/core/helium_noise/noise_level.h"
 
 namespace blink {
 
@@ -49,6 +50,11 @@ cc::PaintRecord CanvasNoisingHelper::WithCoverageNoise(
     ExecutionContext* execution_context) {
   return WithCoverageNoise(std::move(record),
                            CoverageNoiseSeed(execution_context));
+}
+
+bool CanvasNoisingHelper::DrawsInSoftware(ExecutionContext* execution_context) {
+  return base::FeatureList::IsEnabled(features::kHeliumNoiseCanvas) &&
+         HeliumNoiseStrict(execution_context);
 }
 
 }  // namespace blink
