@@ -57,15 +57,52 @@
    ExecutionContext* GetUAExecutionContext() const override;
 --- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
 +++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
-@@ -82,6 +82,7 @@
+@@ -81,7 +81,9 @@
+ #include "third_party/blink/renderer/core/frame/settings.h"
  #include "third_party/blink/renderer/core/frame/web_feature.h"
  #include "third_party/blink/renderer/core/geometry/dom_rect_read_only.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
  #include "third_party/blink/renderer/core/helium_noise/gpu_model.h"
 +#include "third_party/blink/renderer/core/helium_noise/noise_level.h"
  #include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h"
  #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
  #include "third_party/blink/renderer/core/html/canvas/image_data.h"
-@@ -4361,6 +4362,9 @@ ScriptValue WebGLRenderingContextBase::g
+@@ -107,6 +109,7 @@
+ #include "third_party/blink/renderer/modules/webgl/ext_shader_texture_lod.h"
+ #include "third_party/blink/renderer/modules/webgl/ext_texture_filter_anisotropic.h"
+ #include "third_party/blink/renderer/modules/webgl/gl_string_query.h"
++#include "third_party/blink/renderer/modules/webgl/helium_webgl_readback.h"
+ #include "third_party/blink/renderer/modules/webgl/oes_element_index_uint.h"
+ #include "third_party/blink/renderer/modules/webgl/oes_standard_derivatives.h"
+ #include "third_party/blink/renderer/modules/webgl/oes_texture_float.h"
+@@ -977,6 +980,11 @@ void WebGLRenderingContextBase::drawingB
+ }
+ 
+ scoped_refptr<StaticBitmapImage> WebGLRenderingContextBase::GetImage() {
++  return CanvasNoisingHelper::WithReadbackNoise(
++      GetExactImage(), Host()->GetTopExecutionContext());
++}
++
++scoped_refptr<StaticBitmapImage> WebGLRenderingContextBase::GetExactImage() {
+   if (!GetDrawingBuffer())
+     return nullptr;
+ 
+@@ -2140,6 +2148,14 @@ void WebGLRenderingContextBase::PageVisi
+ scoped_refptr<StaticBitmapImage>
+ WebGLRenderingContextBase::PaintRenderingResultsToSnapshot(
+     SourceDrawingBuffer source_buffer) {
++  return CanvasNoisingHelper::WithReadbackNoise(
++      PaintExactRenderingResultsToSnapshot(source_buffer),
++      Host()->GetTopExecutionContext());
++}
++
++scoped_refptr<StaticBitmapImage>
++WebGLRenderingContextBase::PaintExactRenderingResultsToSnapshot(
++    SourceDrawingBuffer source_buffer) {
+   if (isContextLost() || !GetDrawingBuffer()) {
+     return nullptr;
+   }
+@@ -4361,6 +4377,9 @@ ScriptValue WebGLRenderingContextBase::g
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
          if (base::FeatureList::IsEnabled(blink::features::kSpoofWebGLInfo))
            return WebGLAny(script_state, String(blink::features::kSpoofWebGLRendererParam.Get()));
@@ -75,7 +112,7 @@
          return WebGLAny(script_state,
                          HeliumGeneralizeGpuModel(
                              ExecutionContext::From(script_state),
-@@ -4374,6 +4378,9 @@ ScriptValue WebGLRenderingContextBase::g
+@@ -4374,6 +4393,9 @@ ScriptValue WebGLRenderingContextBase::g
        if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
          if (base::FeatureList::IsEnabled(blink::features::kSpoofWebGLInfo))
            return WebGLAny(script_state, String(blink::features::kSpoofWebGLVendorParam.Get()));
@@ -85,6 +122,19 @@
          return WebGLAny(script_state,
                          String(ContextGL()->GetString(GL_VENDOR)));
        }
+@@ -5522,6 +5544,12 @@ void WebGLRenderingContextBase::ReadPixe
+       return;
+     }
+     ContextGL()->ReadPixels(x, y, width, height, format, type, data);
++    HeliumNoiseReadPixels(
++        ContextGL(), IsWebGL2(), GetPackPixelStoreParams(), x, y, width,
++        height, format, type,
++        UNSAFE_TODO(base::span(data, size_t{buffer_size.ValueOrDie()})),
++        CanvasNoisingHelper::ReadbackNoiseSeed(
++            Host()->GetTopExecutionContext()));
+   }
+ }
+ 
 --- a/third_party/blink/renderer/modules/webgpu/gpu.cc
 +++ b/third_party/blink/renderer/modules/webgpu/gpu.cc
 @@ -28,6 +28,7 @@
@@ -148,3 +198,60 @@
  
    // TODO(crbug.com/479561824): The computation of whether it's possible to use
    // a SharedImage provider with software raster here is not correct.
+--- a/third_party/blink/renderer/modules/webgl/BUILD.gn
++++ b/third_party/blink/renderer/modules/webgl/BUILD.gn
+@@ -48,6 +48,8 @@ blink_modules_sources("webgl") {
+     "ext_texture_norm_16.cc",
+     "ext_texture_norm_16.h",
+     "gl_string_query.h",
++    "helium_webgl_readback.cc",
++    "helium_webgl_readback.h",
+     "khr_parallel_shader_compile.cc",
+     "khr_parallel_shader_compile.h",
+     "nv_shader_noperspective_interpolation.cc",
+--- a/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl2_rendering_context_base.cc
+@@ -17,11 +17,13 @@
+ #include "third_party/blink/renderer/bindings/modules/v8/webgl_any.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/element.h"
++#include "third_party/blink/renderer/core/helium_noise/canvas_noising_helper.h"
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
+ #include "third_party/blink/renderer/core/html/canvas/image_data.h"
+ #include "third_party/blink/renderer/core/html/html_image_element.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+ #include "third_party/blink/renderer/core/imagebitmap/image_bitmap.h"
++#include "third_party/blink/renderer/modules/webgl/helium_webgl_readback.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_active_info.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_buffer.h"
+ #include "third_party/blink/renderer/modules/webgl/webgl_fence_sync.h"
+@@ -919,8 +921,14 @@ void WebGL2RenderingContextBase::readPix
+     if (!binder.Succeeded()) {
+       return;
+     }
+-    ContextGL()->ReadPixels(x, y, width, height, format, type,
+-                            reinterpret_cast<void*>(offset));
++    if (!HeliumReadPixelsToPackBuffer(
++            ContextGL(), GetPackPixelStoreParams(), x, y, width, height,
++            format, type, static_cast<GLintptr>(offset), buffer->Object(),
++            CanvasNoisingHelper::ReadbackNoiseSeed(
++                Host()->GetTopExecutionContext()))) {
++      ContextGL()->ReadPixels(x, y, width, height, format, type,
++                              reinterpret_cast<void*>(offset));
++    }
+   }
+ }
+ 
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h
+@@ -639,6 +639,10 @@ class MODULES_EXPORT WebGLRenderingConte
+ 
+   bool IsOpaque() const override;
+   scoped_refptr<StaticBitmapImage> GetImage() override;
++  // GetImage() and PaintRenderingResultsToSnapshot() before readback noise.
++  scoped_refptr<StaticBitmapImage> GetExactImage();
++  scoped_refptr<StaticBitmapImage> PaintExactRenderingResultsToSnapshot(
++      SourceDrawingBuffer source_buffer);
+   void SetHdrMetadata(const gfx::HDRMetadata& hdr_metadata) override;
+ 
+   V8UnionHTMLCanvasElementOrOffscreenCanvas::Ret getHTMLOrOffscreenCanvas(
