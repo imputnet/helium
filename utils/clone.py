@@ -37,6 +37,16 @@ def checkout(url, revision, destination, environment):
         check=True)
 
 
+def clone_llvm(chromium_dir):
+    """Clone LLVM using Chromium's own scripts."""
+    sys.path.insert(0, str(chromium_dir / "tools/clang/scripts"))
+    from build import ( #pylint: disable=import-error, import-outside-toplevel
+        CLANG_REVISION, LLVM_DIR, LLVM_GIT_URL, CheckoutGitRepo,
+    )
+
+    CheckoutGitRepo('LLVM monorepo', LLVM_GIT_URL, CLANG_REVISION, LLVM_DIR)
+
+
 def clone(args):
     """Sync pinned sources, binary dependencies, and upstream hooks."""
     output = args.output.resolve()
@@ -107,6 +117,7 @@ def clone(args):
         cwd=root,
         env=environment,
         check=True)
+    clone_llvm(output)
     get_logger().info('source cloning complete')
 
 
