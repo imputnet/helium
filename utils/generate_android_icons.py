@@ -23,22 +23,24 @@ def make_foreground(source):
     output = Image.new("RGBA", pixels.size, (255, 255, 255, 0))
     src = pixels.load()
     dst = output.load()
-    for y in range(pixels.height):
-        for x in range(pixels.width):
-            red, green, blue, original_alpha = src[x, y]
+    for row in range(pixels.height):
+        for column in range(pixels.width):
+            red, green, blue, original_alpha = src[column, row]
             # The source artwork uses a #3450D1 field and near-white artwork.
             coverage = max(0.0, min(1.0, (min(red, green, blue) - 52) / 199))
             alpha = round(coverage * original_alpha)
-            dst[x, y] = (255, 255, 255, alpha)
+            dst[column, row] = (255, 255, 255, alpha)
     return output
 
 
 def save_scaled(image, path, size):
+    """Resize and save one icon resource at its Android density size."""
     path.parent.mkdir(parents=True, exist_ok=True)
     image.resize((size, size), Image.Resampling.LANCZOS).save(path, optimize=True)
 
 
 def main():
+    """Generate legacy, adaptive foreground, and adaptive background icons."""
     if not SOURCE.is_file():
         raise FileNotFoundError(f"Helium app icon source is missing: {SOURCE}")
     source = Image.open(SOURCE).convert("RGBA")
