@@ -3,8 +3,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_ROOT="${BUILD_ROOT:-${ROOT_DIR}/build/android}"
-SRC_DIR="${SRC_DIR:-${BUILD_ROOT}/src}"
-OUT_DIR="${OUT_DIR:-${SRC_DIR}/out/HeliumAndroid}"
+mkdir -p "$BUILD_ROOT"
+BUILD_ROOT="$(cd "$BUILD_ROOT" && pwd)"
+SRC_DIR="$BUILD_ROOT/src"
+OUT_DIR="$SRC_DIR/out/HeliumAndroid"
 APK_PATH="${OUT_DIR}/apks/ChromePublic.apk"
 
 fail() {
@@ -34,9 +36,6 @@ case "$BUILD_ROOT$SRC_DIR$OUT_DIR" in
     *" "*) fail "Build paths must not contain spaces (Chromium checkout requirement)." ;;
 esac
 
-[[ "$SRC_DIR" == */src ]] || fail "SRC_DIR must end in /src because gclient hooks expect that checkout name."
-
-mkdir -p "$BUILD_ROOT"
 python3 -m venv "$BUILD_ROOT/venv" || fail "Could not create a Python virtual environment. Install python3-venv first."
 PYTHON="$BUILD_ROOT/venv/bin/python"
 "$PYTHON" -m pip install --disable-pip-version-check -r "$ROOT_DIR/.requirements.txt"
