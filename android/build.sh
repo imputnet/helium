@@ -101,6 +101,7 @@ fi
 if [[ ! -f "$SRC_DIR/.helium-resources-applied" ]]; then
     "$PYTHON" "$ROOT_DIR/utils/generate_resources.py" \
         "$ROOT_DIR/resources/generate_resources.txt" "$ROOT_DIR/resources"
+    "$PYTHON" "$ROOT_DIR/utils/generate_android_icons.py"
     "$PYTHON" "$ROOT_DIR/utils/replace_resources.py" \
         "$ROOT_DIR/resources/helium_resources.txt" "$ROOT_DIR/resources" "$SRC_DIR"
     touch "$SRC_DIR/.helium-resources-applied"
