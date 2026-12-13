@@ -71,6 +71,7 @@ def clone(args):
             'UC_OUT', 'src'),
                                encoding=ENCODING)
     else:
+        is_android = args.pgo == 'android'
         target_os = 'win' if args.pgo.startswith('win') else args.pgo.split('-')[0]
         targets = ['x64', 'arm64']
         if args.pgo == 'win32':
@@ -82,15 +83,16 @@ def clone(args):
                 'managed': True,
                 'custom_vars': {
                     'checkout_configuration': 'small',
-                    'checkout_pgo_profiles': True,
-                    'checkout_android': False,
+                    'checkout_pgo_profiles': not is_android,
+                    'checkout_android': is_android,
                     'checkout_ios': False,
                     'checkout_chromeos': False,
                     'checkout_fuchsia': False,
                 },
             }],
             'target_os': [target_os],
-            'target_os_only': True,
+            # Android builds need both Android target dependencies and Linux host tools.
+            'target_os_only': not is_android,
             'target_cpu': targets,
             'target_cpu_only': True,
             'cache_dir': None,
@@ -100,10 +102,14 @@ def clone(args):
     environment['GCLIENT_FILE'] = str(config_file)
     gclient = depot / ('gclient.bat' if sys.platform == 'win32' else 'gclient')
     command = ['cmd.exe', '/d', '/c', str(gclient)] if sys.platform == 'win32' else [str(gclient)]
-    run(command + [
+    sync_args = [
         'sync', '--no-history', '--force', '--reset', '--delete_unversioned_trees', '--revision',
         'src@' + revision
-    ],
+    ]
+    # Follow Chromium's Android checkout flow: install host dependencies before running hooks.
+    if args.pgo == 'android':
+        sync_args.append('--nohooks')
+    run(command + sync_args,
         cwd=root,
         env=environment,
         check=True)
@@ -129,7 +135,7 @@ def main():
                             'darwin': 'mac',
                             'win32': 'win64'
                         }[sys.platform],
-                        choices=('linux', 'mac', 'mac-arm', 'win32', 'win64', 'win-arm64'),
+                        choices=('linux', 'mac', 'mac-arm', 'win32', 'win64', 'win-arm64', 'android'),
                         help='Target platform for dependencies and PGO profiles.')
     parser.add_argument('--dt-commit', help='Override the depot_tools revision from DEPS.')
     add_common_params(parser)
