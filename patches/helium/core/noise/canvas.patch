@@ -210,7 +210,7 @@
  #include "src/core/SkColorData.h"
  #include "src/core/SkDescriptor.h"
  #include "src/core/SkDraw.h"
-@@ -704,6 +706,162 @@ void SkScalerContext::GenerateImageFromP
+@@ -704,6 +706,183 @@ void SkScalerContext::GenerateImageFromP
      }
  }
  
@@ -351,18 +351,39 @@
 +
 +// Moves each point of a glyph outline a little, keyed on the seed and the point, so equal
 +// outlines get equal noise.
-+static SkPath apply_outline_noise(const SkPath& path, const SkScalerContextRec& rec) {
++static SkVector outline_noise(uint32_t hash, const SkScalerContextRec& rec) {
 +    const SkScalar amplitude =
 +            rec.fTextSize * rec.getMatrixFrom2x2().getMaxScale() * kOutlineNoise;
++    return SkVector{(hash & 0xFFFF) / 32767.5f - 1, (hash >> 16) / 32767.5f - 1} * amplitude;
++}
++
++static SkPath apply_outline_noise(const SkPath& path, const SkScalerContextRec& rec) {
 +    SkPathBuilder builder(path);
 +    for (size_t i = 0; i < builder.points().size(); ++i) {
 +        const SkPoint point = builder.points()[i];
 +        const uint32_t hash = SkChecksum::Hash32(&point, sizeof(point), rec.fCoverageNoise);
-+        const SkVector noise = {(hash & 0xFFFF) / 32767.5f - 1, (hash >> 16) / 32767.5f - 1};
-+        builder.setPoint(i, point + noise * amplitude);
++        builder.setPoint(i, point + outline_noise(hash, rec));
 +    }
 +    return builder.detach();
 +}
++
++// Draws a glyph's drawable a little off its place, as it has no outline to move.
++class SkNoisedGlyphDrawable final : public SkDrawable {
++public:
++    SkNoisedGlyphDrawable(sk_sp<SkDrawable> drawable, SkVector noise)
++            : fDrawable(std::move(drawable)), fNoise(noise) {}
++
++protected:
++    SkRect onGetBounds() override { return fDrawable->getBounds().makeOffset(fNoise); }
++    size_t onApproximateBytesUsed() override {
++        return sizeof(*this) + fDrawable->approximateBytesUsed();
++    }
++    void onDraw(SkCanvas* canvas) override { fDrawable->draw(canvas, fNoise.x(), fNoise.y()); }
++
++private:
++    const sk_sp<SkDrawable> fDrawable;
++    const SkVector fNoise;
++};
 +
 +// A glyph whose image would not fit the glyph cache is drawn from its outline.
 +static bool too_big_for_image(const SkPath& path) {
@@ -373,7 +394,7 @@
  // Rasterizes or path-renders origGlyph into its pre-allocated origGlyph.fImage buffer, applying
  // fMaskFilter if set by regenerating the unfiltered glyph, filtering it, and clipping or zeroing
  // origGlyph.fImage when consecutive loads diverge
-@@ -756,6 +914,22 @@ void SkScalerContext::getImage(const SkG
+@@ -756,6 +935,22 @@ void SkScalerContext::getImage(const SkG
          }
      }
  
@@ -396,7 +417,7 @@
      if (fMaskFilter) {
          // k3D_Format should not be mask filtered.
          SkASSERT(SkMask::k3D_Format != unfilteredGlyph->fMaskFormat);
-@@ -774,6 +948,11 @@ void SkScalerContext::getImage(const SkG
+@@ -774,6 +969,11 @@ void SkScalerContext::getImage(const SkG
                                      unfilteredGlyph->maskFormat());
          } else if (origGlyph.iRect() == unfilteredGlyph->iRect()) {
              // Filter did nothing; the unfiltered mask is in origGlyph.fImage and matches.
@@ -408,7 +429,7 @@
              return;
          } else {
              // Filter did nothing; the unfiltered mask is in origGlyph.fImage and conflicts.
-@@ -871,6 +1050,12 @@ void SkScalerContext::getImage(const SkG
+@@ -871,6 +1071,12 @@ void SkScalerContext::getImage(const SkG
                  planeDst += dstRB;
              }
          }
@@ -421,7 +442,22 @@
      }
  }
  
-@@ -912,6 +1097,13 @@ void SkScalerContext::internalGetPath(Sk
+@@ -879,7 +1085,13 @@ void SkScalerContext::getPath(SkGlyph& g
+ }
+ 
+ sk_sp<SkDrawable> SkScalerContext::getDrawable(SkGlyph& glyph) {
+-    return this->generateDrawable(glyph);
++    sk_sp<SkDrawable> drawable = this->generateDrawable(glyph);
++    if (fRec.fCoverageNoise == 0 || !drawable) {
++        return drawable;
++    }
++    const SkGlyphID id = glyph.getGlyphID();
++    const uint32_t hash = SkChecksum::Hash32(&id, sizeof(id), fRec.fCoverageNoise);
++    return sk_make_sp<SkNoisedGlyphDrawable>(std::move(drawable), outline_noise(hash, fRec));
+ }
+ //TODO: make pure virtual
+ sk_sp<SkDrawable> SkScalerContext::generateDrawable(const SkGlyph&) {
+@@ -912,6 +1124,13 @@ void SkScalerContext::internalGetPath(Sk
      SkPath path = std::move(generatedPath->path);
      bool pathModified = std::move(generatedPath->modified);
  
@@ -435,7 +471,7 @@
      if (fRec.fFlags & SkScalerContext::kSubpixelPositioning_Flag) {
          SkPackedGlyphID glyphID = glyph.getPackedID();
          SkFixed dx = glyphID.getSubXFixed();
-@@ -972,6 +1164,9 @@ void SkScalerContext::internalGetPath(Sk
+@@ -972,6 +1191,9 @@ void SkScalerContext::internalGetPath(Sk
      }
  
      auto devPath = localPath.makeTransform(matrix);
@@ -445,7 +481,7 @@
      glyph.setPath(alloc, &devPath, rec.isHairlineStyle(), pathModified);
  }
  
-@@ -1321,6 +1516,11 @@ void SkScalerContext::MakeRecAndEffects(
+@@ -1321,6 +1543,11 @@ void SkScalerContext::MakeRecAndEffects(
      // these modify fFlags, so do them after assigning fFlags
      rec->setHinting(font.getHinting());
      rec->setLuminanceColor(SkPaintPriv::ComputeLuminanceColor(paint));
