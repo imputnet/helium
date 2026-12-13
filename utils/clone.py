@@ -109,10 +109,7 @@ def clone(args):
     # Follow Chromium's Android checkout flow: install host dependencies before running hooks.
     if args.pgo == 'android':
         sync_args.append('--nohooks')
-    run(command + sync_args,
-        cwd=root,
-        env=environment,
-        check=True)
+    run(command + sync_args, cwd=root, env=environment, check=True)
     get_logger().info('source cloning complete')
 
 
