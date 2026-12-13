@@ -135,8 +135,9 @@ def main():
                             'darwin': 'mac',
                             'win32': 'win64'
                         }[sys.platform],
-                        choices=('linux', 'mac', 'mac-arm', 'win32', 'win64', 'win-arm64', 'android'),
-                        help='Target platform for dependencies and PGO profiles.')
+                        choices=('linux', 'mac', 'mac-arm', 'win32', 'win64', 'win-arm64',
+                                 'android'),
+                        help='Target platform for dependencies and PGO profiles where available.')
     parser.add_argument('--dt-commit', help='Override the depot_tools revision from DEPS.')
     add_common_params(parser)
     args = parser.parse_args()
