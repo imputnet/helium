@@ -26,6 +26,10 @@ for tool in git python3; do
     command -v "$tool" >/dev/null 2>&1 || fail "Required tool not found: $tool"
 done
 
+EXPECTED_PYTHON="$(tr -d '\\r\\n' < "$ROOT_DIR/.python-version")"
+ACTUAL_PYTHON="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+[[ "$ACTUAL_PYTHON" == "$EXPECTED_PYTHON" ]] || fail "This repository's build utilities require Python $EXPECTED_PYTHON; found $ACTUAL_PYTHON."
+
 case "$BUILD_ROOT$SRC_DIR$OUT_DIR" in
     *" "*) fail "Build paths must not contain spaces (Chromium checkout requirement)." ;;
 esac
@@ -52,7 +56,7 @@ fi
 [[ -x "$SRC_DIR/build/install-build-deps.sh" ]] || fail "Chromium Android dependency installer is missing from the checkout."
 
 if [[ "${SKIP_BUILD_DEPS:-0}" != "1" ]]; then
-    "$SRC_DIR/build/install-build-deps.sh"
+    "$SRC_DIR/build/install-build-deps.sh" --android
 fi
 
 command -v gclient >/dev/null 2>&1 || fail "gclient was not found. Verify depot_tools was checked out successfully."
