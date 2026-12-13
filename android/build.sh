@@ -33,8 +33,11 @@ esac
 [[ "$SRC_DIR" == */src ]] || fail "SRC_DIR must end in /src because gclient hooks expect that checkout name."
 
 mkdir -p "$BUILD_ROOT"
+python3 -m venv "$BUILD_ROOT/venv" || fail "Could not create a Python virtual environment. Install python3-venv first."
+PYTHON="$BUILD_ROOT/venv/bin/python"
+"$PYTHON" -m pip install --disable-pip-version-check -r "$ROOT_DIR/.requirements.txt"
 export GCLIENT_FILE="$BUILD_ROOT/.gclient"
-export PATH="$BUILD_ROOT/depot_tools:$PATH"
+export PATH="$BUILD_ROOT/venv/bin:$BUILD_ROOT/depot_tools:$PATH"
 
 if [[ -d "$SRC_DIR/.git" ]]; then
     [[ -f "$GCLIENT_FILE" ]] || fail "Existing Chromium checkout has no .gclient file at $GCLIENT_FILE."
@@ -43,7 +46,7 @@ else
     if [[ -d "$SRC_DIR" ]] && [[ -n "$(find "$SRC_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
         fail "$SRC_DIR is not empty and is not a Chromium Git checkout. Move it aside or choose a fresh BUILD_ROOT."
     fi
-    python3 "$ROOT_DIR/utils/clone.py" --pgo android --output "$SRC_DIR"
+    "$PYTHON" "$ROOT_DIR/utils/clone.py" --pgo android --output "$SRC_DIR"
 fi
 
 [[ -x "$SRC_DIR/build/install-build-deps.sh" ]] || fail "Chromium Android dependency installer is missing from the checkout."
@@ -61,12 +64,12 @@ command -v gclient >/dev/null 2>&1 || fail "gclient was not found. Verify depot_
 # Do not run prune_binaries.py here: its desktop-oriented pruning rules remove
 # chrome/android and third_party/android_platform, which are required by Android.
 if [[ ! -f "$SRC_DIR/.helium-patches-applied" ]]; then
-    python3 "$ROOT_DIR/utils/patches.py" apply "$SRC_DIR" "$ROOT_DIR/patches"
+    "$PYTHON" "$ROOT_DIR/utils/patches.py" apply "$SRC_DIR" "$ROOT_DIR/patches"
     touch "$SRC_DIR/.helium-patches-applied"
 fi
 
 if [[ ! -f "$SRC_DIR/.helium-domain-substitution-applied" ]]; then
-    python3 "$ROOT_DIR/utils/domain_substitution.py" apply \
+    "$PYTHON" "$ROOT_DIR/utils/domain_substitution.py" apply \
         --regex "$ROOT_DIR/domain_regex.list" \
         --files "$ROOT_DIR/domain_substitution.list" \
         "$SRC_DIR"
@@ -76,26 +79,26 @@ fi
 if [[ ! -f "$SRC_DIR/.helium-name-substitution-applied" ]]; then
     NAME_SUBSTITUTION_BACKUP="$BUILD_ROOT/name-substitutions.tar.gz"
     [[ ! -e "$NAME_SUBSTITUTION_BACKUP" ]] || fail "Found an incomplete name-substitution backup at $NAME_SUBSTITUTION_BACKUP. Restore or remove the checkout before retrying."
-    python3 "$ROOT_DIR/utils/name_substitution.py" --sub \
+    "$PYTHON" "$ROOT_DIR/utils/name_substitution.py" --sub \
         -t "$SRC_DIR" --backup-path "$NAME_SUBSTITUTION_BACKUP"
     touch "$SRC_DIR/.helium-name-substitution-applied"
 fi
 
 if [[ ! -f "$SRC_DIR/.helium-translations-applied" ]]; then
-    python3 "$ROOT_DIR/utils/i18n_apply.py" --tree "$SRC_DIR"
+    "$PYTHON" "$ROOT_DIR/utils/i18n_apply.py" --tree "$SRC_DIR"
     touch "$SRC_DIR/.helium-translations-applied"
 fi
 
 if [[ ! -f "$SRC_DIR/.helium-version-applied" ]]; then
-    python3 "$ROOT_DIR/utils/helium_version.py" \
+    "$PYTHON" "$ROOT_DIR/utils/helium_version.py" \
         --tree "$ROOT_DIR" --chromium-tree "$SRC_DIR"
     touch "$SRC_DIR/.helium-version-applied"
 fi
 
 if [[ ! -f "$SRC_DIR/.helium-resources-applied" ]]; then
-    python3 "$ROOT_DIR/utils/generate_resources.py" \
+    "$PYTHON" "$ROOT_DIR/utils/generate_resources.py" \
         "$ROOT_DIR/resources/generate_resources.txt" "$ROOT_DIR/resources"
-    python3 "$ROOT_DIR/utils/replace_resources.py" \
+    "$PYTHON" "$ROOT_DIR/utils/replace_resources.py" \
         "$ROOT_DIR/resources/helium_resources.txt" "$ROOT_DIR/resources" "$SRC_DIR"
     touch "$SRC_DIR/.helium-resources-applied"
 fi
@@ -103,6 +106,8 @@ fi
 mkdir -p "$OUT_DIR"
 cat "$ROOT_DIR/flags.gn" "$ROOT_DIR/android/flags.gn" > "$OUT_DIR/args.gn"
 
+[[ -x "$SRC_DIR/buildtools/linux64/gn" ]] || fail "GN was not found in the Chromium checkout."
+command -v autoninja >/dev/null 2>&1 || fail "autoninja was not found in depot_tools."
 "$SRC_DIR/buildtools/linux64/gn" gen "$OUT_DIR" --fail-on-unused-args
 
 if [[ -n "${NINJA_JOBS:-}" ]]; then
