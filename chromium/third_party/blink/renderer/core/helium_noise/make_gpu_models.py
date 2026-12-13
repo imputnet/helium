@@ -40,6 +40,8 @@ namespace blink::helium_gpu {
 
 struct Model {
   std::string_view name;
+  // What OpenGL drivers call this model, if the list says.
+  std::string_view opengl_name;
   uint32_t device_id;
   // The logical core counts of machines with this model, if it limits them.
   base::span<const int> core_counts;
@@ -153,7 +155,9 @@ def generate(models, gpu_info):
             definitions.append(f'inline constexpr int {_symbol(name)}CoreCounts[] = '
                                f'{{{", ".join(map(str, counts))}}};')
         definitions.append(f'inline constexpr Model {_symbol(name)} = {{\n'
-                           f'    {json.dumps(model["name"])}, {model["device_id"]}, '
+                           f'    {json.dumps(model["name"])},\n'
+                           f'    {json.dumps(model.get("opengl_name", ""))},\n'
+                           f'    {model["device_id"]}, '
                            f'{_symbol(name) + "CoreCounts" if counts else "{}"}}};')
 
     vendors, masks, devices = [], [], []

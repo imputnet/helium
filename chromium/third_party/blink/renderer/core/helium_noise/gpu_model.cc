@@ -37,12 +37,10 @@ bool GeneralizesGpuModel(ExecutionContext* context) {
 }
 
 bool GeneralizesModelsOf(uint32_t vendor_id) {
-#if BUILDFLAG(IS_WIN)
-  return vendor_id != kAppleVendorId;
-#elif BUILDFLAG(IS_MAC)
+#if BUILDFLAG(IS_MAC)
   return vendor_id == kAppleVendorId;
 #else
-  return false;
+  return vendor_id != kAppleVendorId;
 #endif
 }
 
@@ -65,6 +63,15 @@ const helium_gpu::Model* SystemModel() {
   return GeneralizesModelsOf(gpu.vendor_id)
              ? CommonModel(gpu.vendor_id, gpu.device_id)
              : nullptr;
+}
+
+bool NamesVendor(std::string_view vendor, uint32_t vendor_id) {
+  for (const auto& [name, id] : helium_gpu::kDirect3DVendorIds) {
+    if (id == vendor_id && vendor.starts_with(name)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Pro, Unspecified Version)
@@ -123,6 +130,52 @@ std::string GeneralizeDirect3DModel(const std::string& renderer) {
                        kSuffix});
 }
 
+// Returns what an OpenGL driver that calls the system's GPU `description`
+// calls `model`, or nothing if that is not known.
+std::string OpenGLName(const helium_gpu::Model& model,
+                       std::string_view description) {
+  if (!model.opengl_name.empty()) {
+    return std::string(model.opengl_name);
+  }
+
+  // NVIDIA's driver puts the bus and the CPU's features after the name, as in
+  // "NVIDIA GeForce RTX 3060/PCIe/SSE2".
+  constexpr std::string_view kNvidia = "NVIDIA ";
+  const size_t name_end = description.find('/');
+  if (name_end == std::string_view::npos || !description.starts_with(kNvidia) ||
+      !model.name.starts_with(kNvidia)) {
+    return std::string();
+  }
+  return base::StrCat({model.name, description.substr(name_end)});
+}
+
+// OpenGL drivers do not name the device id, so this goes by the system's GPU.
+std::string GeneralizeOpenGLModel(const std::string& renderer) {
+  constexpr std::string_view kPrefix = "ANGLE (";
+  constexpr std::string_view kVersion = ", OpenGL ";
+  const size_t vendor_end = renderer.find(", ");
+  const size_t version_start = renderer.rfind(kVersion);
+  const helium_gpu::Model* model = SystemModel();
+  if (!model || !renderer.starts_with(kPrefix) ||
+      version_start == std::string::npos || vendor_end >= version_start ||
+      !NamesVendor(std::string_view(renderer).substr(
+                       kPrefix.size(), vendor_end - kPrefix.size()),
+                   GetHeliumGpuId().vendor_id)) {
+    return renderer;
+  }
+
+  const size_t description_start = vendor_end + 2;
+  const std::string name =
+      OpenGLName(*model, std::string_view(renderer).substr(
+                             description_start,
+                             version_start - description_start));
+  if (name.empty()) {
+    return renderer;
+  }
+  return base::StrCat({renderer.substr(0, description_start), name,
+                       renderer.substr(version_start)});
+}
+
 }  // namespace
 
 String HeliumGeneralizeGpuModel(ExecutionContext* context,
@@ -130,8 +183,8 @@ String HeliumGeneralizeGpuModel(ExecutionContext* context,
   if (!GeneralizesGpuModel(context)) {
     return renderer;
   }
-  return String(
-      GeneralizeDirect3DModel(GeneralizeMetalModel(renderer.Latin1())));
+  return String(GeneralizeOpenGLModel(
+      GeneralizeDirect3DModel(GeneralizeMetalModel(renderer.Latin1()))));
 }
 
 std::vector<unsigned> HeliumGpuModelCoreCounts(ExecutionContext* context,
@@ -140,6 +193,11 @@ std::vector<unsigned> HeliumGpuModelCoreCounts(ExecutionContext* context,
 
   const helium_gpu::Model* model =
       GeneralizesGpuModel(context) ? SystemModel() : nullptr;
+#if BUILDFLAG(IS_LINUX)
+  if (model && model->opengl_name.empty()) {
+    return {};
+  }
+#endif
   if (!model || model->core_counts.empty()) {
     return {};
   }

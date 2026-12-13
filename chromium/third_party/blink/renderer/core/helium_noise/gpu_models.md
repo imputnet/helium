@@ -55,6 +55,23 @@ The strings look like this, and the name and id go into the list as they are:
     ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)
     ANGLE (Apple, ANGLE Metal Renderer: Apple M4, Unspecified Version)
 
+**`opengl_name`** is what the Linux OpenGL driver calls the same device. It
+depends on the vendor:
+
+- Intel: Mesa builds it from its device tables. In a Mesa release from
+  archive.mesa3d.org, find the device id in `include/pci_ids/iris_pci_ids.h` or
+  `crocus_pci_ids.h`. `CHIPSET(0x5917, kbl_gt2, "KBL GT2", "Intel(R) UHD
+  Graphics 620")` gives `Mesa Intel(R) UHD Graphics 620 (KBL GT2)`. Mesa puts it
+  together that way in `src/intel/dev/intel_device_info.c` and `iris_get_name()`.
+- AMD: the string names the chip as the kernel reports it at run time, as in
+  `AMD Radeon Graphics (radeonsi renoir ACO)`, so no table gives it. Use the
+  most common string of the group among Chrome users on Linux in Apify's data.
+  ANGLE has already cut the kernel versions and the commas from it there.
+  `third_party/libdrm/src/data/amdgpu.ids` has the first half of the name for
+  each device id, to check against.
+- NVIDIA: nothing to list. The driver reports `<name>/PCIe/SSE2`, and
+  `gpu_model.cc` swaps the name and keeps the rest.
+
 **`core_counts`** are the logical core counts of machines that have an
 integrated model, ascending. Add them from data that ties a GPU to a CPU, such
 as Intel's processor specifications or Blender's Open Data, and leave out counts
