@@ -26,6 +26,10 @@ The same releases can also be downloaded from source on GitHub:
 
 Helium supports automatic updates on macOS and Windows.
 
+## Android (experimental)
+
+A native Chromium-based Android build path is available in this repository. See the [Android build guide](android/README.md) for the ARM64 developer APK workflow. This is an experimental build path, not yet an official signed release.
+
 ## Helium repos
 All Helium packaging, tooling, services, and components are open source
 and published on GitHub.
