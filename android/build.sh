@@ -26,7 +26,7 @@ for tool in git python3; do
     command -v "$tool" >/dev/null 2>&1 || fail "Required tool not found: $tool"
 done
 
-EXPECTED_PYTHON="$(tr -d '\\r\\n' < "$ROOT_DIR/.python-version")"
+EXPECTED_PYTHON="$(tr -d '\r' < "$ROOT_DIR/.python-version")"
 ACTUAL_PYTHON="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
 [[ "$ACTUAL_PYTHON" == "$EXPECTED_PYTHON" ]] || fail "This repository's build utilities require Python $EXPECTED_PYTHON; found $ACTUAL_PYTHON."
 
