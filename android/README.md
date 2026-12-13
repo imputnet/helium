@@ -4,7 +4,7 @@ This directory adds an Android build path to the existing Helium Chromium
 repository. It builds Chromium's native Android browser target; it is not an
 Android WebView wrapper.
 
-The first supported target is **ARM64 (`arm64-v8a`)**. The build host must be
+The first supported target is **ARM64 (`arm64-v8a`)**. Development APKs use the provisional package ID `org.helium.browser.dev` so they can be installed alongside a separately installed browser. The production package ID must be confirmed before release. The build host must be
 64-bit Linux (`x86_64`). Chromium's current Android instructions recommend at
 least 8 GB RAM, more than 16 GB where possible, and at least 100 GB of free
 disk space. A fast network connection is also important because the checkout
@@ -30,7 +30,8 @@ The script:
 3. Runs gclient hooks.
 4. Applies the repository's Helium patch series, domain substitutions,
    branding substitutions, translations, version metadata and resources.
-5. Generates an ARM64 release GN configuration and builds
+5. Generates density-specific launcher icons and Android adaptive/monochrome icon resources from the repository's canonical Helium app icon.
+6. Generates an ARM64 development GN configuration and builds
    `chrome_public_apk`.
 
 The script deliberately does **not** run `utils/prune_binaries.py`: the
