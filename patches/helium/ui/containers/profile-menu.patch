@@ -1,0 +1,594 @@
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -498,6 +498,12 @@ are declared in tools/grit/grit_args.gni
+       <message name="IDS_TAB_AX_LABEL_CONTAINER_FORMAT" is_accessibility_with_no_ui="true" desc="Accessibility label text, when the tab is in a container. Example: 'Google Hangouts - Work container'">
+         <ph name="TAB_TITLE">$1<ex>Google Hangouts</ex></ph> - <ph name="CONTAINER">$2<ex>Work</ex></ph> container
+       </message>
++      <message name="IDS_AVATAR_BUTTON_CONTAINER_TOOLTIP" desc="Line in the tooltip and accessible description of the profile button naming the container of the active tab.">
++        <ph name="CONTAINER">$1<ex>Work</ex></ph> container
++      </message>
++      <message name="IDS_PROFILE_MENU_CONTAINERS_TITLE" desc="Title in the profile menu for the list of the profile's containers.">
++        Containers
++      </message>
+       <message name="IDS_HOVER_CARD_FILE_URL_SOURCE" desc="The text to be displayed in the source line of a hover card when viewing a local file.">
+         local or shared file
+       </message>
+--- a/chrome/browser/ui/views/profiles/BUILD.gn
++++ b/chrome/browser/ui/views/profiles/BUILD.gn
+@@ -272,6 +272,9 @@ if (toolkit_views) {
+     deps = [
+       ":avatar_toolbar_button",
+       ":profile_menu_coordinator",
++      "//brave/browser/ui/containers",
++      "//brave/components/containers/core/mojom",
++      "//chrome/app:generated_resources",
+       "//chrome/app/vector_icons",
+       "//chrome/browser:browser_process",
+       "//chrome/browser/enterprise",
+@@ -287,7 +290,10 @@ if (toolkit_views) {
+       "//chrome/browser/ui:ui_features",
+       "//chrome/browser/ui:view_ids",
+       "//chrome/browser/ui/browser_window",
++      "//chrome/browser/ui/containers",
++      "//chrome/browser/ui/containers:color",
+       "//chrome/browser/ui/profiles",
++      "//chrome/browser/ui/tabs:tab_group",
+       "//chrome/browser/ui/user_education",
+       "//chrome/browser/ui/views/toolbar:impl",
+       "//chrome/browser/ui/web_applications",
+@@ -406,6 +412,12 @@ if (is_win || is_mac || is_linux) {
+       "//ui/views",
+     ]
+     deps = [
++      "//brave/browser/containers",
++      "//brave/browser/ui/containers",
++      "//brave/components/containers/content/browser",
++      "//brave/components/containers/core/browser",
++      "//brave/components/containers/core/common",
++      "//brave/components/containers/core/mojom",
+       "//build:branding_buildflags",
+       "//chrome/app:branded_strings",
+       "//chrome/app:command_ids",
+@@ -422,6 +434,8 @@ if (is_win || is_mac || is_linux) {
+       "//chrome/browser/sync",
+       "//chrome/browser/ui:browser_commands",
+       "//chrome/browser/ui:managed_ui",
++      "//chrome/browser/ui/containers",
++      "//chrome/browser/ui/containers:color",
+       "//chrome/browser/ui/dialogs:browser_dialogs",
+       "//chrome/browser/ui/hats",
+       "//chrome/browser/ui/navigator",
+@@ -429,6 +443,8 @@ if (is_win || is_mac || is_linux) {
+       "//chrome/browser/ui/profiles",
+       "//chrome/browser/ui/signin",
+       "//chrome/browser/ui/sync",
++      "//chrome/browser/ui/tabs:tab_group",
++      "//chrome/browser/ui/tabs:tab_strip",
+       "//chrome/browser/ui/user_education",
+       "//chrome/browser/ui/views:color_provider_browser_helper",
+       "//chrome/browser/ui/views/controls",
+--- a/chrome/browser/ui/views/profiles/avatar_toolbar_button.cc
++++ b/chrome/browser/ui/views/profiles/avatar_toolbar_button.cc
+@@ -9,22 +9,30 @@
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "brave/browser/ui/containers/containers_icon_generator.h"
++#include "brave/components/containers/core/mojom/containers.mojom.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/containers/active_tab_container_tracker.h"
++#include "chrome/browser/ui/containers/container_color.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/profiles/profile_colors_util.h"
++#include "chrome/browser/ui/tabs/tab_group_theme.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/profiles/avatar_toolbar_button_state_manager.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
++#include "chrome/grit/generated_resources.h"
+ #include "components/user_education/common/user_education_class_properties.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model_utils.h"
+ #include "ui/color/color_provider.h"
+@@ -58,6 +66,15 @@ AvatarToolbarButton::AvatarToolbarButton
+       state_manager_(*this, browser),
+       slide_animation_(this) {
+   state_manager_.InitializeStates();
++
++  container_tracker_ = std::make_unique<ActiveTabContainerTracker>(
++      *browser, base::BindRepeating(
++                    [](AvatarToolbarButton* button) {
++                      button->UpdateIcon();
++                      button->UpdateText();
++                    },
++                    base::Unretained(this)));
++
+ #if BUILDFLAG(IS_CHROMEOS)
+   // On CrOS this button should only show as badging for Incognito, Guest and
+   // captivie portal signin. It's only enabled for non captive portal Incognito
+@@ -118,6 +135,16 @@ void AvatarToolbarButton::UpdateIcon() {
+       icon_size, GetForegroundColor(ButtonState::STATE_NORMAL),
+       *color_provider);
+ 
++  if (const auto& container = container_tracker_->container()) {
++    icon = ui::ImageModel::FromImageSkia(
++        containers::GenerateContainerForegroundIcon(
++            container->id, container->icon, icon_size, /*scale_factor=*/1.0f,
++            color_provider->GetColor(
++                GetTabGroupDialogColorId(containers::GetContainerColorId(
++                    container->background_color)))));
++    icon_type = AvatarIconType::kNonPlaceholder;
++  }
++
+   SetImageModel(ButtonState::STATE_NORMAL, icon);
+   SetImageModel(ButtonState::STATE_DISABLED,
+                 ui::GetDefaultDisabledIconFromImageModel(icon));
+@@ -257,7 +284,14 @@ void AvatarToolbarButton::UpdateText() {
+ 
+   AnimateTextChange(state_provider, color_provider);
+ 
+-  SetTooltipText(state_provider->GetAvatarTooltipText());
++  std::u16string tooltip = state_provider->GetAvatarTooltipText();
++
++  if (const std::u16string container = GetContainerLabel();
++      !container.empty()) {
++    tooltip += u"\n" + container;
++  }
++
++  SetTooltipText(tooltip);
+   UpdateAccessibilityLabel();
+   // Update the layout insets after `SetHighlight()` since
+   // text might be updated by setting the highlight.
+@@ -298,10 +332,26 @@ void AvatarToolbarButton::AnnounceIntern
+ void AvatarToolbarButton::UpdateAccessibilityLabel() {
+   auto [name, description] = state_manager_.GetAccessibilityLabels(GetText());
+ 
++  if (const std::u16string container = GetContainerLabel();
++      !container.empty()) {
++    description =
++        description.empty() ? container : description + u"\n" + container;
++  }
++
+   GetViewAccessibility().SetName(name);
+   GetViewAccessibility().SetDescription(description);
+ }
+ 
++std::u16string AvatarToolbarButton::GetContainerLabel() const {
++  const auto& container = container_tracker_->container();
++  if (!container) {
++    return std::u16string();
++  }
++
++  return l10n_util::GetStringFUTF16(IDS_AVATAR_BUTTON_CONTAINER_TOOLTIP,
++                                    base::UTF8ToUTF16(container->name));
++}
++
+ gfx::Size AvatarToolbarButton::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+   gfx::Size size = ToolbarButton::CalculatePreferredSize(available_size);
+--- a/chrome/browser/ui/views/profiles/avatar_toolbar_button.h
++++ b/chrome/browser/ui/views/profiles/avatar_toolbar_button.h
+@@ -19,6 +19,7 @@
+ #include "ui/events/event.h"
+ 
+ class AccountInfo;
++class ActiveTabContainerTracker;
+ class AvatarToolbarButtonTestAccessor;
+ class BrowserWindowInterface;
+ class StateProvider;
+@@ -112,6 +113,9 @@ class AvatarToolbarButton : public Toolb
+   void UpdateAccessibilityLabel();
+   void AnnounceInternal(std::u16string text);
+ 
++  // Names the container of the active tab, if any.
++  std::u16string GetContainerLabel() const;
++
+   // views::View:
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+@@ -123,6 +127,9 @@ class AvatarToolbarButton : public Toolb
+ 
+   AvatarToolbarButtonStateManager state_manager_;
+ 
++  // Shows the container of the active tab instead of the profile.
++  std::unique_ptr<ActiveTabContainerTracker> container_tracker_;
++
+   // Cached icons for the placeholder avatar in forced-colors mode, to avoid
+   // recomputing on every ink drop highlight change. Empty when not in
+   // forced-colors mode or when the icon is not a placeholder.
+--- a/chrome/browser/ui/views/profiles/profile_menu_view.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_view.cc
+@@ -17,6 +17,12 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/notreached.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "brave/browser/containers/containers_service_factory.h"
++#include "brave/browser/ui/containers/containers_icon_generator.h"
++#include "brave/components/containers/content/browser/storage_partition_utils.h"
++#include "brave/components/containers/core/browser/containers_service.h"
++#include "brave/components/containers/core/common/features.h"
++#include "brave/components/containers/core/mojom/containers.mojom.h"
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
+@@ -48,6 +54,9 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/containers/container_color.h"
++#include "chrome/browser/ui/containers/containers_open_menu.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "chrome/browser/ui/hats/survey_config.h"
+ #include "chrome/browser/ui/managed_ui.h"
+@@ -59,6 +68,8 @@
+ #include "chrome/browser/ui/signin/account_preview_utils.h"
+ #include "chrome/browser/ui/signin/signin_view_controller.h"
+ #include "chrome/browser/ui/sync/sync_passphrase_dialog.h"
++#include "chrome/browser/ui/tabs/tab_group_theme.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+ #include "chrome/browser/ui/views/color_provider_browser_helper.h"
+ #include "chrome/browser/ui/views/controls/hover_button.h"
+@@ -135,6 +146,23 @@ std::u16string GetSyncErrorButtonText(
+       GetSyncErrorButtonStringId(error, /*support_title_case=*/true));
+ }
+ 
++// Draws the container's icon in its tab group color, which follows the theme.
++ui::ImageModel GetContainerIcon(const containers::mojom::Container& container) {
++  constexpr int kSize = ProfileMenuViewBase::kOtherProfileImageSize;
++  return ui::ImageModel::FromImageGenerator(
++      base::BindRepeating(
++          [](const std::string& id, containers::mojom::Icon icon,
++             tab_groups::TabGroupColorId color,
++             const ui::ColorProvider* color_provider) {
++            return containers::GenerateContainerForegroundIcon(
++                id, icon, kSize, /*scale_factor=*/1.0f,
++                color_provider->GetColor(GetTabGroupDialogColorId(color)));
++          },
++          container.id, container.icon,
++          containers::GetContainerColorId(container.background_color)),
++      gfx::Size(kSize, kSize));
++}
++
+ }  // namespace
+ 
+ // static
+@@ -199,6 +227,10 @@ void ProfileMenuView::BuildMenu() {
+     BuildFeatureButtons();
+   }
+ 
++  if (!is_web_app && GetContainersService()) {
++    BuildContainersSection();
++  }
++
+   std::vector<ProfileAttributesEntry*> available_profiles;
+   GetProfilesForOtherProfilesSection(available_profiles);
+ 
+@@ -503,6 +535,106 @@ void ProfileMenuView::OnEditProfileButto
+   chrome::ShowSettingsSubPage(&browser(), chrome::kManageProfileSubPage);
+ }
+ 
++containers::ContainersService* ProfileMenuView::GetContainersService() {
++  auto* service = ContainersServiceFactory::GetForProfile(&profile());
++  return base::FeatureList::IsEnabled(containers::features::kContainers) &&
++                 service && service->ShouldShowContainerControls() &&
++                 browser().GetTabStripModel()->GetActiveWebContents()
++             ? service
++             : nullptr;
++}
++
++void ProfileMenuView::BuildContainersSection() {
++  SetContainersHeading(
++      l10n_util::GetStringUTF16(IDS_PROFILE_MENU_CONTAINERS_TITLE),
++      l10n_util::GetStringUTF16(IDS_CXMENU_OPEN_CONTAINERS_SETTINGS),
++      base::BindRepeating(&ProfileMenuView::OnManageContainersButtonClicked,
++                          base::Unretained(this)));
++
++  // The rows reopen the current page, so they need one.
++  content::WebContents* contents =
++      browser().GetTabStripModel()->GetActiveWebContents();
++  if (!containers::CanOpenInContainer(contents->GetLastCommittedURL())) {
++    return;
++  }
++
++  const std::string current_id =
++      containers::GetContainerIdForWebContents(contents);
++
++  AddContainerRow(
++      ui::ImageModel(), l10n_util::GetStringUTF16(IDS_CXMENU_NO_CONTAINER),
++      /*is_active=*/current_id.empty(),
++      base::BindRepeating(&ProfileMenuView::OnContainerButtonClicked,
++                          base::Unretained(this), std::string()));
++
++  std::vector<containers::mojom::ContainerPtr> containers =
++      GetContainersService()->GetContainers();
++
++  // The active tab can be in a container that isn't listed, like a temporary
++  // one.
++  if (!current_id.empty() &&
++      std::ranges::none_of(containers, [&](const auto& container) {
++        return container->id == current_id;
++      })) {
++    if (auto container =
++            GetContainersService()->GetRuntimeContainerById(current_id)) {
++      containers.push_back(std::move(container));
++    }
++  }
++
++  for (const auto& container : containers) {
++    AddContainerRow(
++        GetContainerIcon(*container), base::UTF8ToUTF16(container->name),
++        /*is_active=*/container->id == current_id,
++        base::BindRepeating(&ProfileMenuView::OnContainerButtonClicked,
++                            base::Unretained(this), container->id));
++  }
++
++  AddContainerRow(
++      ui::ImageModel::FromVectorIcon(kAddIcon, ui::kColorMenuIcon,
++                                     kOtherProfileImageSize),
++      l10n_util::GetStringUTF16(IDS_CXMENU_NEW_TEMPORARY_CONTAINER),
++      /*is_active=*/false,
++      base::BindRepeating(&ProfileMenuView::OnTemporaryContainerButtonClicked,
++                          base::Unretained(this)));
++}
++
++void ProfileMenuView::OnContainerButtonClicked(
++    const std::string& container_id) {
++  if (!perform_menu_actions()) {
++    return;
++  }
++
++  content::WebContents* contents =
++      browser().GetTabStripModel()->GetActiveWebContents();
++  if (contents &&
++      container_id != containers::GetContainerIdForWebContents(contents)) {
++    containers::OpenInContainer(&browser(), {contents->GetLastCommittedURL()},
++                                container_id);
++  }
++
++  GetWidget()->CloseWithReason(views::Widget::ClosedReason::kUnspecified);
++}
++
++void ProfileMenuView::OnTemporaryContainerButtonClicked() {
++  // Only made for a page to reopen in it, so that it isn't left unused.
++  content::WebContents* contents =
++      browser().GetTabStripModel()->GetActiveWebContents();
++  auto* service = ContainersServiceFactory::GetForProfile(&profile());
++  if (service && contents &&
++      containers::CanOpenInContainer(contents->GetLastCommittedURL())) {
++    OnContainerButtonClicked(service->CreateAndPersistTemporaryContainer()->id);
++  }
++}
++
++void ProfileMenuView::OnManageContainersButtonClicked() {
++  if (!perform_menu_actions()) {
++    return;
++  }
++
++  chrome::ShowSettingsSubPage(&browser(), chrome::kPeopleSubPage);
++}
++
+ void ProfileMenuView::OnYourSavedInfoSettingsButtonClicked() {
+   OnActionableItemClicked(ActionableItem::kAutofillSettingsButton);
+   if (!perform_menu_actions()) {
+--- a/chrome/browser/ui/views/profiles/profile_menu_view.h
++++ b/chrome/browser/ui/views/profiles/profile_menu_view.h
+@@ -26,6 +26,10 @@
+ #include "ui/views/bubble/bubble_anchor.h"
+ #include "ui/views/controls/styled_label.h"
+ 
++namespace containers {
++class ContainersService;
++}  // namespace containers
++
+ namespace signin_metrics {
+ enum class AccessPoint;
+ }
+@@ -128,6 +132,11 @@ class ProfileMenuView : public ProfileMe
+ #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+   void MaybeBuildSignoutButton();
+   void BuildFeatureButtons();
++  containers::ContainersService* GetContainersService();
++  void BuildContainersSection();
++  void OnContainerButtonClicked(const std::string& container_id);
++  void OnTemporaryContainerButtonClicked();
++  void OnManageContainersButtonClicked();
+   IdentitySectionParams GetIdentitySectionParams(
+       const ProfileAttributesEntry& entry);
+   void BuildIdentityWithCallToAction();
+--- a/chrome/browser/ui/views/profiles/profile_menu_view_base.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_view_base.cc
+@@ -65,10 +65,12 @@
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/controls/styled_label.h"
+ #include "ui/views/interaction/element_tracker_views.h"
++#include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/fill_layout.h"
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/layout/flex_layout_types.h"
+@@ -76,6 +78,7 @@
+ #include "ui/views/layout/table_layout.h"
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/style/typography.h"
++#include "ui/views/vector_icons.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_tracker.h"
+@@ -280,12 +283,14 @@ class MenuButtonRowView : public HoverBu
+                     std::unique_ptr<views::View> icon_view,
+                     const std::u16string& title_text,
+                     int icon_offset,
+-                    user_education::DisplayNewBadge display_new_badge = {})
++                    user_education::DisplayNewBadge display_new_badge = {},
++                    std::unique_ptr<views::View> secondary_view = nullptr)
+       : HoverButton(std::move(callback), [&]() {
+           HoverButton::Params params;
+           params.icon_view = std::move(icon_view);
+           params.title = title_text;
+           params.display_new_badge = display_new_badge;
++          params.secondary_view = std::move(secondary_view);
+           params.add_vertical_label_spacing = false;
+           params.icon_vertical_offset = -icon_offset;
+           params.icon_label_spacing -= icon_offset;
+@@ -772,6 +777,80 @@ void ProfileMenuViewBase::AddProfileMana
+                     gfx::Insets().set_right(kMenuEdgeMargin));
+ }
+ 
++void ProfileMenuViewBase::SetContainersHeading(
++    const std::u16string& heading,
++    const std::u16string& manage_description,
++    base::RepeatingClosure manage_action) {
++  containers_container_->RemoveAllChildViews();
++  containers_container_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical));
++
++  // Laid out like the profile management heading.
++  auto* header =
++      containers_container_->AddChildView(std::make_unique<views::View>());
++  views::BoxLayout* header_layout = header->SetLayoutManager(
++      CreateBoxLayout(views::BoxLayout::Orientation::kHorizontal,
++                      views::BoxLayout::CrossAxisAlignment::kCenter));
++
++  views::Label* label = header->AddChildView(
++      std::make_unique<views::Label>(heading, views::style::CONTEXT_LABEL,
++                                     views::style::STYLE_BODY_3_EMPHASIS));
++  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  label->SetHandlesTooltips(false);
++  label->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(
++      kDefaultMargin, kMenuEdgeMargin + kMenuItemLeftInternalPadding,
++      kDefaultMargin, kMenuEdgeMargin)));
++  header_layout->SetFlexForView(label, 1);
++
++  header
++      ->AddChildView(
++          CreateManageButton(manage_description, std::move(manage_action)))
++      ->SetProperty(views::kMarginsKey,
++                    gfx::Insets().set_right(kMenuEdgeMargin));
++
++  container_rows_ =
++      containers_container_->AddChildView(std::make_unique<views::View>());
++  container_rows_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical));
++
++  container_rows_->GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
++  container_rows_->GetViewAccessibility().SetName(
++      heading, ax::mojom::NameFrom::kAttribute);
++}
++
++void ProfileMenuViewBase::AddContainerRow(const ui::ImageModel& image_model,
++                                          const std::u16string& name,
++                                          bool is_active,
++                                          base::RepeatingClosure action) {
++  std::unique_ptr<views::View> icon;
++  if (image_model.IsEmpty()) {
++    icon = std::make_unique<views::View>();
++    icon->SetPreferredSize(
++        gfx::Size(kOtherProfileImageSize, kOtherProfileImageSize));
++  } else {
++    icon = std::make_unique<views::ImageView>(image_model);
++  }
++
++  std::unique_ptr<views::View> check;
++  if (is_active) {
++    check = std::make_unique<views::ImageView>(ui::ImageModel::FromVectorIcon(
++        views::kCheckIcon, ui::kColorMenuIcon, kOtherProfileImageSize));
++  }
++
++  std::unique_ptr<HoverButton> button =
++      CreateMenuRowButton(std::move(action), std::move(icon), name,
++                          /*icon_offset=*/0, {}, std::move(check));
++
++  if (is_active) {
++    button->GetViewAccessibility().SetIsSelected(true);
++    // Windows UI Automation doesn't expose the selected state of buttons.
++    button->AddExtraAccessibleText(
++        l10n_util::GetStringUTF16(IDS_READING_MODE_ITEM_SELECTED));
++  }
++
++  container_rows_->AddChildView(std::move(button));
++}
++
+ void ProfileMenuViewBase::AddProfileManagementFeaturesSeparator() {
+   // Add separator before profile management features.
+   profile_mgmt_features_separator_container_->RemoveAllChildViews();
+@@ -853,6 +932,8 @@ void ProfileMenuViewBase::Reset() {
+       components->AddChildView(std::make_unique<views::View>());
+   features_container_ =
+       components->AddChildView(std::make_unique<views::View>());
++  containers_container_ =
++      components->AddChildView(std::make_unique<views::View>());
+   // Second, add the profile management header. This includes the heading and
+   // the shortcut feature(s) next to it.
+   auto profile_mgmt_header = std::make_unique<views::View>();
+@@ -971,12 +1052,14 @@ std::unique_ptr<HoverButton> ProfileMenu
+     std::unique_ptr<views::View> icon_view,
+     const std::u16string& text,
+     int icon_offset,
+-    user_education::DisplayNewBadge display_new_badge) {
++    user_education::DisplayNewBadge display_new_badge,
++    std::unique_ptr<views::View> secondary_view) {
+   CHECK(icon_view);
+   return std::make_unique<MenuButtonRowView>(
+       base::BindRepeating(&ProfileMenuViewBase::ButtonPressed,
+                           base::Unretained(this), std::move(action)),
+-      std::move(icon_view), text, icon_offset, display_new_badge);
++      std::move(icon_view), text, icon_offset, display_new_badge,
++      std::move(secondary_view));
+ }
+ 
+ BEGIN_METADATA(ProfileMenuViewBase)
+--- a/chrome/browser/ui/views/profiles/profile_menu_view_base.h
++++ b/chrome/browser/ui/views/profiles/profile_menu_view_base.h
+@@ -197,6 +197,17 @@ class ProfileMenuViewBase : public conte
+                         user_education::DisplayNewBadge display_new_badge = {});
+   void SetProfileManagementHeading(const std::u16string& heading);
+ 
++  // Starts the containers section, whose heading has a "Manage" button
++  // described by `manage_description` for screen readers.
++  void SetContainersHeading(const std::u16string& heading,
++                            const std::u16string& manage_description,
++                            base::RepeatingClosure manage_action);
++  // An empty `image_model` leaves the icon's space blank.
++  void AddContainerRow(const ui::ImageModel& image_model,
++                       const std::u16string& name,
++                       bool is_active,
++                       base::RepeatingClosure action);
++
+   // Does not resize the image.
+   void AddAvailableProfile(
+       const ui::ImageModel& image_model,
+@@ -277,7 +288,8 @@ class ProfileMenuViewBase : public conte
+       std::unique_ptr<views::View> icon_view,
+       const std::u16string& text,
+       int icon_offset = 0,
+-      user_education::DisplayNewBadge display_new_badge = {});
++      user_education::DisplayNewBadge display_new_badge = {},
++      std::unique_ptr<views::View> secondary_view = nullptr);
+ 
+   const raw_ref<Profile> profile_;
+ 
+@@ -290,6 +302,8 @@ class ProfileMenuViewBase : public conte
+   raw_ptr<views::View> features_container_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_header_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_heading_container_ = nullptr;
++  raw_ptr<views::View> containers_container_ = nullptr;
++  raw_ptr<views::View> container_rows_ = nullptr;
+   raw_ptr<views::View> selectable_profiles_container_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_features_separator_container_ = nullptr;
+   raw_ptr<views::View> profile_mgmt_features_container_ = nullptr;

@@ -39,6 +39,7 @@ ContainersService::ContainersService(PrefService* prefs,
       base::BindRepeating(&ContainersService::OnSyncedContainersChanged,
                           base::Unretained(this)));
 
+  ClearNewTabTargetIfContainerRemoved();
   ScheduleOrphanedContainersCleanup();
 }
 

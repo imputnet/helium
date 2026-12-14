@@ -12,6 +12,7 @@
 #include "brave/browser/ui/containers/container_model.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/ui/chrome_pages.h"
+#include "chrome/common/webui_url_constants.h"
 #include "chrome/grit/generated_resources.h"
 
 #if BUILDFLAG(IS_MAC)
@@ -42,6 +43,10 @@ ContainersMenuModel::ContainersMenuModel(Delegate& delegate,
 
 ContainersMenuModel::~ContainersMenuModel() = default;
 
+bool ContainersMenuModel::Delegate::IsNoContainerChecked() {
+  return GetCurrentContainerIds().empty();
+}
+
 void ContainersMenuModel::BuildMenuItems() {
   // Trim the items to fit within the command ID range.
   const auto max_items = static_cast<size_t>(IDC_OPEN_IN_CONTAINER_END -
@@ -60,6 +65,7 @@ void ContainersMenuModel::BuildMenuItems() {
   int index = 0;
   for (const auto& item : items_) {
     AddCheckItem(ItemIndexToCommandId(index), base::UTF8ToUTF16(item.name()));
+    SetMayHaveMnemonicsAt(index + 1, false);
     SetIcon(index + 1,
 #if BUILDFLAG(IS_MAC)
             // On macOS, vector icon version of menu items are not supported.
@@ -111,7 +117,7 @@ void ContainersMenuModel::ExecuteCommand(int command_id, int event_flags) {
 
 void ContainersMenuModel::OpenContainerSettingsPage() {
   chrome::ShowSettingsSubPage(delegate_->GetBrowserToOpenSettings(),
-                              "containers");
+                              chrome::kPeopleSubPage);
 }
 
 void ContainersMenuModel::ContainerSelected(int command_id) {
@@ -122,7 +128,7 @@ void ContainersMenuModel::ContainerSelected(int command_id) {
 bool ContainersMenuModel::IsCommandIdChecked(int command_id) const {
   if (command_id == IDC_OPEN_IN_CONTAINER_START) {
     // IDC_OPEN_IN_CONTAINER_START is the command ID for the "No container"
-    return current_container_ids_.empty();
+    return delegate_->IsNoContainerChecked();
   }
 
   return current_container_ids_.contains(

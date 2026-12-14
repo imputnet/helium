@@ -1,0 +1,402 @@
+--- a/chrome/browser/ui/views/tabs/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/BUILD.gn
+@@ -254,11 +254,42 @@ source_set("tab") {
+   ]
+ }
+ 
++source_set("container_tab_accent") {
++  sources = [
++    "container_tab_accent.cc",
++    "container_tab_accent.h",
++  ]
++
++  deps = [
++    ":tab_style_views",
++    "//base",
++    "//brave/browser/containers",
++    "//brave/components/containers/content/browser",
++    "//brave/components/containers/core/browser",
++    "//brave/components/containers/core/common",
++    "//brave/components/containers/core/mojom",
++    "//cc/paint",
++    "//chrome/app:generated_resources",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui/containers:color",
++    "//chrome/browser/ui/tabs",
++    "//chrome/browser/ui/tabs:tab_group",
++    "//components/tab_groups",
++    "//components/tabs:public",
++    "//content/public/browser",
++    "//skia",
++    "//ui/color",
++    "//ui/gfx",
++    "//ui/views",
++  ]
++}
++
+ source_set("tab_impl") {
+   sources = [ "tab.cc" ]
+ 
+   deps = [
+     ":base",
++    ":container_tab_accent",
+     ":tab",
+     ":tab_strip",
+     ":tab_style_views",
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -44,6 +44,7 @@
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/tabs/browser_tab_strip_controller.h"
++#include "chrome/browser/ui/views/tabs/container_tab_accent.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
+@@ -252,6 +253,9 @@ class TabStyleViewDelegateImpl : public
+   }
+ 
+   bool IsPinned() const override { return tab_->data().pinned; }
++  bool HasContainerOutline() const override {
++    return tab_->HasContainerOutline();
++  }
+ 
+   bool ShouldPaintTabBackgroundColor() const override {
+     return tab_->should_fill_background_tab_color();
+@@ -369,6 +373,9 @@ Tab::Tab(tabs::TabHandle handle, TabSlot
+ 
+   icon_ = AddChildView(std::make_unique<TabIcon>());
+ 
++  container_accent_ = std::make_unique<ContainerTabAccent>(
++      base::BindRepeating(&Tab::OnContainerChanged, base::Unretained(this)));
++
+   alert_indicator_button_ =
+       AddChildView(std::make_unique<AlertIndicatorButton>(this));
+ 
+@@ -925,6 +932,22 @@ void Tab::PaintChildren(const views::Pai
+ 
+ void Tab::OnPaint(gfx::Canvas* canvas) {
+   tab_style_views()->PaintTab(canvas);
++  container_accent_->Paint(canvas, *this, *tab_style_views(), IsActive());
++}
++
++bool Tab::HasContainerOutline() const {
++  return container_accent_->HasOutline();
++}
++
++void Tab::OnContainerChanged() {
++  SchedulePaint();
++  TooltipTextChanged();
++  UpdateAccessibleName();
++  SetHoverCardDataFrom(data_, container_accent_->container_name());
++
++  if (controller_->HoverCardIsShowing(this)) {
++    controller_->UpdateHoverCard(this, HoverCardUpdateType::kTabDataChanged);
++  }
+ }
+ 
+ void Tab::AddedToWidget() {
+@@ -1002,8 +1025,15 @@ void Tab::SetSplit(std::optional<split_t
+ }
+ 
+ std::u16string Tab::GetRenderedTooltipText(const gfx::Point& p) const {
+-  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("tab-hover-cards") == "tooltip")
+-    return GetTooltipText(data_.title, data_.alert_state.has_value() ? data_.alert_state.value() : std::optional<tabs::TabAlert>());
++  if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("tab-hover-cards") == "tooltip") {
++    std::u16string tooltip = GetTooltipText(data_.title, data_.alert_state.has_value() ? data_.alert_state.value() : std::optional<tabs::TabAlert>());
++
++    if (!container_accent_->container_name().empty()) {
++      tooltip += u"\n" + container_accent_->container_name();
++    }
++
++    return tooltip;
++  }
+   // Tab hover cards replace tooltips for tabs.
+   return std::u16string();
+ }
+@@ -1582,6 +1612,8 @@ void Tab::OnTabDataChanged(TabChangeType
+     return;
+   }
+ 
++  container_accent_->Update(tab_handle_.Get());
++
+   if (tab_data == data_) {
+     return;
+   }
+@@ -1631,7 +1663,7 @@ void Tab::OnTabDataChanged(TabChangeType
+   if (did_alert_state_change || did_title_change) {
+     TooltipTextChanged();
+   }
+-  SetHoverCardDataFrom(data_);
++  SetHoverCardDataFrom(data_, container_accent_->container_name());
+   if (controller_->HoverCardIsShowing(this)) {
+     controller_->UpdateHoverCard(this, HoverCardUpdateType::kTabDataChanged);
+   }
+--- a/chrome/browser/ui/views/tabs/tab.h
++++ b/chrome/browser/ui/views/tabs/tab.h
+@@ -35,6 +35,7 @@
+ 
+ enum class TabChangeType;
+ class TabCloseButton;
++class ContainerTabAccent;
+ class TabSlotController;
+ class TabIcon;
+ struct TabSizeInfo;
+@@ -162,6 +163,9 @@ class Tab : public gfx::AnimationDelegat
+   // Returns true if the tab is selected.
+   bool IsSelected() const;
+ 
++  // Returns true if the tab is outlined in the color of its container.
++  bool HasContainerOutline() const;
++
+   // Returns true if this tab is discarded.
+   bool IsDiscarded() const;
+ 
+@@ -289,6 +293,8 @@ class Tab : public gfx::AnimationDelegat
+   // events are disabled because of touch input, this is a no-op.
+   void MaybeUpdateHoverStatus(const ui::MouseEvent& event);
+ 
++  void OnContainerChanged();
++
+   void CloseButtonPressed(const ui::Event& event);
+ 
+   void OnTabDataChanged(TabChangeType tab_change_type,
+@@ -300,6 +306,8 @@ class Tab : public gfx::AnimationDelegat
+   // The tab handle associated with the view.
+   const tabs::TabHandle tab_handle_;
+ 
++  std::unique_ptr<ContainerTabAccent> container_accent_;
++
+   // The controller, never nullptr.
+   const raw_ptr<TabSlotController> controller_;
+ 
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
+@@ -80,7 +80,8 @@ HoverCardAnchorTarget::HoverCardAnchorTa
+ HoverCardAnchorTarget::~HoverCardAnchorTarget() = default;
+ 
+ void HoverCardAnchorTarget::SetHoverCardDataFrom(
+-    const tabs::TabData& tab_data) {
++    const tabs::TabData& tab_data,
++    const std::u16string& container_name) {
+   hover_card_data_.emplace<TabCardData>();
+   GURL domain_url;
+   std::optional<tabs::TabAlert> alert_state;
+@@ -126,6 +127,12 @@ void HoverCardAnchorTarget::SetHoverCard
+ 
+   card_data.thumbnail = tab_data.thumbnail;
+   card_data.title_data = GetTabTitleLabel(tab_data);
++
++  if (!container_name.empty()) {
++    domain = l10n_util::GetStringFUTF16(IDS_HOVER_CARD_DOMAIN_IN_CONTAINER,
++                                        container_name, domain);
++  }
++
+   card_data.domain_data = {domain, false, gfx::ELIDE_HEAD, is_domain_url};
+ 
+   // Now set the collaboration data.
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_HOVERCARD_HOVER_CARD_ANCHOR_TARGET_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_HOVERCARD_HOVER_CARD_ANCHOR_TARGET_H_
+ 
++#include <string>
+ #include <variant>
+ 
+ #include "base/memory/raw_ptr.h"
+@@ -81,7 +82,8 @@ class HoverCardAnchorTarget {
+   virtual views::BubbleBorder::Arrow GetAnchorPosition() const = 0;
+ 
+  protected:
+-  void SetHoverCardDataFrom(const tabs::TabData& data);
++  void SetHoverCardDataFrom(const tabs::TabData& data,
++                            const std::u16string& container_name = {});
+   void SetHoverCardDataFrom(const tabs::TabGroupData& group_data);
+ 
+  private:
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -492,6 +492,12 @@ are declared in tools/grit/grit_args.gni
+       <message name="IDS_TAB_LOADING_TITLE" desc="The text to be displayed in the title of a tab before a title is discovered.">
+         Loading...
+       </message>
++      <message name="IDS_HOVER_CARD_DOMAIN_IN_CONTAINER" desc="The source line of a hover card for a tab in a container: the name of the container, then the tab's domain. Long lines are cut off at the start, so the domain stays visible.">
++        <ph name="CONTAINER">$1<ex>Work</ex></ph> · <ph name="DOMAIN">$2<ex>example.com</ex></ph>
++      </message>
++      <message name="IDS_TAB_AX_LABEL_CONTAINER_FORMAT" is_accessibility_with_no_ui="true" desc="Accessibility label text, when the tab is in a container. Example: 'Google Hangouts - Work container'">
++        <ph name="TAB_TITLE">$1<ex>Google Hangouts</ex></ph> - <ph name="CONTAINER">$2<ex>Work</ex></ph> container
++      </message>
+       <message name="IDS_HOVER_CARD_FILE_URL_SOURCE" desc="The text to be displayed in the source line of a hover card when viewing a local file.">
+         local or shared file
+       </message>
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -47,6 +47,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_view_horizontal_layout.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+ #include "chrome/browser/ui/views/tabs/common/vertical_tab_style_views.h"
++#include "chrome/browser/ui/views/tabs/container_tab_accent.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "chrome/browser/ui/views/tabs/tab/alert_indicator_button.h"
+@@ -293,6 +294,9 @@ class TabStyleViewDelegateImpl : public
+   }
+ 
+   bool IsPinned() const override { return tab_view_->pinned_; }
++  bool HasContainerOutline() const override {
++    return tab_view_->container_accent_->HasOutline();
++  }
+ 
+   bool ShouldPaintTabBackgroundColor() const override {
+     return tab_view_->should_fill_background_tab_color_;
+@@ -337,7 +341,10 @@ TabView::TabView(TabCollectionNode* coll
+                             ? std::make_unique<GlowHoverController>(
+                                   this,
+                                   kGlowHoverAnimationDuration)
+-                            : nullptr) {
++                            : nullptr),
++      container_accent_(std::make_unique<ContainerTabAccent>(
++          base::BindRepeating(&TabView::OnContainerChanged,
++                              base::Unretained(this)))) {
+   tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
+   BrowserWindowInterface* browser_window = tab->GetBrowserWindowInterface();
+ 
+@@ -894,10 +901,13 @@ void TabView::OnPaint(gfx::Canvas* canva
+   // Split pinned tabs have a merged background that is rendered in
+   // `SplitTabView`.
+   if (orientation_ == TabStripOrientation::kVertical && pinned_ && split_) {
++    // Each of them still shows its own container.
++    container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+     return;
+   }
+ 
+   tab_styling()->PaintTab(canvas);
++  container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
+   views::View::OnPaint(canvas);
+ }
+@@ -1148,6 +1158,9 @@ void TabView::ResetCollectionNode() {
+   collapsed_state_changed_subscription_ = base::CallbackListSubscription();
+   node_destroyed_subscription_ = base::CallbackListSubscription();
+ 
++  // The outline keeps its color while the tab animates out.
++  container_accent_->StopObserving();
++
+   collection_node_ = nullptr;
+ 
+   if (hover_card_controller && hover_card_controller->target_tab() == this) {
+@@ -1300,7 +1313,25 @@ void TabView::UpdateTabData(const tabs::
+                       tab_data_.needs_attention);
+   UpdateTitle(tab_data_.title, tab_data_.should_render_loading_title);
+   alert_indicator_->TransitionToAlertState(tab_data_.alert_state);
+-  SetHoverCardDataFrom(tab_data_);
++
++  container_accent_->Update(tab);
++  SetHoverCardDataFrom(tab_data_, container_accent_->container_name());
++}
++
++void TabView::OnContainerChanged() {
++  SchedulePaint();
++  UpdateAccessibleName();
++  SetHoverCardDataFrom(tab_data_, container_accent_->container_name());
++
++  TabHoverCardController* const hover_card_controller =
++      collection_node_->GetController()
++          ? collection_node_->GetController()->GetHoverCardController()
++          : nullptr;
++  if (hover_card_controller &&
++      hover_card_controller->IsHoverCardShowingForTab(this)) {
++    hover_card_controller->UpdateHoverCard(
++        this, HoverCardUpdateType::kTabDataChanged);
++  }
+ }
+ 
+ void TabView::SetDataForTesting(const tabs::TabData& data) {
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -32,6 +32,7 @@
+ #include "ui/views/view.h"
+ #include "ui/views/view_observer.h"
+ 
++class ContainerTabAccent;
+ class GlowHoverController;
+ class TabCloseButton;
+ class TabCollectionNode;
+@@ -184,6 +185,7 @@ class TabView : public views::View,
+   void OnTabDataChanged(TabChangeType change_type, const tabs::TabData& data);
+   void SetSelection(bool selected);
+   void UpdateTabData(const tabs::TabData& tab);
++  void OnContainerChanged();
+ 
+   void UpdateTitle(std::u16string title, bool should_render_loading_title);
+   void UpdateBorder();
+@@ -252,6 +254,7 @@ class TabView : public views::View,
+   bool should_fill_background_tab_color_ = false;
+ 
+   std::unique_ptr<GlowHoverController> hover_controller_;
++  std::unique_ptr<ContainerTabAccent> container_accent_;
+   float hover_opacity_min_;
+   float hover_opacity_max_;
+   float radial_highlight_opacity_;
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -140,6 +140,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/frame:frame_separator",
+     "//chrome/browser/ui/views/frame:glass_frame_service",
+     "//chrome/browser/ui/views/frame:themed_background",
++    "//chrome/browser/ui/views/tabs:container_tab_accent",
+     "//chrome/browser/ui/views/tabs:tab_style_views",
+     "//chrome/browser/ui/views/tabs/dragging:tab_drag_target",
+     "//chrome/browser/ui/views/tabs/groups",
+--- a/chrome/browser/ui/views/tabs/tab/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/tab/BUILD.gn
+@@ -71,6 +71,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/ui/views/permissions/chip",
+     "//chrome/browser/ui/views/tabs:base",
++    "//chrome/browser/ui/views/tabs:container_tab_accent",
+     "//chrome/browser/ui/views/tabs:tab",
+     "//chrome/browser/ui/views/tabs/hovercard",
+     "//chrome/browser/ui/window_metadata",
+--- a/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_accessibility.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/permissions/chip/chip_controller.h"
++#include "chrome/browser/ui/views/tabs/container_tab_accent.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
+ #include "chrome/browser/ui/window_metadata/window_metadata_controller.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -124,6 +125,8 @@ std::u16string GetAccessibleTabLabel(con
+         title);
+   }
+ 
++  title = AddContainerToAccessibleTabLabel(tab, title);
++
+   if (const std::optional<tab_groups::TabGroupId> group = tab->GetGroup()) {
+     std::u16string group_title = tab_strip_model->group_model()
+                                      ->GetTabGroup(group.value())
+--- a/chrome/browser/ui/views/tabs/tab_style_views.h
++++ b/chrome/browser/ui/views/tabs/tab_style_views.h
+@@ -77,6 +77,8 @@ class TabStyleViewDelegate {
+   virtual BrowserWindowInterface* GetBrowserWindowInterface() const = 0;
+   virtual bool IsGlassFrame() const = 0;
+   virtual bool IsPinned() const = 0;
++  // Whether the tab is outlined in the color of its container.
++  virtual bool HasContainerOutline() const = 0;
+   virtual bool ShouldPaintTabBackgroundColor() const = 0;
+   virtual int GetStrokeThickness() const = 0;
+ 
+--- a/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
+@@ -529,7 +529,7 @@ float HorizontalTabStyleViews::GetSepara
+   const auto has_visible_background =
+       [](const TabStyleViewDelegate* const delegate) {
+         return delegate->IsActive() || delegate->IsSelected() ||
+-               delegate->IsHovering() ||
++               delegate->IsHovering() || delegate->HasContainerOutline() ||
+                (delegate->IsPinned() &&
+                 tabs::IsNewHorizontalPinnedTabStylingEnabled());
+       };
