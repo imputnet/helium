@@ -35,16 +35,11 @@ ServicesChangelog& GetChangelog() {
           {
             2,
             "Helium can now detect network sign-in pages, like the ones on hotel or airport Wi-Fi. When a secure website fails to load, Helium sends an empty request to its connectivity check server to see whether the network wants you to sign in first. It has its own toggle in Helium services settings."
+          },
+          {
+            3,
+            "Push notifications are now available. When a website you've allowed to send notifications subscribes to them, Helium keeps a connection to the Helium push server to receive them."
           }
-          // TODO: before enabling kHeliumWebPush by default, add this entry,
-          // bump kHeliumCurrentSchemaVersion to 3 and require
-          // HasAcceptedSchema(prefs, 3) in ShouldAccessPushService().
-          // {
-          //   3,
-          //   "Push notifications are now available. When a website you've "
-          //   "allowed to send notifications subscribes to them, Helium "
-          //   "keeps a connection to the Helium push server to receive them."
-          // }
       });
 
   return kHeliumSchemaChangelog;

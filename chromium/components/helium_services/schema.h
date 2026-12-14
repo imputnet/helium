@@ -11,7 +11,7 @@
 
 namespace helium {
 
-inline constexpr int kHeliumCurrentSchemaVersion = 2;
+inline constexpr int kHeliumCurrentSchemaVersion = 3;
 
 using ServicesChangelog = const base::
     fixed_flat_map<int, std::string_view, kHeliumCurrentSchemaVersion>;
