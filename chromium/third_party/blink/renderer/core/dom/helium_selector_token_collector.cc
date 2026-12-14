@@ -38,7 +38,7 @@ constexpr size_t kMaxRetainedBytes = 4 << 20;
 constexpr wtf_size_t kMaxPendingNames = 1 << 16;
 constexpr size_t kMaxPendingBytes = 1 << 20;
 constexpr wtf_size_t kMaxBatchNames = 1 << 14;
-constexpr char kUBlockOriginComponentId[] = "blockjmkbacgjkknlgpkjjiijinjdanf";
+constexpr char kUBlockOriginComponentId[] = "blockkimnmffmmiiiikgeeoohkcccoob";
 
 }  // namespace
 

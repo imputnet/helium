@@ -1,0 +1,141 @@
+--- a/chrome/browser/component_updater/BUILD.gn
++++ b/chrome/browser/component_updater/BUILD.gn
+@@ -209,6 +209,7 @@ source_set("impl") {
+     deps += [
+       "//chrome/browser/extensions",
+       "//chrome/browser/resources/omnibox_internals/aim_eligibility_extension:resources",
++      "//third_party/ublock",
+       "//ui/webui:buildflags",
+     ]
+     if (enable_webui_ntp) {
+--- a/chrome/browser/component_updater/component_extension_installer.cc
++++ b/chrome/browser/component_updater/component_extension_installer.cc
+@@ -28,9 +28,15 @@
+ #include "chrome/common/extensions/extension_constants.h"
+ #include "chrome/grit/aim_eligibility_extension_resources.h"
+ #include "components/component_updater/component_updater_service.h"
++#include "components/helium_services/component_keys.h"
++#include "components/helium_services/extension_ids.h"
+ #include "components/omnibox/common/omnibox_features.h"
+ #include "content/public/browser/browser_thread.h"
++#include "extensions/common/constants.h"
++#include "extensions/common/extension_l10n_util.h"
+ #include "extensions/common/file_util.h"
++#include "extensions/common/manifest_constants.h"
++#include "third_party/ublock/resources/grit/ublock_resources.h"
+ #include "ui/webui/buildflags.h"
+ 
+ #if BUILDFLAG(ENABLE_WEBUI_NTP)
+@@ -85,15 +91,33 @@ void ClearStagedExtensionPrefs(const std
+   }
+ }
+ 
++// Returns the file with the extension manifest in the component of `config`.
++const base::FilePath::CharType* GetExtensionManifestFilename(
++    const ComponentExtensionInstallerConfig& config) {
++  return config.extension_key.empty() ? kExtensionManifestFilename
++                                      : extensions::kManifestFilename;
++}
++
+ // Tries to load and parse the extension manifest from `install_dir`.
+ std::optional<base::DictValue> LoadExtensionManifest(
++    const ComponentExtensionInstallerConfig& config,
+     const base::FilePath& install_dir) {
+   std::string error;
+   std::optional<base::DictValue> manifest = extensions::file_util::LoadManifest(
+-      install_dir, kExtensionManifestFilename, &error);
++      install_dir, GetExtensionManifestFilename(config), &error);
++  // Component extensions are loaded as they are staged, so localize them
++  // here, off the UI thread. A new locale applies once they're staged again.
++  if (manifest &&
++      !extension_l10n_util::LocalizeExtension(
++          install_dir, &*manifest,
++          extension_l10n_util::GzippedMessagesPermission::kDisallow, &error)) {
++    manifest.reset();
++  }
+   if (!manifest) {
+     VLOG(1) << "Failed to load extension manifest from " << install_dir << ": "
+             << error;
++  } else if (!config.extension_key.empty()) {
++    manifest->Set(extensions::manifest_keys::kPublicKey, config.extension_key);
+   }
+   return manifest;
+ }
+@@ -123,11 +147,12 @@ void OnExtensionManifestLoaded(const Com
+ // it instead, by re-staging the extension from it or clearing the staged
+ // extension if its manifest is rejected.
+ void OnRegistrationFinished(scoped_refptr<ComponentInstaller> installer,
+-                            const std::string& extension_id) {
++                            const ComponentExtensionInstallerConfig& config) {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
+   if (!installer->GetInstalledFile(
+-          base::FilePath(kExtensionManifestFilename).MaybeAsASCII())) {
+-    ClearStagedExtensionPrefs(extension_id);
++          base::FilePath(GetExtensionManifestFilename(config))
++              .MaybeAsASCII())) {
++    ClearStagedExtensionPrefs(config.extension_id);
+   }
+ }
+ 
+@@ -140,8 +165,8 @@ void ManageComponentExtensionRegistratio
+     VLOG(1) << "Registering " << config.name << ".";
+     auto installer = base::MakeRefCounted<ComponentInstaller>(
+         std::make_unique<ComponentExtensionInstallerPolicy>(config));
+-    installer->Register(cus, base::BindOnce(&OnRegistrationFinished, installer,
+-                                            config.extension_id));
++    installer->Register(
++        cus, base::BindOnce(&OnRegistrationFinished, installer, config));
+   } else {
+     VLOG(1) << "Uninstalling " << config.name << ".";
+     base::MakeRefCounted<ComponentInstaller>(
+@@ -161,7 +186,8 @@ ComponentExtensionInstallerPolicy::~Comp
+ bool ComponentExtensionInstallerPolicy::VerifyInstallation(
+     const base::DictValue& /* manifest */,
+     const base::FilePath& install_dir) const {
+-  return base::PathExists(install_dir.Append(kExtensionManifestFilename));
++  return base::PathExists(
++      install_dir.Append(GetExtensionManifestFilename(config_)));
+ }
+ 
+ bool ComponentExtensionInstallerPolicy::
+@@ -202,7 +228,7 @@ void ComponentExtensionInstallerPolicy::
+   // extension's extension_manifest.json from `install_dir`.
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
+-      base::BindOnce(&LoadExtensionManifest, install_dir),
++      base::BindOnce(&LoadExtensionManifest, config_, install_dir),
+       base::BindOnce(&OnExtensionManifestLoaded, config_,
+                      std::move(relative_path)));
+ }
+@@ -253,6 +279,19 @@ void ManageComponentExtensionRegistratio
+       base::FeatureList::IsEnabled(ntp_features::kNtpComponentExtension) &&
+           ntp_features::kNtpComponentExtensionUseComponentUpdater.Get());
+ #endif  // BUILDFLAG(ENABLE_WEBUI_NTP)
++
++  // imputnet/uBlock's releases are served as they are, so they are uBlock
++  // Origin itself, signed with its own key.
++  ManageComponentExtensionRegistration(
++      cus,
++      {.name = "uBlock Origin",
++       .extension_id = helium::kUBlockOriginComponentId,
++       .public_key_sha256 = helium::kUBlockOriginPublicKeySHA256,
++       .relative_install_dir =
++           base::FilePath(FILE_PATH_LITERAL("uBlockOrigin")),
++       .bundled_manifest_resource_id = IDR_UBLOCK_MANIFEST_JSON,
++       .extension_key = helium::kUBlockOriginPublicKey},
++      /*enabled=*/true);
+ }
+ 
+ }  // namespace component_updater
+--- a/chrome/browser/component_updater/component_extension_installer.h
++++ b/chrome/browser/component_updater/component_extension_installer.h
+@@ -26,6 +26,9 @@ struct ComponentExtensionInstallerConfig
+   std::array<uint8_t, 32> public_key_sha256;
+   base::FilePath relative_install_dir;
+   int bundled_manifest_resource_id;
++  // Set when the component is the extension itself, signed with this key: its
++  // manifest.json is the extension's, which gets the key to keep its id.
++  std::string extension_key;
+ };
+ 
+ class ComponentExtensionInstallerPolicy : public ComponentInstallerPolicy {

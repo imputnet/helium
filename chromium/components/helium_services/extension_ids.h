@@ -10,12 +10,18 @@ namespace helium {
 inline constexpr char kUBlockOriginWebstoreId[] =
     "cjpalhdlnbpafiamejdnhcphjbkeiagm";
 
+// The id of imputnet/uBlock's releases, which are also its component updates.
 inline constexpr char kUBlockOriginComponentId[] =
-    "blockjmkbacgjkknlgpkjjiijinjdanf";
+    "blockkimnmffmmiiiikgeeoohkcccoob";
 
 inline constexpr char kUblockOriginComponentIdHashed[] =
     // SHA1(kUBlockOriginComponentId)
-    "70C2895ED505C532A80761F0928B821B103D0786";
+    "02C0B2F3F914D3DA6E279A525613DEAD8002438C";
+
+// The id that uBlock Origin had before it came with component updates.
+// Profiles from back then keep its data under this id until they migrate.
+inline constexpr char kUBlockOriginLegacyComponentId[] =
+    "blockjmkbacgjkknlgpkjjiijinjdanf";
 
 }  // namespace helium
 
