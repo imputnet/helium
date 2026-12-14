@@ -45,6 +45,9 @@ inline constexpr char kHeliumUBlockAssetsEnabled[] =
 inline constexpr char kHeliumWebPushEnabled[] = "helium.services.web_push";
 
 inline constexpr char kHeliumPushServer[] = "helium.services.push_server";
+
+inline constexpr char kHeliumConnectivityCheckEnabled[] =
+    "helium.services.connectivity_check";
 }  // namespace prefs
 
 #endif  // COMPONENTS_HELIUM_SERVICES_PREF_NAMES_H_

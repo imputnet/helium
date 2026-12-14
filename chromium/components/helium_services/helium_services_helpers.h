@@ -20,6 +20,9 @@ const char kHeliumDummyOrigin[] =
 
 const char kHeliumDefaultPushServer[] = "wss://push.helium.computer/";
 
+const char kHeliumConnectivityCheckURL[] =
+    "http://heliumconnectivitycheck.com/connectivitycheck";
+
 bool ShouldAccessServices(const PrefService& prefs);
 
 COMPONENT_EXPORT(HELIUM) bool ShouldFetchBangs(const PrefService& prefs);
@@ -28,6 +31,7 @@ COMPONENT_EXPORT(HELIUM) bool ShouldAccessUpdateService(const PrefService& prefs
 COMPONENT_EXPORT(HELIUM) bool ShouldAccessComponentUpdateService(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) bool ShouldAccessUBlockAssets(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) bool ShouldAccessPushService(const PrefService& prefs);
+COMPONENT_EXPORT(HELIUM) bool ShouldAccessConnectivityCheck(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) GURL GetServicesBaseURL(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) GURL GetDummyURL();
 COMPONENT_EXPORT(HELIUM) GURL GetExtensionUpdateURL(const PrefService& prefs);
@@ -38,6 +42,7 @@ COMPONENT_EXPORT(HELIUM) bool IsHeliumComponentServerURL(const GURL& url);
 COMPONENT_EXPORT(HELIUM) GURL GetComponentUpdateURL(const PrefService* prefs);
 COMPONENT_EXPORT(HELIUM) GURL GetUBlockAssetsURL(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) GURL GetPushServiceURL(const PrefService& prefs);
+COMPONENT_EXPORT(HELIUM) GURL GetConnectivityCheckURL(const PrefService& prefs);
 COMPONENT_EXPORT(HELIUM) std::optional<GURL> GetValidUserOverridenURL(std::string_view user_url_);
 COMPONENT_EXPORT(HELIUM) void ConfigurePrefChangeRegistrarFor(std::string_view pref_name,
                             PrefChangeRegistrar& registrar, const base::RepeatingClosure& observer);
