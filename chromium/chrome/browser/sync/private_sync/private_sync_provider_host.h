@@ -5,6 +5,7 @@
 #ifndef CHROME_BROWSER_SYNC_PRIVATE_SYNC_PRIVATE_SYNC_PROVIDER_HOST_H_
 #define CHROME_BROWSER_SYNC_PRIVATE_SYNC_PRIVATE_SYNC_PROVIDER_HOST_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -96,6 +97,9 @@ class PrivateSyncProviderHost {
     virtual void OnVaultChanged(const std::string& provider_id,
                                 const std::string& vault_uuid) {}
   };
+
+  // Providers store and list vault names of up to this many UTF-8 bytes.
+  static constexpr size_t kMaximumVaultNameBytes = 128;
 
   virtual ~PrivateSyncProviderHost() = default;
 
