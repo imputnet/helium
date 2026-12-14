@@ -114,7 +114,7 @@ bool ShouldAccessUBlockAssets(const PrefService& prefs) {
 }
 
 bool ShouldAccessPushService(const PrefService& prefs) {
-  return ShouldAccessServices(prefs) &&
+  return ShouldAccessServices(prefs) && HasAcceptedSchema(prefs, 3) &&
          prefs.GetBoolean(prefs::kHeliumWebPushEnabled);
 }
 
