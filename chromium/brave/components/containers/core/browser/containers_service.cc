@@ -129,15 +129,17 @@ std::vector<mojom::ContainerPtr> ContainersService::GetContainers() const {
 }
 
 std::vector<std::string> ContainersService::GetUsedContainerIds() const {
-  if (orphaned_cleanup_state_ ==
-      OrphanedContainersCleanupState::kDiscoveringOrphans) {
-    return {};
-  }
-
   auto used_ids = base::ToVector(GetLocallyUsedContainersFromPrefs(*prefs_),
                                  [](const auto& c) { return c->id; });
   if (orphaned_cleanup_state_ ==
-      OrphanedContainersCleanupState::kRemovingOrphans) {
+      OrphanedContainersCleanupState::kDiscoveringOrphans) {
+    // Containers in the list are never orphans, so they can be used while
+    // the others may still be deleted.
+    std::erase_if(used_ids, [&](const std::string& id) {
+      return !GetContainerFromPrefs(*prefs_, id);
+    });
+  } else if (orphaned_cleanup_state_ ==
+             OrphanedContainersCleanupState::kRemovingOrphans) {
     std::erase_if(used_ids, [&](const std::string& id) {
       return orphaned_containers_pending_removal_.contains(id);
     });

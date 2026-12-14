@@ -23,6 +23,7 @@
 #include "components/keyed_service/core/keyed_service.h"
 #include "components/prefs/pref_change_registrar.h"
 #include "components/tabs/public/tab_interface.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "url/gurl.h"
 
 class BrowserWindowInterface;
@@ -63,6 +64,11 @@ class HeliumPinsService : public KeyedService,
 
   // KeyedService:
   void Shutdown() override;
+
+  // Returns the storage partition of the pin id's container, if it has one
+  // that can be used.
+  std::optional<content::StoragePartitionConfig> GetStoragePartitionConfig(
+      const std::string& id);
 
   // Replaces the URL of the pin id in the pin list and in all its tabs.
   void SetPinnedUrl(const std::string& id, const GURL& url);

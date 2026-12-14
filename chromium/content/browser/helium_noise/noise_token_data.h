@@ -9,9 +9,12 @@
 #ifndef CONTENT_BROWSER_HELIUM_NOISE_NOISE_TOKEN_DATA_H_
 #define CONTENT_BROWSER_HELIUM_NOISE_NOISE_TOKEN_DATA_H_
 
+#include <optional>
+
 #include "base/containers/flat_map.h"
 #include "base/supports_user_data.h"
 #include "content/common/content_export.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "third_party/blink/public/common/helium_noise/noise_token.h"
 
 namespace blink {
@@ -45,6 +48,7 @@ class CONTENT_EXPORT HeliumNoiseTokenData
   // random value will be used instead.
   static blink::HeliumNoiseTokenMap GetTokens(
       BrowserContext* context,
+      const StoragePartitionConfig& storage_partition_config,
       const net::SchemefulSite& top_level_site);
 
   // Gets the noise tokens for a main frame document with `origin`. Opaque
@@ -53,6 +57,7 @@ class CONTENT_EXPORT HeliumNoiseTokenData
   // noising is disabled for the origin.
   static blink::HeliumNoiseTokenMap GetTokensForMainFrame(
       BrowserContext* context,
+      const StoragePartitionConfig& storage_partition_config,
       const url::Origin& origin);
 
   // Gets the noise tokens for a service worker with `storage_key`. Service
@@ -61,18 +66,26 @@ class CONTENT_EXPORT HeliumNoiseTokenData
   // map if noising is disabled for the worker's top-level context.
   static blink::HeliumNoiseTokenMap GetTokensForWorker(
       BrowserContext* context,
+      const StoragePartitionConfig& storage_partition_config,
       const blink::StorageKey& storage_key);
 
-  // Regenerates all noise tokens, returning a HeliumNoiseTokenData instance.
-  static HeliumNoiseTokenData* RegenerateTokens(BrowserContext* context);
+  // Regenerates the noise tokens of the StoragePartition with
+  // `storage_partition_config`, or of all of them if it's not set.
+  static void RegenerateTokens(
+      BrowserContext* context,
+      const std::optional<StoragePartitionConfig>& storage_partition_config);
 
  private:
   // Helper to get or create HeliumNoiseTokenData for a BrowserContext.
   static HeliumNoiseTokenData* GetBrowserTokens(
       BrowserContext* context);
 
-  // Map of noise tokens per feature for a BrowserContext.
-  base::flat_map<blink::HeliumNoiseFeature, blink::HeliumNoiseToken>
+  // Gets or creates the noise tokens of a StoragePartition.
+  const blink::HeliumNoiseTokenMap& GetSessionTokens(
+      const StoragePartitionConfig& storage_partition_config);
+
+  // Map of noise tokens per feature for each StoragePartition.
+  base::flat_map<StoragePartitionConfig, blink::HeliumNoiseTokenMap>
       session_tokens_;
 };
 

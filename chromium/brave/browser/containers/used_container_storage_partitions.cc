@@ -7,31 +7,35 @@
 
 #include <string>
 
-#include "base/check.h"
 #include "base/containers/to_vector.h"
 #include "brave/browser/containers/containers_service_factory.h"
 #include "brave/components/containers/content/browser/storage_partition_utils.h"
 #include "brave/components/containers/core/browser/containers_service.h"
-#include "brave/components/containers/core/common/features.h"
+#include "brave/components/containers/core/browser/pref_names.h"
 #include "chrome/browser/profiles/profile.h"
+#include "components/prefs/pref_service.h"
 #include "content/public/browser/storage_partition_config.h"
 
 namespace containers {
 
 std::vector<content::StoragePartitionConfig>
 GetUsedContainerStoragePartitionConfigs(Profile* profile) {
-  CHECK(base::FeatureList::IsEnabled(features::kContainers));
-
   if (!profile) {
     return {};
   }
 
-  ContainersService* service = ContainersServiceFactory::GetForProfile(profile);
-  if (!service) {
-    return {};
+  std::vector<std::string> ids;
+  if (ContainersService* service =
+          ContainersServiceFactory::GetForProfile(profile)) {
+    ids = service->GetUsedContainerIds();
+  } else {
+    for (const auto item :
+         profile->GetPrefs()->GetDict(prefs::kLocallyUsedContainers)) {
+      ids.push_back(item.first);
+    }
   }
 
-  return base::ToVector(service->GetUsedContainerIds(),
+  return base::ToVector(ids,
                         [&](const std::string& id) {
                           return content::StoragePartitionConfig::Create(
                               profile, kContainersStoragePartitionDomain, id,
