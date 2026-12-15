@@ -48,9 +48,9 @@
      "flag.",
      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoise)},
     {helium::kHeliumNoiseCanvasCommandLine,
-     "[Helium Noise] Canvas pixel noising",
-     "Adds insignificant noise to canvas pixels during readback to deceive "
-     "canvas-based fingerprinting. Helium flag.",
+     "[Helium Noise] Canvas text noising",
+     "Adds insignificant noise to the edges of text drawn on canvases to "
+     "deceive canvas-based fingerprinting. Helium flag.",
      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseCanvas)},
     {helium::kHeliumNoiseAudioCommandLine,
      "[Helium Noise] Jitter audio context data",
