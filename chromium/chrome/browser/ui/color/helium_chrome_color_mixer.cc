@@ -38,6 +38,7 @@ void AddDefaultThemeColors(ui::ColorMixer& mixer,
                                         : ui::ColorTransform(kColorToolbar);
   mixer[kColorToolbarSeparatorDefault] =
       ui::AlphaBlend(kColorToolbarButtonIcon, toolbar_separator_bg, 0x3A);
+  mixer[kColorInfoBarBackground] = {kColorToolbar};
 
   // Let frame materials show through the location bar and its matching tabs.
   const SkAlpha location_bar_alpha =
