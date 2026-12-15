@@ -94,6 +94,44 @@ void AddDefaultThemeColors(ui::ColorMixer& mixer,
   }
 }
 
+// Used if the contrast is increased in the system settings, except on platforms
+// where the system also provides the colors. Everything keeps the colors of the
+// current theme, but text is as readable as possible, and the active tab has an
+// outline. Its background can't have enough contrast with both the frame and
+// the text of the tab.
+void AddHighContrastColors(ui::ColorMixer& mixer, bool dark_mode) {
+  if (dark_mode) {
+    mixer[ui::kColorFrameActive] = {ui::kColorSysHeader};
+    mixer[kColorTabBackgroundActiveFrameActive] = {ui::kColorSysBase};
+  }
+  mixer[kColorTabBackgroundActiveFrameInactive] = {
+      kColorTabBackgroundActiveFrameActive};
+  for (const ui::ColorId id : {kColorTabBackgroundSelectedFrameActive,
+                               kColorTabBackgroundSelectedFrameInactive,
+                               kColorTabBackgroundSelectedHoverFrameActive,
+                               kColorTabBackgroundSelectedHoverFrameInactive}) {
+    mixer[id] = {kColorTabBackgroundActiveFrameActive};
+  }
+  mixer[kColorTabForegroundActiveFrameActive] =
+      ui::GetColorWithMaxContrast(kColorTabBackgroundActiveFrameActive);
+
+  // Text, icons and separators on the frame.
+  mixer[kColorToolbarText] = ui::GetColorWithMaxContrast(kColorToolbar);
+  for (const ui::ColorId id :
+       {kColorFrameCaptionActive, kColorFrameCaptionInactive,
+        kColorInfoBarContentAreaSeparator, kColorLocationBarBorder,
+        kColorNewTabButtonCRForegroundFrameActive,
+        kColorNewTabButtonCRForegroundFrameInactive,
+        kColorTabForegroundInactiveFrameActive, kColorTabOutline,
+        kColorToolbarButtonIcon, kColorToolbarButtonText,
+        kColorToolbarContentAreaSeparator,
+        kColorToolbarExtensionSeparatorEnabled}) {
+    mixer[id] = {kColorToolbarText};
+  }
+  mixer[kColorToolbarButtonIconInactive] =
+      ui::BlendForMinContrast(ui::kColorSysOnSurfaceSubtle, kColorToolbar);
+}
+
 }  // namespace
 
 void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
@@ -107,6 +145,9 @@ void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
   mixer[kColorBookmarkManagerItemBackgroundSelected] =
       ui::SetAlpha(ui::kColorSysOnSurface, dark_mode ? 0x29 : 0x1A);
 
+  // Only visible if the contrast is increased.
+  mixer[kColorTabOutline] = {SK_ColorTRANSPARENT};
+
   // The content area separator blended with the toolbar, so that it's opaque.
   mixer[kColorToolbarContentAreaSeparatorSolid] = ui::GetResultingPaintColor(
       kColorToolbarContentAreaSeparator, kColorToolbar);
@@ -116,4 +157,7 @@ void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
   }
 
   AddDefaultThemeColors(mixer, key, dark_mode);
+  if (ShouldApplyHighContrastColors(key)) {
+    AddHighContrastColors(mixer, dark_mode);
+  }
 }
