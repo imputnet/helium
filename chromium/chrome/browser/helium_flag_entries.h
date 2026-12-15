@@ -62,6 +62,11 @@
      "Randomizes the number of cores returned by "
      "`navigator.hardwareConcurrency` in a reasonable range. Helium flag.",
      kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseCpuCores)},
+    {helium::kHeliumNoiseGpuModelCommandLine,
+     "[Helium Noise] Generalize GPU model",
+     "Reports the most common GPU model of the same vendor and generation "
+     "through WebGL in place of the exact one. Helium flag.",
+     kOsAll, FEATURE_VALUE_TYPE(blink::features::kHeliumNoiseGpuModel)},
     {"helium-containers", "Container tabs",
      "Lets tabs be opened in containers, which keep cookies and other site "
      "data separate from each other and from regular tabs. Helium flag.",
