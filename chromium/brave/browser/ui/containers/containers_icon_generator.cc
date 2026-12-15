@@ -153,15 +153,15 @@ const gfx::VectorIcon& GetVectorIconFromIconType(mojom::Icon icon) {
     case mojom::Icon::kBanking:
       return kCreditCardIcon;
     case mojom::Icon::kStar:
-      return vector_icons::kStarFilledIcon;
+      return kStarIcon;
     case mojom::Icon::kTravel:
-      return vector_icons::kFlightIcon;
+      return kContainerFlightIcon;
     case mojom::Icon::kSchool:
       return vector_icons::kLightbulb2Icon;
     case mojom::Icon::kPrivate:
       return kIncognitoIcon;
     case mojom::Icon::kMessaging:
-      return vector_icons::kMailFilledIcon;
+      return vector_icons::kMailIcon;
   }
 
   if (icon < mojom::Icon::kMinValue || icon > mojom::Icon::kMaxValue) {
