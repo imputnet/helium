@@ -9,6 +9,7 @@
 
 #include "base/base64.h"
 #include "base/feature_list.h"
+#include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
 #include "base/no_destructor.h"
@@ -234,9 +235,10 @@ class CoordinatorFactory final : public ProfileKeyedServiceFactory {
       return nullptr;
     }
 
+    Profile* profile = Profile::FromBrowserContext(context);
     return std::make_unique<PrivateSyncCoordinator>(
-        *Profile::FromBrowserContext(context)->GetPrefs(), *providers,
-        *g_browser_process->os_crypt_async());
+        *profile->GetPrefs(), profile->GetPath().AppendASCII("Private Sync"),
+        *providers, *g_browser_process->os_crypt_async());
   }
 };
 
@@ -283,9 +285,13 @@ ProfileKeyedServiceFactory* PrivateSyncCoordinator::GetFactory() {
 
 PrivateSyncCoordinator::PrivateSyncCoordinator(
     PrefService& prefs,
+    base::FilePath state_directory,
     PrivateSyncProviderHost& providers,
     os_crypt_async::OSCryptAsync& os_crypt)
-    : prefs_(prefs), providers_(providers), os_crypt_(os_crypt) {
+    : prefs_(prefs),
+      state_directory_(std::move(state_directory)),
+      providers_(providers),
+      os_crypt_(os_crypt) {
   providers_observation_.Observe(&providers);
 }
 
@@ -373,7 +379,8 @@ PrivateSyncCoordinator::CreateBackend(
       base::BindRepeating(
           &PersistCheckpoint, ui_task_runner, encryptor,
           base::BindRepeating(&PrivateSyncCoordinator::OnCheckpointAdvanced,
-                              weak_ptr_factory_.GetWeakPtr(), configuration)));
+                              weak_ptr_factory_.GetWeakPtr(), configuration)),
+      state_directory_.AppendASCII("State"));
   crypto::SecureZeroBuffer(base::as_writable_byte_span(*vault_key));
   if (!store.has_value()) {
     return nullptr;
@@ -844,6 +851,9 @@ void PrivateSyncCoordinator::Retry() {
 void PrivateSyncCoordinator::Disconnect() {
   if (private_sync_prefs::IsConfigured(*prefs_)) {
     private_sync_prefs::ClearConfiguration(*prefs_);
+    base::ThreadPool::PostTask(
+        FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
+        base::GetDeletePathRecursivelyCallback(state_directory_));
     last_error_.reset();
     last_checkpoint_.Clear();
     last_state_.reset();

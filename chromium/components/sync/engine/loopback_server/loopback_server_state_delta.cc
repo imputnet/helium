@@ -9,12 +9,17 @@
 #include <utility>
 #include <vector>
 
+#include "base/check.h"
 #include "base/compiler_specific.h"
 #include "base/memory/raw_span.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/strings/string_number_conversions.h"
+#include "components/sync/base/data_type.h"
 #include "components/sync/engine/loopback_server/loopback_server_entity.h"
+#include "components/sync/engine/loopback_server/loopback_server_paged_entities.h"
 #include "components/sync/engine/loopback_server/loopback_server_state_delta.pb.h"
 #include "components/sync/protocol/loopback_server.pb.h"
+#include "components/sync/protocol/sync.pb.h"
 #include "third_party/protobuf/src/google/protobuf/io/coded_stream.h"
 #include "third_party/protobuf/src/google/protobuf/io/zero_copy_stream_impl_lite.h"
 
@@ -33,6 +38,8 @@ constexpr uint32_t kFormatVersion = 1;
 constexpr size_t kRetainedBookmarkTombstones = 1024;
 // Bounds the size of each update response.
 constexpr int kGetUpdatesBatchSize = 1000;
+// Kept on disk, and loaded by the commands that need it.
+constexpr DataType kPagedType = HISTORY;
 
 class ReaderInput final : public google::protobuf::io::CopyingInputStream {
  public:
@@ -126,6 +133,36 @@ RecordResult ReadRecord(ZeroCopyInputStream& stream, MessageLite& message) {
   return RecordResult::kRead;
 }
 
+bool WriteRawRecord(ZeroCopyOutputStream& stream,
+                    base::span<const uint8_t> record) {
+  if (!base::IsValueInRangeForNumericType<int>(record.size())) {
+    return false;
+  }
+
+  CodedOutputStream output(&stream);
+  output.WriteVarint32(static_cast<uint32_t>(record.size()));
+  output.WriteRaw(record.data(), base::checked_cast<int>(record.size()));
+  return !output.HadError();
+}
+
+// History without a visit time is collected right away, and deletions never.
+std::optional<base::Time> GetVisitTime(const LoopbackServerEntity& entity) {
+  if (entity.IsDeleted()) {
+    return std::nullopt;
+  }
+
+  return base::Time::FromDeltaSinceWindowsEpoch(
+      base::Microseconds(entity.GetHistoryVisitTime().value_or(0)));
+}
+
+// The entity version in a LoopbackServer progress token, which may carry a
+// migration version before a slash.
+int64_t GetTokenVersion(const std::string& token) {
+  int64_t version = 0;
+  base::StringToInt64(token.substr(token.find('/') + 1), &version);
+  return version;
+}
+
 bool WriteRecord(ZeroCopyOutputStream& stream, const MessageLite& message) {
   const size_t size = message.ByteSizeLong();
   if (!base::IsValueInRangeForNumericType<int>(size)) {
@@ -139,7 +176,10 @@ bool WriteRecord(ZeroCopyOutputStream& stream, const MessageLite& message) {
 
 }  // namespace
 
-LoopbackServerVaultState::LoopbackServerVaultState() {
+LoopbackServerVaultState::LoopbackServerVaultState(
+    const base::FilePath& path,
+    const SyncVaultCryptographer& cryptographer)
+    : history_(std::make_unique<PagedEntityStore>(path, cryptographer)) {
   // The vault is shared by several clients.
   server_.EnableStrongConsistencyWithConflictDetectionModel();
   server_.SetMaxGetUpdatesBatchSize(kGetUpdatesBatchSize);
@@ -147,25 +187,125 @@ LoopbackServerVaultState::LoopbackServerVaultState() {
 
 LoopbackServerVaultState::~LoopbackServerVaultState() = default;
 
-void LoopbackServerVaultState::CollectGarbage(base::Time history_cutoff) {
-  const int64_t cutoff_micros =
-      history_cutoff.ToDeltaSinceWindowsEpoch().InMicroseconds();
-  std::vector<int64_t> tombstone_versions;
+size_t LoopbackServerVaultState::entity_count() {
+  return server_.entities_.size() + history_->Count();
+}
+
+bool LoopbackServerVaultState::failed() const {
+  return history_->failed();
+}
+
+net::HttpStatusCode LoopbackServerVaultState::HandleCommand(
+    const sync_pb::ClientToServerMessage& message,
+    sync_pb::ClientToServerResponse* response) {
+  LoadHistory(message);
+  if (failed()) {
+    return net::HTTP_INTERNAL_SERVER_ERROR;
+  }
+
+  // Clearing the server replaces its keys, even when its new birthday falls in
+  // the same millisecond.
+  const std::vector<std::vector<uint8_t>> keys = server_.keystore_keys_;
+  const net::HttpStatusCode status = server_.HandleCommand(message, response);
+  if (server_.keystore_keys_ != keys) {
+    // The server data was cleared, including what is stored on disk.
+    history_->Clear();
+  }
+
+  if (!HasChanges()) {
+    UnloadHistory();
+  }
+
+  return status;
+}
+
+void LoopbackServerVaultState::LoadHistory(
+    const sync_pb::ClientToServerMessage& message) {
+  if (message.has_commit()) {
+    for (const sync_pb::SyncEntity& entry : message.commit().entries()) {
+      if (GetDataTypeFromSpecifics(entry.specifics()) != kPagedType) {
+        continue;
+      }
+
+      // New entities get their ID from their client tag.
+      const std::string id = entry.version() == 0
+                                 ? LoopbackServerEntity::CreateId(
+                                       kPagedType, entry.client_tag_hash(),
+                                       server_.GetMigrationVersion(kPagedType))
+                                 : entry.id_string();
+      if (std::optional<std::vector<uint8_t>> record = history_->Get(id)) {
+        LoadHistoryRecord(*record);
+      }
+    }
+  }
+
+  if (message.has_get_updates()) {
+    for (const sync_pb::DataTypeProgressMarker& marker :
+         message.get_updates().from_progress_marker()) {
+      if (GetDataTypeFromSpecificsFieldNumber(marker.data_type_id()) !=
+          kPagedType) {
+        continue;
+      }
+
+      // The server sends the oldest changes first, and needs one more to
+      // tell that more remain.
+      history_->ForEachNewerThan(
+          GetTokenVersion(marker.token()), kGetUpdatesBatchSize + 1,
+          [&](const std::string&, std::vector<uint8_t> record) {
+            LoadHistoryRecord(record);
+            return true;
+          });
+    }
+  }
+}
+
+void LoopbackServerVaultState::LoadHistoryRecord(
+    base::span<const uint8_t> serialized) {
+  // Records are encrypted, so a bad one is a bug rather than corruption.
+  sync_pb::LoopbackServerEntity record;
+  CHECK(record.ParseFromArray(serialized.data(),
+                              base::checked_cast<int>(serialized.size())));
+  std::unique_ptr<LoopbackServerEntity> entity =
+      CreateEntity(record, 0, server_.version_);
+  CHECK(entity);
+
+  const std::string id = entity->GetId();
+  server_.entities_[id] = std::move(entity);
+}
+
+void LoopbackServerVaultState::UnloadHistory() {
+  history_->BeginWrites();
   std::erase_if(server_.entities_, [&](const auto& entry) {
     const LoopbackServerEntity& entity = *entry.second;
-    if (entity.GetDataType() == BOOKMARKS && entity.IsDeleted()) {
-      tombstone_versions.push_back(entity.GetVersion());
-    }
-    if (entity.GetDataType() != HISTORY || entity.IsDeleted()) {
+    if (entity.GetDataType() != kPagedType) {
       return false;
     }
-    const std::optional<int64_t> visit_time = entity.GetHistoryVisitTime();
-    if (visit_time && *visit_time >= cutoff_micros) {
-      return false;
+
+    // The file holds written history, so only newer history changed.
+    if (entity.GetVersion() > written_version_) {
+      sync_pb::LoopbackServerEntity record;
+      entity.SerializeAsLoopbackServerEntity(&record);
+      history_->Put(entry.first, entity.GetVersion(), GetVisitTime(entity),
+                    base::as_byte_span(record.SerializeAsString()));
     }
-    removed_entity_ids_.insert(entry.first);
+
     return true;
   });
+
+  history_->EndWrites();
+}
+
+void LoopbackServerVaultState::CollectGarbage(base::Time history_cutoff) {
+  for (std::string& id : history_->DeleteVisitsBefore(history_cutoff)) {
+    removed_entity_ids_.insert(std::move(id));
+  }
+
+  std::vector<int64_t> tombstone_versions;
+  for (const auto& [id, entity] : server_.entities_) {
+    if (entity->GetDataType() == BOOKMARKS && entity->IsDeleted()) {
+      tombstone_versions.push_back(entity->GetVersion());
+    }
+  }
 
   if (tombstone_versions.size() <= kRetainedBookmarkTombstones) {
     return;
@@ -221,6 +361,7 @@ LoopbackServerVaultState::ReadResult LoopbackServerVaultState::Read(
   auto& entities = server_.entities_;
   if (snapshot) {
     entities.clear();
+    history_->Clear();
   } else if (header.store_birthday() != server_.store_birthday_ ||
              header.bookmarks_migrated_to_client_tag_hash() !=
                  server_.bookmarks_migrated_to_client_tag_hash_ ||
@@ -237,28 +378,12 @@ LoopbackServerVaultState::ReadResult LoopbackServerVaultState::Read(
       }
     }
   }
-  for (const std::string& id : header.removed_entity_ids()) {
-    entities.erase(id);
-  }
 
-  // A delta only holds entities that changed after the state it follows.
-  const int64_t first_version = snapshot ? 0 : server_.version_ + 1;
-  while (true) {
-    sync_pb::LoopbackServerEntity record;
-    const RecordResult result = ReadRecord(stream, record);
-    if (result == RecordResult::kEnd) {
-      break;
-    }
-    if (result == RecordResult::kMalformed) {
-      return ReadResult::kMalformed;
-    }
-    std::unique_ptr<LoopbackServerEntity> entity =
-        CreateEntity(record, first_version, header.last_version_assigned());
-    if (!entity) {
-      return ReadResult::kMalformed;
-    }
-    const std::string id = entity->GetId();
-    entities[id] = std::move(entity);
+  history_->BeginWrites();
+  const ReadResult result = ReadEntities(stream, header);
+  history_->EndWrites();
+  if (result != ReadResult::kSuccess) {
+    return result;
   }
 
   server_.store_birthday_ = header.store_birthday();
@@ -272,7 +397,51 @@ LoopbackServerVaultState::ReadResult LoopbackServerVaultState::Read(
     server_.keystore_keys_.emplace_back(key.begin(), key.end());
   }
   MarkWritten();
-  return ReadResult::kSuccess;
+  return failed() ? ReadResult::kStorageError : ReadResult::kSuccess;
+}
+
+LoopbackServerVaultState::ReadResult LoopbackServerVaultState::ReadEntities(
+    ZeroCopyInputStream& stream,
+    const sync_pb::LoopbackServerStateHeader& header) {
+  for (const std::string& id : header.removed_entity_ids()) {
+    if (!server_.entities_.erase(id)) {
+      history_->Delete(id);
+    }
+  }
+
+  // A delta only holds entities that changed after the state it follows.
+  const int64_t first_version = header.snapshot() ? 0 : server_.version_ + 1;
+  while (true) {
+    // Stop downloading the payload once history can't be stored.
+    if (failed()) {
+      return ReadResult::kStorageError;
+    }
+
+    sync_pb::LoopbackServerEntity record;
+    const RecordResult result = ReadRecord(stream, record);
+    if (result == RecordResult::kEnd) {
+      return ReadResult::kSuccess;
+    }
+
+    if (result == RecordResult::kMalformed) {
+      return ReadResult::kMalformed;
+    }
+
+    std::unique_ptr<LoopbackServerEntity> entity =
+        CreateEntity(record, first_version, header.last_version_assigned());
+    if (!entity) {
+      return ReadResult::kMalformed;
+    }
+
+    const std::string id = entity->GetId();
+    if (entity->GetDataType() == kPagedType) {
+      server_.entities_.erase(id);
+      history_->Put(id, entity->GetVersion(), GetVisitTime(*entity),
+                    base::as_byte_span(record.SerializeAsString()));
+    } else {
+      server_.entities_[id] = std::move(entity);
+    }
+  }
 }
 
 bool LoopbackServerVaultState::WriteSnapshot(Writer writer) const {
@@ -285,6 +454,9 @@ bool LoopbackServerVaultState::WriteDelta(Writer writer) const {
 }
 
 void LoopbackServerVaultState::MarkWritten() {
+  // This stores the history newer than the written version.
+  UnloadHistory();
+
   written_birthday_ = server_.store_birthday_;
   written_version_ = server_.version_;
   written_keystore_keys_ = server_.keystore_keys_;
@@ -315,6 +487,21 @@ bool LoopbackServerVaultState::Write(bool snapshot, Writer writer) const {
   if (!WriteRecord(stream, header)) {
     return false;
   }
+
+  if (snapshot) {
+    // History that is loaded is written below, possibly changed.
+    bool written = true;
+    history_->ForEach([&](const std::string& id, std::vector<uint8_t> record) {
+      written =
+          server_.entities_.contains(id) || WriteRawRecord(stream, record);
+      return written;
+    });
+
+    if (!written || failed()) {
+      return false;
+    }
+  }
+
   for (const auto& [id, entity] : server_.entities_) {
     if (!snapshot && entity->GetVersion() <= written_version_) {
       continue;

@@ -65,8 +65,7 @@ HttpResponse SyncVaultConnectionManager::PostBuffer(
                          history::kHistoryExpirationThreshold);
 
     sync_pb::ClientToServerResponse response;
-    const net::HttpStatusCode status =
-        state.server().HandleCommand(message, &response);
+    const net::HttpStatusCode status = state.HandleCommand(message, &response);
     if (status != net::HTTP_OK) {
       // The command may have been applied partially.
       vault_store_->Discard();
