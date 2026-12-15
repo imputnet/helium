@@ -1,0 +1,110 @@
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -82,9 +82,16 @@ std::unique_ptr<WebContents> CreateResto
+   WebContents::CreateParams create_params(browser->GetProfile());
+   // Tabs from a container go back into it. WebUI gets its site when it
+   // navigates, see https://crrev.com/c/8287626.
+-  if (auto storage_partition_config =
+-          containers::GetStoragePartitionConfigToRestore(
+-              browser->GetProfile(), navigations, selected_navigation)) {
++  std::optional<content::StoragePartitionConfig> storage_partition_config =
++      containers::GetStoragePartitionConfigToRestore(
++          browser->GetProfile(), navigations, selected_navigation);
++  if (!storage_partition_config) {
++    storage_partition_config =
++        helium_pins::HeliumPinsTabController::GetRestoredStoragePartitionConfig(
++            browser->GetProfile(), extra_data);
++  }
++
++  if (storage_partition_config) {
+     const GURL& url = navigations[selected_navigation].virtual_url();
+     const bool assign_site = !content::HasWebUIScheme(url) &&
+                              content::SiteInstance::ShouldAssignSiteForURL(url);
+@@ -333,11 +340,20 @@ WebContents* AddDeferredTab(BrowserWindo
+                             const GURL& url,
+                             const std::u16string& title,
+                             int tab_index,
+-                            bool pin) {
++                            bool pin,
++                            const content::StoragePartitionConfig*
++                                storage_partition_config) {
+   SerializedNavigationEntry navigation;
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+   navigation.set_title(title);
++
++  if (storage_partition_config) {
++    navigation.set_storage_partition_key(
++        {storage_partition_config->partition_domain(),
++         storage_partition_config->partition_name()});
++  }
++
+   return AddRestoredTab(
+       browser, base::span_from_ref(navigation), tab_index,
+       /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -18,6 +18,7 @@ class GURL;
+ 
+ namespace content {
+ class SessionStorageNamespaceHandle;
++class StoragePartitionConfig;
+ class WebContents;
+ }  // namespace content
+ 
+@@ -74,11 +75,14 @@ content::WebContents* AddRestoredTab(
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
+ // is pinned. Returns the WebContents of the tab.
++// The tab uses storage_partition_config's storage partition, if given.
+ content::WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+                                      const GURL& url,
+                                      const std::u16string& title,
+                                      int tab_index,
+-                                     bool pin);
++                                     bool pin,
++                                     const content::StoragePartitionConfig*
++                                         storage_partition_config);
+ 
+ // Replaces the state of the currently selected tab with the session
+ // history restored from the SessionRestore and TabRestoreService systems.
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -19,6 +19,7 @@
+ #include "base/functional/bind.h"
+ #include "base/not_fatal_until.h"
+ #include "base/time/time.h"
++#include "base/types/optional_util.h"
+ #include "base/version.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/platform_apps/install_chrome_app.h"
+@@ -444,7 +445,7 @@ BrowserWindowInterface* StartupBrowserCr
+       chrome::AddDeferredTab(
+           browser, tab.url, /*title=*/std::u16string(),
+           browser->GetTabStripModel()->IndexOfFirstNonPinnedTab(),
+-          /*pin=*/true);
++          /*pin=*/true, base::OptionalToPtr(tab.storage_partition_config));
+       continue;
+     }
+ 
+@@ -733,7 +734,9 @@ StartupBrowserCreatorImpl::DetermineStar
+     std::erase_if(prefs_tabs, [&pinned_tabs](const StartupTab& pref_tab) {
+       return std::ranges::any_of(pinned_tabs,
+                                  [&pref_tab](const StartupTab& pinned_tab) {
+-                                   return pref_tab.url == pinned_tab.url;
++                                   return pref_tab.url == pinned_tab.url &&
++                                          pinned_tab.storage_partition_config ==
++                                              pref_tab.storage_partition_config;
+                                  });
+     });
+ 
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -555,6 +555,7 @@ if (!is_android) {
+       ":tabs",
+       ":utils",
+       "//brave/browser/containers",
++      "//brave/components/containers/content/browser",
+       "//brave/components/containers/core/common",
+       "//chrome/app:command_ids",
+       "//chrome/app/vector_icons",

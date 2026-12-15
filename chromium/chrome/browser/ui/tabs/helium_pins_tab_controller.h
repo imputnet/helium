@@ -6,14 +6,18 @@
 #define CHROME_BROWSER_UI_TABS_HELIUM_PINS_TAB_CONTROLLER_H_
 
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "base/callback_list.h"
 #include "base/memory/raw_ref.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
 #include "url/gurl.h"
+
+class Profile;
 
 namespace content {
 class WebContents;
@@ -42,6 +46,13 @@ class HeliumPinsTabController : public content::WebContentsObserver {
   // controller is created.
   static void StashRestoredState(
       content::WebContents* contents,
+      const std::map<std::string, std::string>& extra_data);
+
+  // Returns the storage partition of the container of the pin that a restored
+  // tab with extra_data belongs to, if any.
+  static std::optional<content::StoragePartitionConfig>
+  GetRestoredStoragePartitionConfig(
+      Profile* profile,
       const std::map<std::string, std::string>& extra_data);
 
   // Returns the session extra data for the tab holding contents, or an empty

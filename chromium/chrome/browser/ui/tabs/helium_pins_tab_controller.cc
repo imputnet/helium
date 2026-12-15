@@ -109,6 +109,21 @@ void HeliumPinsTabController::StashRestoredState(
 }
 
 // static
+std::optional<content::StoragePartitionConfig>
+HeliumPinsTabController::GetRestoredStoragePartitionConfig(
+    Profile* profile,
+    const std::map<std::string, std::string>& extra_data) {
+  const std::string id = FindValue(extra_data, kPinIdKey);
+  HeliumPinsService* const service =
+      PinnedTabServiceFactory::GetForProfile(profile);
+  if (id.empty() || !service) {
+    return std::nullopt;
+  }
+
+  return service->GetStoragePartitionConfig(id);
+}
+
+// static
 std::map<std::string, std::string> HeliumPinsTabController::GetSessionExtraData(
     content::WebContents* contents) {
   HeliumPinsTabController* const controller =

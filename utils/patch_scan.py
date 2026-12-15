@@ -51,6 +51,7 @@ def _header_path(line):
 
 def _scan_patch(patch_path, scan):
     current = previous = ''
+    added_sources, removed_sources = set(), set()
 
     with patch_path.open(encoding=ENCODING) as patch_file:
         for line in patch_file:
@@ -63,10 +64,14 @@ def _scan_patch(patch_path, scan):
 
                 current = name.partition('/')[2]
                 scan.touched.add(current)
-            elif line.startswith('+') and current.endswith(_GN_SUFFIXES):
-                scan.gn_sources.update(_gn_sources(line, PurePosixPath(current).parent))
+            elif line.startswith(('+', '-')) and current.endswith(_GN_SUFFIXES):
+                names = added_sources if line.startswith('+') else removed_sources
+                names.update(_gn_sources(line, PurePosixPath(current).parent))
 
             previous = line
+
+    # Reformatting a GN list can remove and re-add existing entries.
+    scan.gn_sources.update(added_sources - removed_sources)
 
 
 def scan_patches(patches_dirs):
@@ -74,7 +79,7 @@ def scan_patches(patches_dirs):
     Scans the patches in the series of each directory.
 
     Returns a PatchScan: files the patches touch, files they add, and source
-    files listed in lines they add to GN files.
+    files they newly list in GN files.
     """
     scan = PatchScan(set(), set(), set())
     seen = set()

@@ -14,8 +14,8 @@ class Profile;
 
 namespace containers {
 
-// Returns StoragePartitionConfig for each locally used container. Returns an
-// empty vector when the ContainersService is unavailable.
+// Returns StoragePartitionConfig for each locally used container, including
+// when containers are turned off.
 std::vector<content::StoragePartitionConfig>
 GetUsedContainerStoragePartitionConfigs(Profile* profile);
 
