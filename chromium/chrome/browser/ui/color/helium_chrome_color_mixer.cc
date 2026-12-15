@@ -102,6 +102,11 @@ void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
       key.color_mode == ui::ColorProviderKey::ColorMode::kDark;
   ui::ColorMixer& mixer = provider->AddMixer();
 
+  // Translucent, because the default color is the same as the background of the
+  // list in some themes.
+  mixer[kColorBookmarkManagerItemBackgroundSelected] =
+      ui::SetAlpha(ui::kColorSysOnSurface, dark_mode ? 0x29 : 0x1A);
+
   // The content area separator blended with the toolbar, so that it's opaque.
   mixer[kColorToolbarContentAreaSeparatorSolid] = ui::GetResultingPaintColor(
       kColorToolbarContentAreaSeparator, kColorToolbar);
