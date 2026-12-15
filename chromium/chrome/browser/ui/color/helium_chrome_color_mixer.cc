@@ -149,6 +149,18 @@ void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
   // Only visible if the contrast is increased.
   mixer[kColorTabOutline] = {SK_ColorTRANSPARENT};
 
+  // The status bubble looks like the address bar, with the text of the active
+  // tab. kColorStatusBubbleShadow is the color of its outline.
+  mixer[kColorStatusBubbleBackgroundFrameActive] = {
+      ui::kColorSysOmniboxContainer};
+  mixer[kColorStatusBubbleBackgroundFrameInactive] = {
+      kColorStatusBubbleBackgroundFrameActive};
+  mixer[kColorStatusBubbleForegroundFrameActive] = {
+      kColorTabForegroundActiveFrameActive};
+  mixer[kColorStatusBubbleForegroundFrameInactive] = {
+      kColorTabForegroundActiveFrameInactive};
+  mixer[kColorStatusBubbleShadow] = {kColorToolbarSeparator};
+
   // The content area separator blended with the toolbar, so that it's opaque.
   mixer[kColorToolbarContentAreaSeparatorSolid] = ui::GetResultingPaintColor(
       kColorToolbarContentAreaSeparator, kColorToolbar);
