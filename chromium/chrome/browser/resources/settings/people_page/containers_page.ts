@@ -7,10 +7,13 @@ import 'chrome://resources/cr_elements/cr_dialog/cr_dialog.js';
 import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import 'chrome://resources/cr_elements/cr_input/cr_input.js';
+import 'chrome://resources/cr_elements/icons.html.js';
 import '/shared/settings/md_select.css.js';
 import '../controls/settings_toggle_button.js';
+import '../icons.html.js';
 import '../settings_page/settings_section.js';
 import '../settings_shared.css.js';
+import './containers_icons.html.js';
 
 import {PrefServiceObserverMixin} from '/shared/settings/prefs2/pref_service_observer_mixin.js';
 import {getTabGroupColorVar} from '/tab_group_shared/tab_group_color_helper.js';
@@ -48,16 +51,17 @@ const ICONS = new Map<Icon, {icon: string, label: string}>([
   ],
   [Icon.kWork, {icon: 'settings20:work', label: 'containersIconWork'}],
   [
-    Icon.kShopping, {icon: 'settings20:orders', label: 'containersIconShopping'}
+    Icon.kShopping,
+    {icon: 'settings20:shopping-bag', label: 'containersIconShopping'}
   ],
-  [Icon.kSocial, {icon: 'cr:group-filled', label: 'containersIconSocial'}],
+  [Icon.kSocial, {icon: 'containers:group', label: 'containersIconSocial'}],
   [Icon.kEvents, {icon: 'cr:schedule', label: 'containersIconEvents'}],
   [
     Icon.kBanking,
     {icon: 'settings20:credit-card', label: 'containersIconBanking'}
   ],
-  [Icon.kStar, {icon: 'cr:star-filled', label: 'containersIconStar'}],
-  [Icon.kTravel, {icon: 'settings20:travel', label: 'containersIconTravel'}],
+  [Icon.kStar, {icon: 'containers:star', label: 'containersIconStar'}],
+  [Icon.kTravel, {icon: 'containers:flight', label: 'containersIconTravel'}],
   [
     Icon.kSchool,
     {icon: 'settings20:lightbulb-2', label: 'containersIconSchool'}
@@ -68,7 +72,7 @@ const ICONS = new Map<Icon, {icon: string, label: string}>([
   ],
   [
     Icon.kMessaging,
-    {icon: 'settings:mail-filled', label: 'containersIconMessaging'}
+    {icon: 'containers:mail', label: 'containersIconMessaging'}
   ],
 ]);
 
@@ -223,8 +227,7 @@ export class SettingsContainersPageElement extends
   }
 
   protected getContainerIconStyle_(container: Container): string {
-    return `--iron-icon-fill-color: ${
-        toCssColor(container.backgroundColor.value)}`;
+    return `color: ${toCssColor(container.backgroundColor.value)}`;
   }
 
   // Colors the swatch and the ring of the selected one.
@@ -238,7 +241,7 @@ export class SettingsContainersPageElement extends
   }
 
   protected getEditedIconStyle_(edited: EditedContainer|null): string {
-    return edited ? `--iron-icon-fill-color: ${toCssColor(edited.color)}` : '';
+    return edited ? `color: ${toCssColor(edited.color)}` : '';
   }
 
   protected isColorSelected_(color: number, edited: EditedContainer|null):
