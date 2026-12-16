@@ -15,6 +15,7 @@
 #include "chrome/common/importer/importer_bridge.h"
 #include "chrome/common/importer/scoped_copy_file.h"
 #include "chrome/grit/generated_resources.h"
+#include "chrome/utility/importer/chromium_cookie_importer.h"
 #include "components/user_data_importer/content/favicon_reencode.h"
 #include "components/user_data_importer/common/imported_bookmark_entry.h"
 #include "components/user_data_importer/common/importer_data_types.h"
@@ -49,6 +50,12 @@ void ChromeImporter::StartImport(
     bridge_->NotifyItemStarted(user_data_importer::FAVORITES);
     ImportBookmarks();
     bridge_->NotifyItemEnded(user_data_importer::FAVORITES);
+  }
+
+  if ((items & user_data_importer::COOKIES) && !cancelled()) {
+    bridge_->NotifyItemStarted(user_data_importer::COOKIES);
+    ImportChromiumCookies(source_profile, *bridge_, *this);
+    bridge_->NotifyItemEnded(user_data_importer::COOKIES);
   }
 
   bridge_->NotifyEnded();

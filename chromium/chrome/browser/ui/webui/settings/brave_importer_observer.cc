@@ -54,6 +54,7 @@ void BraveImporterObserver::ImportItemStarted(
 
 void BraveImporterObserver::ImportItemEnded(
     user_data_importer::ImportItem item) {
+  imported_any_item_ = true;
   base::DictValue data;
   data.Set("importer_name", source_profile_.importer_name);
   data.Set("importer_type", source_profile_.importer_type);

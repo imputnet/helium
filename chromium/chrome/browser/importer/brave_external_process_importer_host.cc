@@ -38,6 +38,11 @@ void BraveExternalProcessImporterHost::NotifyImportEnded() {
 }
 
 void BraveExternalProcessImporterHost::LaunchImportIfReady() {
+  // Extensions are only prepared once nothing else holds back the import, so
+  // their lock dialog never overlaps another one or gets retried twice.
+  if (!IsReadyToLaunch()) {
+    return;
+  }
 #if BUILDFLAG(ENABLE_EXTENSIONS)
   if (NeedToImportExtensions()) {
     if (!extensions_importer_) {
@@ -89,6 +94,13 @@ void BraveExternalProcessImporterHost::OnExtensionsImportReady(bool ready) {
   }
   if (!ready) {
     extensions_importer_.reset();
+    // Without an observer, the page that started the import is gone, and
+    // with it the view the dialog would be shown in. Import everything else.
+    if (headless_ || !observer_) {
+      items_ &= ~user_data_importer::EXTENSIONS;
+      LaunchImportIfReady();
+      return;
+    }
     importer::ShowImportLockDialog(
         parent_view_, parent_window_,
         base::BindOnce(
