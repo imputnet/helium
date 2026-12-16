@@ -210,6 +210,10 @@ export class SettingsContainersPageElement extends
     }
   }
 
+  protected isTemporaryTarget_(target: string): boolean {
+    return target === TEMPORARY_CONTAINER;
+  }
+
   protected getNewTabTargetValue_(container: Container): string {
     return CONTAINER_PREFIX + container.id;
   }
