@@ -5,9 +5,10 @@
 #include "chrome/browser/sync/private_sync/private_sync_coordinator.h"
 
 #include <algorithm>
+#include <array>
 #include <utility>
 
-#include "base/base64.h"
+#include "base/containers/extend.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/memory/ref_counted.h"
@@ -39,6 +40,7 @@
 #include "components/sync/service/sync_backend_type.h"
 #include "components/sync/service/sync_client.h"
 #include "components/sync/service/sync_service.h"
+#include "crypto/hash.h"
 #include "crypto/random.h"
 #include "crypto/secure_util.h"
 #include "extensions/buildflags/buildflags.h"
@@ -61,6 +63,95 @@ using syncer::SyncVaultStoreError;
 
 // Where a provider that keeps the vault key stores its wrapped copy.
 constexpr char kKeyEnvelopeObjectId[] = "helium-vault-key-envelope-v1";
+
+// A recovery key is the vault key followed by the start of its SHA-256 hash,
+// which catches typos, in Crockford's base32 and in groups of four. It has no
+// symbols, and is read case-insensitively with look-alike letters as digits.
+constexpr std::string_view kRecoveryKeyAlphabet =
+    "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+constexpr size_t kRecoveryKeyChecksumBytes = 3;
+constexpr size_t kRecoveryKeyBytes =
+    syncer::SyncVaultCryptographer::kVaultKeySize + kRecoveryKeyChecksumBytes;
+static_assert(kRecoveryKeyBytes * 8 % 5 == 0);
+
+std::string EncodeRecoveryKey(base::span<const uint8_t> vault_key) {
+  const std::array<uint8_t, crypto::hash::kSha256Size> digest =
+      crypto::hash::Sha256(vault_key);
+  // Reserved up front, as growing would leave copies of the key behind.
+  std::vector<uint8_t> data;
+  data.reserve(kRecoveryKeyBytes);
+  base::Extend(data, vault_key);
+  base::Extend(data, base::span(digest).first<kRecoveryKeyChecksumBytes>());
+
+  std::string recovery_key;
+  uint32_t bits = 0;
+  int bit_count = 0;
+  for (uint8_t byte : data) {
+    bits = (bits << 8) | byte;
+    bit_count += 8;
+    while (bit_count >= 5) {
+      bit_count -= 5;
+      if (recovery_key.size() % 5 == 4) {
+        recovery_key += '-';
+      }
+
+      recovery_key += kRecoveryKeyAlphabet[(bits >> bit_count) & 31];
+    }
+  }
+
+  crypto::SecureZeroBuffer(data);
+  return recovery_key;
+}
+
+// Returns the vault key in `recovery_key`, or nothing if it is mistyped.
+std::optional<std::vector<uint8_t>> DecodeRecoveryKey(
+    std::string_view recovery_key) {
+  // Reserved up front for the same reason as above.
+  std::vector<uint8_t> data;
+  data.reserve(recovery_key.size() * 5 / 8);
+  uint32_t bits = 0;
+  int bit_count = 0;
+  for (char c : recovery_key) {
+    if (c == '-' || base::IsAsciiWhitespace(c)) {
+      continue;
+    }
+
+    c = base::ToUpperASCII(c);
+    if (c == 'O') {
+      c = '0';
+    } else if (c == 'I' || c == 'L') {
+      c = '1';
+    }
+
+    const size_t value = kRecoveryKeyAlphabet.find(c);
+    if (value == std::string_view::npos) {
+      crypto::SecureZeroBuffer(data);
+      return std::nullopt;
+    }
+
+    bits = (bits << 5) | static_cast<uint32_t>(value);
+    bit_count += 5;
+    if (bit_count >= 8) {
+      bit_count -= 8;
+      data.push_back(static_cast<uint8_t>(bits >> bit_count));
+    }
+  }
+
+  std::optional<std::vector<uint8_t>> vault_key;
+  if (data.size() == kRecoveryKeyBytes && bit_count == 0) {
+    auto [key, checksum] = base::span(data).split_at(
+        syncer::SyncVaultCryptographer::kVaultKeySize);
+    const std::array<uint8_t, crypto::hash::kSha256Size> digest =
+        crypto::hash::Sha256(key);
+    if (std::ranges::equal(
+            base::span(digest).first<kRecoveryKeyChecksumBytes>(), checksum)) {
+      vault_key.emplace(key.begin(), key.end());
+    }
+  }
+
+  crypto::SecureZeroBuffer(data);
+  return vault_key;
+}
 
 PrivateSyncError ToPrivateSyncError(ProviderError error) {
   switch (error) {
@@ -724,10 +815,9 @@ void PrivateSyncCoordinator::EnterRecoveryKey(const std::string& recovery_key) {
     return;
   }
 
-  std::optional<std::vector<uint8_t>> key = base::Base64Decode(
-      base::TrimWhitespaceASCII(recovery_key, base::TRIM_ALL));
-  if (!key || key->size() != syncer::SyncVaultCryptographer::kVaultKeySize) {
-    SetError(PrivateSyncError::kWrongRecoveryKey);
+  std::optional<std::vector<uint8_t>> key = DecodeRecoveryKey(recovery_key);
+  if (!key) {
+    SetError(PrivateSyncError::kInvalidRecoveryKey);
     NotifyStatusChanged();
     return;
   }
@@ -1009,7 +1099,7 @@ mojom::PrivateSyncStatusPtr PrivateSyncCoordinator::BuildStatus() const {
     }
 
     if (setup_->step == PrivateSyncSetupStep::kSavingRecoveryKey) {
-      setup->recovery_key = base::Base64Encode(setup_->vault_key);
+      setup->recovery_key = EncodeRecoveryKey(setup_->vault_key);
     }
 
     status->setup = std::move(setup);
