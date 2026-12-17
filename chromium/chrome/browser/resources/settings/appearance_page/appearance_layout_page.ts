@@ -53,6 +53,8 @@ export class SettingsAppearanceLayoutPageElement extends
     return {
       browserLayoutPref_: {type: Object},
       browserLayoutOptions_: {type: Array},
+      sidebarToolbarPref_: {type: Object},
+      verticalRightAlignedPref_: {type: Object},
       tabStripUnificationEnabled_: {type: Boolean},
       zenModePref_: {type: Object},
       zenModeSidebarPinnedPref_: {type: Object},
@@ -60,6 +62,10 @@ export class SettingsAppearanceLayoutPageElement extends
   }
 
   protected accessor browserLayoutPref_: PrefObject<number>|undefined =
+      undefined;
+  protected accessor sidebarToolbarPref_: PrefObject<boolean>|undefined =
+      undefined;
+  protected accessor verticalRightAlignedPref_: PrefObject<boolean>|undefined =
       undefined;
   protected accessor zenModePref_: PrefObject<boolean>|undefined = undefined;
   protected accessor zenModeSidebarPinnedPref_: PrefObject<boolean>|undefined =
@@ -96,6 +102,8 @@ export class SettingsAppearanceLayoutPageElement extends
 
     this.mirrorPrefs({
       'helium.browser.layout': 'browserLayoutPref_',
+      'helium.browser.vertical_right_aligned': 'verticalRightAlignedPref_',
+      'helium.browser.sidebar_toolbar': 'sidebarToolbarPref_',
       'helium.browser.zen_mode': 'zenModePref_',
       'helium.browser.zen_mode_sidebar_pinned': 'zenModeSidebarPinnedPref_',
     });
@@ -105,8 +113,12 @@ export class SettingsAppearanceLayoutPageElement extends
     return this.browserLayoutPref_?.value === BrowserLayout.VERTICAL;
   }
 
+  protected showSidebarToolbar_(): boolean {
+    return this.showVerticalSettings_() && !!this.sidebarToolbarPref_?.value;
+  }
+
   protected showVerticalTabsExpandOnHoverSetting_(): boolean {
-    return this.showVerticalSettings_();
+    return this.showVerticalSettings_() && !this.showSidebarToolbar_();
   }
 
   // The unpinned zen mode sidebar is always expanded while it floats.
@@ -116,7 +128,8 @@ export class SettingsAppearanceLayoutPageElement extends
   }
 
   protected showCenteredLocationBarSetting_(): boolean {
-    return this.browserLayoutPref_?.value !== BrowserLayout.COMPACT;
+    return this.browserLayoutPref_?.value !== BrowserLayout.COMPACT &&
+        !this.showSidebarToolbar_();
   }
 }
 
