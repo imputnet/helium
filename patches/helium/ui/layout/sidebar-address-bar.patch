@@ -166,25 +166,7 @@
        views::WidgetDelegate::OwnedByWidgetPassKey());
 --- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
 +++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
-@@ -1200,8 +1200,15 @@
-       base::CommandLine::ForCurrentProcess()->HasSwitch("hide-extensions-menu"))
-     return false;
- 
--  // The container (and extensions-menu button) should not be visible if we have
--  // no extensions.
-+  // In the sidebar, keep the menu (including Manage Extensions) in the
-+  // footer even on a new profile. Honor the visibility preference above.
-+  const auto* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
-+  if (browser_view && browser_view->toolbar() &&
-+      browser_view->toolbar()->in_sidebar()) {
-+    return true;
-+  }
-+
-+  // The regular toolbar hides the container when there are no extensions.
-   if (!toolbar_view_model_->HasAnyExtensions()) {
-     return false;
-   }
-@@ -1368,6 +1375,12 @@
+@@ -1368,6 +1368,12 @@
  }
  
  views::BubbleBorder::Arrow ExtensionsToolbarDesktop::GetPopupArrow() const {
@@ -1584,7 +1566,7 @@
    }
  }
  
-@@ -1828,3 +1856,1065 @@
+@@ -1828,3 +1856,1123 @@
    EXPECT_EQ(group2, tab_strip_model()->GetFocusedGroup());
  }
  #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
@@ -1976,56 +1958,114 @@
 +}
 +
 +IN_PROC_BROWSER_TEST_F(VerticalTabStripRegionViewTest,
-+                       SidebarToolbarFooterKeepsDownloadState) {
++                       SidebarToolbarFooterFollowsToolbarSettings) {
 +  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
 +  auto* toolbar = view->toolbar();
 +  auto* provider = view->toolbar_button_provider();
 +  auto* actions = provider->GetPinnedToolbarActions();
 +  ASSERT_TRUE(actions);
-+  const bool pinned = actions->IsActionPinned(kActionShowDownloads);
 +  auto* prefs = browser()->GetProfile()->GetPrefs();
-+  prefs->SetBoolean(prefs::kShowExtensionsButton, true);
 +  prefs->SetBoolean(prefs::kShowMenuButton, true);
-+  prefs->SetBoolean(prefs::kHeliumSidebarToolbar, true);
++  prefs->SetBoolean(prefs::kShowHomeButton, true);
++  prefs->SetBoolean(prefs::kShowAvatarButton, false);
++  actions->UpdatePinnedStateAndAnnounce(kActionShowDownloads, false);
 +  RunScheduledLayouts();
 +
-+  // A temporary download completing must leave the footer intact.
-+  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, true);
-+  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
-+  toolbar->AbortToolbarContainerAnimationsForZenReveal();
-+  RunScheduledLayouts();
-+
-+  auto* downloads = provider->GetDownloadButton();
++  auto* home = toolbar->GetViewByID(VIEW_ID_HOME_BUTTON);
 +  auto* extensions = toolbar->GetViewByID(VIEW_ID_EXTENSIONS_MENU_BUTTON);
 +  auto* menu = toolbar->GetViewByID(VIEW_ID_APP_MENU);
-+  ASSERT_TRUE(downloads);
-+  ASSERT_TRUE(extensions);
++  auto* spacer = toolbar->action_row_spacer_for_testing();
++  ASSERT_TRUE(home);
 +  ASSERT_TRUE(menu);
-+  const auto bounds = [toolbar](views::View* button) {
-+    return views::View::ConvertRectToTarget(button, toolbar,
-+                                            button->GetLocalBounds());
-+  };
-+  for (views::View* button :
-+       {static_cast<views::View*>(downloads), extensions, menu}) {
-+    EXPECT_TRUE(button->IsDrawn());
-+    const gfx::Rect rect = bounds(button);
++  ASSERT_TRUE(spacer);
++  const bool extensions_drawn = extensions && extensions->IsDrawn();
++  const auto home_index = toolbar->GetIndexOf(home);
++  const auto location_index = toolbar->GetIndexOf(view->GetLocationBarView());
++
++  prefs->SetBoolean(prefs::kHeliumSidebarToolbar, true);
++  RunScheduledLayouts();
++  ASSERT_TRUE(view->IsToolbarInSidebar());
++  EXPECT_FALSE(provider->GetDownloadButton());
++  EXPECT_EQ(extensions && extensions->IsDrawn(), extensions_drawn);
++  EXPECT_LT(toolbar->GetIndexOf(view->GetLocationBarView()),
++            toolbar->GetIndexOf(home));
++
++  const auto check_action = [&](views::View* button) {
++    ASSERT_TRUE(button);
++    ASSERT_TRUE(button->IsDrawn());
++    const gfx::Rect rect = views::View::ConvertRectToTarget(
++        button, toolbar, button->GetLocalBounds());
 +    EXPECT_FALSE(rect.IsEmpty());
 +    EXPECT_GE(rect.y(), toolbar->height() - toolbar->GetSidebarFooterHeight());
 +    EXPECT_LE(rect.bottom(), toolbar->height());
++    EXPECT_LE(rect.right(), spacer->x());
 +    EXPECT_FALSE(region_view()->IsPositionInWindowCaption(rect.CenterPoint()));
++  };
++  ASSERT_TRUE(menu->IsDrawn());
++  ASSERT_GT(spacer->width(), 0);
++  EXPECT_LE(spacer->bounds().right(), menu->x());
++  check_action(home);
++  if (extensions_drawn) {
++    check_action(extensions);
 +  }
-+  EXPECT_LE(bounds(downloads).right(), bounds(extensions).x());
-+  EXPECT_LE(bounds(extensions).right(), bounds(menu).x());
-+  EXPECT_EQ(actions->IsActionPinned(kActionShowDownloads), pinned);
 +
-+  // Changing layout must preserve a transient request from a live download.
++  // Changes in Customize toolbar apply without switching layouts.
++  prefs->SetBoolean(prefs::kShowHomeButton, false);
++  prefs->SetBoolean(prefs::kShowExtensionsButton, false);
++  prefs->SetBoolean(prefs::kShowAvatarButton, true);
++  actions->UpdatePinnedStateAndAnnounce(kActionShowDownloads, true);
++  toolbar->AbortToolbarContainerAnimationsForZenReveal();
++  RunScheduledLayouts();
++  EXPECT_FALSE(home->IsDrawn());
++  EXPECT_FALSE(extensions && extensions->IsDrawn());
++  check_action(toolbar->GetViewByID(VIEW_ID_AVATAR_BUTTON));
++  check_action(provider->GetDownloadButton());
++  EXPECT_LE(spacer->bounds().right(), menu->x());
++
++  prefs->SetBoolean(prefs::kShowMenuButton, false);
++  RunScheduledLayouts();
++  EXPECT_FALSE(menu->IsDrawn());
++  check_action(provider->GetDownloadButton());
++
++  prefs->SetBoolean(prefs::kHeliumSidebarToolbar, false);
++  RunScheduledLayouts();
++  EXPECT_EQ(toolbar->GetIndexOf(home), home_index);
++  EXPECT_EQ(toolbar->GetIndexOf(view->GetLocationBarView()), location_index);
++  EXPECT_FALSE(spacer->GetVisible());
++  EXPECT_TRUE(actions->IsActionPinned(kActionShowDownloads));
++  EXPECT_FALSE(home->IsDrawn());
++}
++
++IN_PROC_BROWSER_TEST_F(VerticalTabStripRegionViewTest,
++                       SidebarToolbarRespectsTemporaryDownloads) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
++  auto* provider = view->toolbar_button_provider();
++  auto* actions = provider->GetPinnedToolbarActions();
++  ASSERT_TRUE(actions);
++  actions->UpdatePinnedStateAndAnnounce(kActionShowDownloads, false);
++  auto* prefs = browser()->GetProfile()->GetPrefs();
++  prefs->SetBoolean(prefs::kHeliumSidebarToolbar, true);
++  RunScheduledLayouts();
++  ASSERT_FALSE(actions->IsActionPinned(kActionShowDownloads));
++  EXPECT_FALSE(provider->GetDownloadButton());
++
 +  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, true);
++  ASSERT_TRUE(provider->GetDownloadButton());
++  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
++  view->toolbar()->AbortToolbarContainerAnimationsForZenReveal();
++  RunScheduledLayouts();
++  EXPECT_FALSE(provider->GetDownloadButton());
++
++  // Moving the toolbar during a download must preserve its temporary button.
++  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, true);
++  auto* downloads = provider->GetDownloadButton();
++  ASSERT_TRUE(downloads);
 +  prefs->SetBoolean(prefs::kHeliumSidebarToolbar, false);
 +  RunScheduledLayouts();
 +  EXPECT_EQ(provider->GetDownloadButton(), downloads);
-+  EXPECT_EQ(actions->IsActionPinned(kActionShowDownloads), pinned);
++  EXPECT_FALSE(actions->IsActionPinned(kActionShowDownloads));
 +  actions->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
-+  EXPECT_EQ(provider->GetDownloadButton() != nullptr, pinned);
++  EXPECT_FALSE(provider->GetDownloadButton());
 +}
 +
 +IN_PROC_BROWSER_TEST_F(
@@ -2668,59 +2708,6 @@
                            /*native_view_for_gestures=*/gfx::NativeView(),
                            /*corners=*/std::nullopt,
                            "Chrome.AppMenu.MenuHostInitToNextFramePresented");
---- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
-+++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.cc
-@@ -488,6 +488,19 @@
-   return button;
- }
- 
-+void PinnedToolbarActionsContainer::SetSidebarDownloadsVisible(bool visible) {
-+  if (sidebar_downloads_visible_ == visible) {
-+    return;
-+  }
-+  sidebar_downloads_visible_ = visible;
-+  if (!visible) {
-+    MaybeRemovePoppedOutButtonFor(kActionShowDownloads);
-+  } else if (!GetButtonFor(kActionShowDownloads) &&
-+             GetActionItemFor(kActionShowDownloads)) {
-+    AddPoppedOutButtonFor(kActionShowDownloads);
-+  }
-+}
-+
- void PinnedToolbarActionsContainer::MaybeRemovePoppedOutButtonFor(
-     actions::ActionId id) {
-   const auto iter = std::ranges::find(
-@@ -616,7 +629,9 @@
- 
- bool PinnedToolbarActionsContainer::ShouldRemainPoppedOutInToolbar(
-     PinnedActionToolbarButton* button) {
--  return button->IsActive() || button->ShouldShowEphemerallyInToolbar();
-+  return (sidebar_downloads_visible_ &&
-+          button->GetActionId() == kActionShowDownloads) ||
-+         button->IsActive() || button->ShouldShowEphemerallyInToolbar();
- }
- 
- void PinnedToolbarActionsContainer::RemoveButton(
---- a/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
-+++ b/chrome/browser/ui/views/toolbar/pinned_toolbar_actions_container.h
-@@ -112,6 +112,9 @@
-   // obtained on creation via `CreatePermanentButtonFor`.
-   PinnedActionToolbarButton* GetButtonFor(actions::ActionId id);
- 
-+  // Keep the regular Downloads action available in the sidebar footer.
-+  void SetSidebarDownloadsVisible(bool visible);
-+
-   // Removes the popped out button if it should no longer remain in the toolbar.
-   void MaybeRemovePoppedOutButtonFor(actions::ActionId id);
- 
-@@ -178,6 +181,7 @@
-   const std::unique_ptr<BrowserObserver> browser_observer_;
-   raw_ptr<BrowserView> browser_view_;
-   raw_ptr<ToolbarButtonProvider> button_provider_;
-+  bool sidebar_downloads_visible_ = false;
- 
-   std::unique_ptr<views::ActionViewController> action_view_controller_;
-   std::vector<raw_ptr<PinnedActionToolbarButton, VectorExperimental>>
 --- a/chrome/browser/ui/views/toolbar/toolbar_controller.cc
 +++ b/chrome/browser/ui/views/toolbar/toolbar_controller.cc
 @@ -486,14 +486,22 @@
@@ -2753,16 +2740,15 @@
              // by WebUI, or the element was not added to the toolbar. We do not
 --- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
 +++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,7 @@
  #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
  
  #include <algorithm>
 +#include <array>
-+#include <initializer_list>
  #include <memory>
  #include <utility>
  
-@@ -180,8 +182,6 @@
+@@ -180,8 +181,6 @@
  #include "ui/views/widget/widget.h"
  
  #if defined(USE_AURA)
@@ -2771,7 +2757,7 @@
  #include "ui/aura/window_occlusion_tracker.h"
  #endif
  
-@@ -202,6 +202,9 @@
+@@ -202,6 +201,9 @@
  constexpr int kToolbarActionsFlexOrder = kToolbarFlexOrderOffset + 2;
  constexpr int kExtensionsFlexOrder = kToolbarFlexOrderOffset + 3;
  constexpr int kTabStripFlexOrder = kToolbarFlexOrderOffset + 4;
@@ -2781,7 +2767,7 @@
  
  constexpr int kDynamicNewTabButtonIconSize = 16;
  
-@@ -281,8 +284,11 @@
+@@ -281,8 +283,11 @@
  
  class ResponsiveToolbarLayout : public views::FlexLayout {
   public:
@@ -2795,7 +2781,7 @@
  
    ~ResponsiveToolbarLayout() override = default;
  
-@@ -304,6 +310,25 @@
+@@ -304,6 +309,25 @@
   protected:
    views::ProposedLayout CalculateProposedLayout(
        const views::SizeBounds& bounds) const override {
@@ -2821,7 +2807,7 @@
      base::AutoReset reset_mode(&flex_mode_, FlexMode::kResponsive);
      if (is_compact_.Run() && bounds.width().is_bounded()) {
        // Measure the controls with compact protection and no space for tabs.
-@@ -336,6 +361,7 @@
+@@ -336,6 +360,7 @@
    }
  
    base::RepeatingCallback<bool()> is_compact_;
@@ -2829,7 +2815,7 @@
    mutable FlexMode flex_mode_ = FlexMode::kResponsive;
  };
  
-@@ -345,10 +371,13 @@
+@@ -345,10 +370,13 @@
    using GetCenteredBoundsCallback =
        base::RepeatingCallback<gfx::Rect(gfx::Rect, int)>;
  
@@ -2847,10 +2833,13 @@
          location_bar_(location_bar),
          callback_(std::move(callback)) {}
  
-@@ -587,6 +616,19 @@
-     location_bar_ = toolbar_webview_->GetLocationBar();
+@@ -762,6 +790,21 @@
+     overflow_button_ = AddChildView(std::make_unique<OverflowButton>());
+     overflow_button_->SetVisible(false);
    }
- 
++
++  // In the sidebar, keep the toolbar's normal action order on the left.
++  // Only the menu goes after the flexible space.
 +  action_row_spacer_ = AddChildView(std::make_unique<views::View>());
 +  action_row_spacer_->SetCanProcessEventsWithinSubtree(false);
 +  action_row_spacer_->SetVisible(false);
@@ -2863,11 +2852,10 @@
 +                               views::MinimumFlexSizeRule::kScaleToZero,
 +                               views::MaximumFlexSizeRule::kUnbounded)
 +          .WithOrder(kActionRowSpacerFlexOrder));
-+
-   if (auto* vertical_tab_strip_state_controller =
-           tabs::VerticalTabStripStateController::From(
-               browser_view_->browser())) {
-@@ -1546,7 +1588,7 @@
+
+   // WebUI app menu button handles these internally, so no need to set these
+   // properties here, and the control is added as part of the WebUI toolbar.
+@@ -1546,7 +1589,7 @@
    // any clickable elements. If it does, check if the click is actually on that
    // element. False if on a clickable element, true if not on a clickable element.
    for (views::View* const child : children()) {
@@ -2876,7 +2864,7 @@
        continue;
      }
  
-@@ -1705,6 +1747,20 @@
+@@ -1705,6 +1748,20 @@
        size = location_bar_->PreferredSize();
        break;
      case DisplayMode::kNormal:
@@ -2897,7 +2885,7 @@
        size = AccessiblePaneView::CalculatePreferredSize(available_size);
        // Because there are odd cases where something causes one of the views in
        // the toolbar to report an unreasonable height (see crbug.com/41471763),
-@@ -1733,6 +1789,28 @@
+@@ -1733,6 +1790,28 @@
        size = location_bar_->MinimumSize();
        break;
      case DisplayMode::kNormal:
@@ -2926,7 +2914,7 @@
        size = AccessiblePaneView::GetMinimumSize();
        // Because there are odd cases where something causes one of the views in
        // the toolbar to report an unreasonable height (see crbug.com/41471763),
-@@ -1800,6 +1878,30 @@
+@@ -1800,6 +1879,30 @@
    // Call super implementation to ensure layout manager and child layouts
    // happen.
    LayoutSuperclass<AccessiblePaneView>(this);
@@ -2957,7 +2945,7 @@
  }
  
  void ToolbarView::OnThemeChanged() {
-@@ -1825,6 +1927,11 @@
+@@ -1825,6 +1928,11 @@
  }
  
  void ToolbarView::VerticalTabsCollapseButtonPressed(const ui::Event& event) {
@@ -2969,7 +2957,7 @@
    auto* controller =
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
    if (!controller) {
-@@ -1877,6 +1984,8 @@
+@@ -1877,6 +1985,8 @@
            base::BindRepeating(&ToolbarView::GetCenteredLocationBarBounds,
                                base::Unretained(this)),
            base::BindRepeating(&ToolbarView::IsCompactLayout,
@@ -2978,7 +2966,7 @@
                                base::Unretained(this))));
  
    layout_manager_->SetOrientation(views::LayoutOrientation::kHorizontal)
-@@ -2015,10 +2124,17 @@
+@@ -2015,10 +2125,17 @@
  
    gfx::Insets interior_margin =
        GetLayoutInsets(LayoutInset::TOOLBAR_INTERIOR_MARGIN);
@@ -2997,7 +2985,7 @@
        // The interior margin in an expanded state should be more than in a
        // collapsed state.
        interior_margin.set_right(interior_margin.right() + 1);
-@@ -2047,14 +2163,14 @@
+@@ -2047,14 +2164,14 @@
    // the leading Back/Forward button versus the trailing App Menu button.
    // TODO(crbug.com/538651978): Once the entire toolbar migrates to 100%
    // WebUI, simplify these individual feature checks to a single global check.
@@ -3014,7 +3002,7 @@
      if (is_rtl) {
        interior_margin.set_left(0);
      } else {
-@@ -2071,8 +2187,9 @@
+@@ -2071,8 +2188,9 @@
    // `SetIsMaximizedOrFullscreen` remains reliably synchronized with window
    // bounds without requiring supplemental widget observation hooks.
    const bool is_maximized_or_fullscreen =
@@ -3026,7 +3014,7 @@
  
    const bool collapse_button_on_trailing_edge =
        vertical_tabs_collapse_button_ &&
-@@ -2156,6 +2273,329 @@
+@@ -2156,6 +2274,226 @@
    InvalidateLayout();
  }
  
@@ -3192,109 +3180,6 @@
 +  }
 +}
 +
-+void ToolbarView::MoveChildBefore(views::View* view,
-+                                  const views::View* anchor) {
-+  if (!view || !anchor || view == anchor) {
-+    return;
-+  }
-+  const std::optional<size_t> view_index = GetIndexOf(view);
-+  const std::optional<size_t> anchor_index = GetIndexOf(anchor);
-+  if (!view_index || !anchor_index) {
-+    return;
-+  }
-+  const size_t target_index =
-+      *view_index < *anchor_index ? *anchor_index - 1 : *anchor_index;
-+  if (*view_index != target_index) {
-+    ReorderChildView(view, target_index);
-+  }
-+}
-+
-+void ToolbarView::MoveChildAfter(views::View* view, const views::View* anchor) {
-+  if (!view || !anchor || view == anchor) {
-+    return;
-+  }
-+  const std::optional<size_t> view_index = GetIndexOf(view);
-+  const std::optional<size_t> anchor_index = GetIndexOf(anchor);
-+  if (!view_index || !anchor_index) {
-+    return;
-+  }
-+  const size_t target_index =
-+      *view_index < *anchor_index ? *anchor_index : *anchor_index + 1;
-+  if (*view_index != target_index) {
-+    ReorderChildView(view, target_index);
-+  }
-+}
-+
-+void ToolbarView::UpdateSidebarChildOrder() {
-+  const auto first_present = [](std::initializer_list<views::View*> views) {
-+    for (views::View* view : views) {
-+      if (view) {
-+        return view;
-+      }
-+    }
-+    return static_cast<views::View*>(nullptr);
-+  };
-+
-+  if (in_sidebar_) {
-+    // Keep header controls in top-to-bottom focus order, followed by footer
-+    // controls with Downloads (pinned actions) before Extensions on the left
-+    // and the spacer absorbing space before the app menu on the right.
-+    if (vertical_tabs_collapse_button_) {
-+      ReorderChildView(vertical_tabs_collapse_button_, 0);
-+    }
-+    views::View* const header_nav_tail = first_present(
-+        {reload_, forward_, back_, vertical_tabs_collapse_button_});
-+    if (location_bar_view_ && header_nav_tail) {
-+      MoveChildAfter(location_bar_view_, header_nav_tail);
-+    }
-+
-+    views::View* footer_left_anchor =
-+        location_bar_view_ ? static_cast<views::View*>(location_bar_view_)
-+                           : header_nav_tail;
-+    if (pinned_toolbar_actions_container_ && footer_left_anchor) {
-+      MoveChildAfter(pinned_toolbar_actions_container_, footer_left_anchor);
-+      footer_left_anchor = pinned_toolbar_actions_container_;
-+    }
-+    if (extensions_container_ && footer_left_anchor) {
-+      MoveChildAfter(extensions_container_, footer_left_anchor);
-+    }
-+    if (action_row_spacer_) {
-+      if (app_menu_button_) {
-+        MoveChildBefore(action_row_spacer_, app_menu_button_);
-+      } else if (!children().empty()) {
-+        ReorderChildView(action_row_spacer_, children().size() - 1);
-+      }
-+    }
-+    return;
-+  }
-+
-+  // Restore the standard Init() child order on opt-out.
-+  views::View* const location_bar_anchor =
-+      first_present({split_tabs_, home_, reload_, toolbar_webview_, forward_,
-+                     back_, vertical_tabs_collapse_button_});
-+  if (location_bar_view_ && location_bar_anchor) {
-+    MoveChildAfter(location_bar_view_, location_bar_anchor);
-+  }
-+  views::View* const spacer_anchor =
-+      location_bar_view_ ? static_cast<views::View*>(location_bar_view_)
-+                         : location_bar_anchor;
-+  if (action_row_spacer_ && spacer_anchor) {
-+    MoveChildAfter(action_row_spacer_, spacer_anchor);
-+  }
-+  views::View* const extensions_anchor =
-+      first_present({dynamic_new_tab_button_, action_row_spacer_,
-+                     location_bar_view_, location_bar_anchor});
-+  if (extensions_container_ && extensions_anchor) {
-+    MoveChildAfter(extensions_container_, extensions_anchor);
-+  }
-+  views::View* const pinned_actions_anchor =
-+      first_present({extensions_container_, dynamic_new_tab_button_,
-+                     action_row_spacer_, location_bar_view_});
-+  if (pinned_toolbar_actions_container_ && pinned_actions_anchor) {
-+    MoveChildAfter(pinned_toolbar_actions_container_, pinned_actions_anchor);
-+  }
-+}
-+
 +void ToolbarView::SetSidebarMode(bool in_sidebar, bool update_layout) {
 +  if (display_mode_ != DisplayMode::kNormal || in_sidebar_ == in_sidebar) {
 +    return;
@@ -3336,18 +3221,18 @@
 +    action_row_spacer_->SetVisible(in_sidebar_);
 +  }
 +
-+  if (initialized_) {
-+    UpdateSidebarChildOrder();
++  // In the normal toolbar the address bar follows Home and Split. Move it
++  // ahead of them for keyboard traversal when they are in the footer.
++  views::View* const home = home_;
++  views::View* const split = split_tabs_;
++  if (initialized_ && location_bar_view_ && (home || split)) {
++    const auto* first = home ? home : split;
++    const auto* last = split ? split : home;
++    ReorderChildView(location_bar_view_,
++                     GetIndexOf(in_sidebar_ ? first : last).value());
 +  }
 +
 +  if (update_layout && initialized_) {
-+    if (pinned_toolbar_actions_container_) {
-+      pinned_toolbar_actions_container_->SetSidebarDownloadsVisible(
-+          in_sidebar_);
-+    }
-+    if (extensions_container_) {
-+      extensions_container_->UpdateContainerVisibility();
-+    }
 +    LayoutCommon();
 +    UpdateToolbarLayout();
 +  }
@@ -3356,7 +3241,7 @@
  void ToolbarView::UpdateToolbarLayout() {
    if (!location_bar_) {
      return;
-@@ -2165,10 +2605,11 @@
+@@ -2165,10 +2503,11 @@
    UpdateDynamicNewTabButton();
  
    if (vertical_tabs_collapse_button_) {
@@ -3372,7 +3257,7 @@
      if (GetIndexOf(vertical_tabs_collapse_button_).value() != target_index) {
        ReorderChildView(vertical_tabs_collapse_button_, target_index);
      }
-@@ -2177,7 +2618,7 @@
+@@ -2177,7 +2516,7 @@
    const int location_bar_margin =
        GetLayoutConstant(LayoutConstant::kLocationBarMargin);
    const bool is_compact_layout = IsCompactLayout();
@@ -3381,7 +3266,7 @@
      if (is_compact_layout) {
        location_bar_view_->SetPreferredSize(gfx::Size(
            kPreferredCompactWidth,
-@@ -2254,19 +2695,44 @@
+@@ -2254,19 +2593,44 @@
  
    auto* controller =
        tabs::VerticalTabStripStateController::From(browser_view_->browser());
@@ -3433,7 +3318,7 @@
    }
  
    // ToolbarButton mirrors the icon in RTL.
-@@ -2496,6 +2962,13 @@
+@@ -2496,6 +2860,13 @@
  
  BrowserRootView::DropTarget* ToolbarView::GetDropTarget(
      gfx::Point loc_in_local_coords) {
@@ -3447,18 +3332,7 @@
    return HitTestPoint(loc_in_local_coords) ? this : nullptr;
  }
  
-@@ -2550,6 +3023,10 @@
- }
- 
- void ToolbarView::OnShowExtensionsButtonChanged() {
-+  if (in_sidebar_) {
-+    extensions_container_->UpdateContainerVisibility();
-+    return;
-+  }
-   extensions_container_->SetVisible(show_extensions_button_.GetValue());
- }
- 
-@@ -2570,7 +3047,7 @@
+@@ -2570,7 +2941,7 @@
  
  void ToolbarView::UpdateLocationBarCentering() {
    if (display_mode_ != DisplayMode::kNormal || !layout_manager_ ||
@@ -3467,7 +3341,7 @@
      return;
    }
  
-@@ -2586,7 +3063,8 @@
+@@ -2586,7 +2957,8 @@
  
  gfx::Rect ToolbarView::GetCenteredLocationBarBounds(gfx::Rect bounds,
                                                      int toolbar_width) const {
@@ -3477,7 +3351,7 @@
        !location_bar_is_centered_.GetValue()) {
      return bounds;
    }
-@@ -2631,9 +3109,16 @@
+@@ -2631,9 +3003,16 @@
          GetLayoutConstant(LayoutConstant::kLocationBarMargin);
      layout_manager_->SetDefault(views::kMarginsKey,
                                  gfx::Insets::VH(0, default_margin));
@@ -3524,7 +3398,7 @@
    void OnThemeChanged() override;
    bool AcceleratorPressed(const ui::Accelerator& acc) override;
    void ChildPreferredSizeChanged(views::View* child) override;
-@@ -331,6 +344,15 @@
+@@ -331,6 +344,12 @@
    bool IsVerticalTabsRightAligned() const;
    bool ShouldShowToolbarNewTabButton() const;
    void UpdateDynamicNewTabButton();
@@ -3534,13 +3408,10 @@
 +  int GetSidebarTopRowMinimumWidth() const;
 +  std::optional<int> GetSidebarFooterHeightForLayout() const;
 +  void LayoutSidebarHeader();
-+  void UpdateSidebarChildOrder();
-+  void MoveChildBefore(views::View* view, const views::View* anchor);
-+  void MoveChildAfter(views::View* view, const views::View* anchor);
  
    // AppMenuIconController::Delegate:
    void UpdateTypeAndSeverity(
-@@ -450,6 +472,7 @@
+@@ -450,6 +469,7 @@
    raw_ptr<SplitTabsToolbarButton> split_tabs_ = nullptr;
    raw_ptr<CustomTabBarView> custom_tab_bar_ = nullptr;
    raw_ptr<LocationBarView> location_bar_view_ = nullptr;
@@ -3548,7 +3419,7 @@
  
    // An alias for `location_bar_view_` or `toolbar_webview_->GetLocationBar()`.
    raw_ptr<LocationBar> location_bar_ = nullptr;
-@@ -557,6 +580,10 @@
+@@ -557,6 +577,10 @@
    bool should_display_vertical_tabs_ = false;
    bool should_show_glic_button_ = false;
    bool should_show_glic_actor_ = false;
