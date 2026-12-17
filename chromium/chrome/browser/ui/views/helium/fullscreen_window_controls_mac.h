@@ -7,8 +7,8 @@
 
 #import <Cocoa/Cocoa.h>
 
-// Native traffic lights hosted in Helium's tab strip or toolbar. The system
-// titlebar is restored when entering content fullscreen or leaving fullscreen.
+// Native traffic lights for browser fullscreen and a floating or opposite-side
+// sidebar. Restores AppKit's controls when the custom host is no longer needed.
 @interface HeliumFullscreenWindowControls : NSView
 - (instancetype)initWithWindow:(NSWindow*)window size:(NSSize)size;
 - (void)hideTitlebarButtons;

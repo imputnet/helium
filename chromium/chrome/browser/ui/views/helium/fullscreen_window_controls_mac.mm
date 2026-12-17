@@ -19,6 +19,7 @@
   BrowserNativeWidgetWindow* __weak _browserWindow;
   NSDictionary<NSNumber*, NSNumber*>* _originalWindowButtonHiddenStates;
   BOOL _mouseInsideControls;
+  NSButton* __weak _miniaturizeButton;
 }
 
 - (instancetype)initWithWindow:(NSWindow*)window size:(NSSize)size {
@@ -36,8 +37,8 @@
   const auto buttons = std::to_array<WindowButton>({
       {NSWindowCloseButton, @selector(performClose:),
        (style & NSWindowStyleMaskClosable) != 0},
-      // Fullscreen windows cannot be minimized.
-      {NSWindowMiniaturizeButton, @selector(performMiniaturize:), false},
+      {NSWindowMiniaturizeButton, @selector(performMiniaturize:),
+       (style & NSWindowStyleMaskMiniaturizable) != 0},
       {NSWindowZoomButton, @selector(toggleFullScreen:),
        (style & NSWindowStyleMaskResizable) != 0},
   });
@@ -66,6 +67,9 @@
     button.target = window;
     button.action = entry.action;
     button.enabled = entry.enabled;
+    if (entry.type == NSWindowMiniaturizeButton) {
+      _miniaturizeButton = button;
+    }
     NSRect frame = button.frame;
     const CGFloat offset = (size.width - frame.size.width) * i / 2;
     frame.origin.x = rtl ? size.width - frame.size.width - offset : offset;
@@ -87,7 +91,12 @@
 }
 
 - (void)hideTitlebarButtons {
-  [_browserWindow setAppKitFullscreenOverlaySuppressed:YES];
+  // The same controls can stay attached across fullscreen transitions.
+  const auto mask = _browserWindow.styleMask;
+  const bool fullscreen = (mask & NSWindowStyleMaskFullScreen) != 0;
+  _miniaturizeButton.enabled =
+      !fullscreen && (mask & NSWindowStyleMaskMiniaturizable) != 0;
+  [_browserWindow setAppKitFullscreenOverlaySuppressed:fullscreen];
   // Look up current buttons because AppKit can recreate them.
   for (NSNumber* type in _originalWindowButtonHiddenStates) {
     NSButton* button = [_browserWindow standardWindowButton:
