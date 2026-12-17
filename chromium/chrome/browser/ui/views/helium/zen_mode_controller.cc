@@ -158,9 +158,17 @@ bool ZenModeController::IsTopChromePinned() const {
              prefs::kHeliumZenModeTopChromePinned);
 }
 
+bool ZenModeController::IsFullscreenCompatible() const {
+  bool allow_fullscreen = false;
+#if BUILDFLAG(IS_MAC)
+  allow_fullscreen = !fullscreen_utils::IsInContentFullscreen(view_->browser());
+#endif
+  return !view_->IsFullscreen() || allow_fullscreen;
+}
+
 bool ZenModeController::UsesRevealAnimations() const {
   return IsEnabled() || (sidebar_auto_hide_ && view_->IsToolbarInSidebar() &&
-                         view_->GetWidget());
+                         view_->GetWidget() && IsFullscreenCompatible());
 }
 
 void ZenModeController::OnToolbarHostChanged() {
@@ -176,9 +184,14 @@ void ZenModeController::HideSidebarImmediately() {
   // Return focus to the page before hiding the address field.
   if (auto* manager = view_->GetFocusManager()) {
     auto* focused = manager->GetFocusedView();
-    if (focused && view_->vertical_tab_strip_region_view_->Contains(focused)) {
+    if (focused && view_->vertical_tab_strip_region_view_ &&
+        view_->vertical_tab_strip_region_view_->Contains(focused)) {
       if (auto* contents = view_->GetActiveContentsWebView()) {
         contents->RequestFocus();
+      }
+      if (auto* after = manager->GetFocusedView();
+          after && view_->vertical_tab_strip_region_view_->Contains(after)) {
+        manager->ClearFocus();
       }
     }
   }
@@ -188,7 +201,7 @@ void ZenModeController::HideSidebarImmediately() {
 }
 
 void ZenModeController::ToggleSideChrome() {
-  if (!view_->ShouldDrawVerticalTabStrip()) {
+  if (!view_->ShouldDrawVerticalTabStrip() || !IsFullscreenCompatible()) {
     return;
   }
   if (IsEnabled()) {
@@ -211,7 +224,7 @@ void ZenModeController::ToggleSideChrome() {
 }
 
 void ZenModeController::ToggleTopChrome() {
-  if (!IsEnabled()) {
+  if (!IsEnabled() || view_->IsToolbarInSidebar()) {
     return;
   }
 
@@ -442,6 +455,11 @@ void ZenModeController::UpdateRevealFromCursor() {
   if (!GetCursorLocationInBrowserView(&cursor) ||
       !hover_bounds.Contains(cursor)) {
     last_cursor_.reset();
+    if (ShouldKeepSideChromeRevealed() && !side_chrome_animation_.IsShowing()) {
+      cursor_exit_timer_.Stop();
+      UpdateReveal(/*reveal_top=*/false, /*reveal_side=*/true);
+      return;
+    }
     StartCollapseTimer(kCursorExitGracePeriod);
     return;
   }
@@ -479,6 +497,11 @@ void ZenModeController::UpdateRevealForPoint(const gfx::Point& point,
   // Defer the collapse briefly so quick excursions don't cause the
   // chrome to snap closed.
   if (!reveal_top && !reveal_side) {
+    if (ShouldKeepSideChromeRevealed() && !side_chrome_animation_.IsShowing()) {
+      cursor_exit_timer_.Stop();
+      UpdateReveal(/*reveal_top=*/false, /*reveal_side=*/true);
+      return;
+    }
     StartCollapseTimer(kHoverExitGracePeriod);
     return;
   }
@@ -501,9 +524,12 @@ void ZenModeController::OnDragExited() {
   // chrome go if the drag was last seen at the side edge, on its way out. The
   // top chrome has drop targets of its own that the drag may have moved onto.
   const gfx::Point& last = *last_cursor_;
+  const bool in_top_chrome =
+      !view_->IsToolbarInSidebar() &&
+      (IsPointInTopTrigger(last, kDragRevealTriggerThickness) ||
+       IsPointInTopChromeBounds(last));
   if (!IsPointInSideTrigger(last, kDragRevealTriggerThickness) ||
-      IsPointInTopTrigger(last, kDragRevealTriggerThickness) ||
-      IsPointInTopChromeBounds(last)) {
+      in_top_chrome) {
     return;
   }
 
@@ -671,13 +697,9 @@ void ZenModeController::UpdateCaptionButtons() {
 
 bool ZenModeController::IsEnabled() const {
   auto* controller = HeliumLayoutStateController::From(view_->browser());
-  bool allow_fullscreen = false;
-#if BUILDFLAG(IS_MAC)
-  allow_fullscreen = !fullscreen_utils::IsInContentFullscreen(view_->browser());
-#endif
   return controller && controller->IsZenModeEnabled() &&
          view_->GetIsNormalType() && view_->GetSupportsTabStrip() &&
-         view_->GetWidget() && (!view_->IsFullscreen() || allow_fullscreen);
+         view_->GetWidget() && IsFullscreenCompatible();
 }
 
 void ZenModeController::UpdateCollapseButtonVisibility() {
@@ -820,12 +842,9 @@ bool ZenModeController::ShouldKeepSideChromeRevealed() const {
   }
   if (auto* const focus_manager = view_->GetFocusManager()) {
     views::View* const focused_view = focus_manager->GetFocusedView();
-    if (focused_view) {
-      auto* bookmarks = view_->GetSidebarBookmarkBar();
-      if (view_->toolbar()->Contains(focused_view) ||
-          (bookmarks && bookmarks->Contains(focused_view))) {
-        return true;
-      }
+    if (focused_view && view_->vertical_tab_strip_region_view_ &&
+        view_->vertical_tab_strip_region_view_->Contains(focused_view)) {
+      return true;
     }
   }
   return HasOpenBubbleFromSideChrome();
@@ -932,18 +951,26 @@ void ZenModeController::AnimationEnded(const gfx::Animation* animation) {
 }
 
 void ZenModeController::OnWebContentsDragUpdate(const gfx::PointF& point) {
+  if (!enabled_ || !view_->multi_contents_view() ||
+      !view_->GetActiveContentsWebView()) {
+    return;
+  }
+
   // In a split, `point` may be from either pane, so it's only trusted along
-  // the top edge that side by side panes share. The top chrome takes
-  // precedence there, so a misplaced x can't reveal the sidebar.
+  // the top edge that side-by-side panes share when top chrome takes
+  // precedence. When the toolbar lives in the sidebar, top-edge triggers do
+  // not block side triggers, so a misplaced x from the other pane would
+  // reveal the sidebar.
   const gfx::Point point_in_view = views::View::ConvertPointToTarget(
       view_->GetActiveContentsWebView(), &view_.get(),
       gfx::ToRoundedPoint(point));
   if (!view_->multi_contents_view()->IsInSplitView() ||
-      (view_->multi_contents_view()->GetSplitLayout() ==
+      (!view_->IsToolbarInSidebar() &&
+       view_->multi_contents_view()->GetSplitLayout() ==
            split_tabs::SplitTabLayout::kSideBySide &&
        IsPointInTopTrigger(point_in_view, kDragRevealTriggerThickness))) {
     UpdateRevealForDrag(point_in_view);
-  } else if (enabled_) {
+  } else {
     StartCollapseTimer(kHoverExitGracePeriod);
   }
 }

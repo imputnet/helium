@@ -76,6 +76,10 @@ class ZenModeController : public ui::EventObserver,
   void RevealTopChromeImmediately();
   void RevealSideChromeImmediately();
 
+  base::OneShotTimer* cursor_exit_timer_for_testing() {
+    return &cursor_exit_timer_;
+  }
+
  private:
   // ui::EventObserver:
   void OnEvent(const ui::Event& event) override;
@@ -88,6 +92,7 @@ class ZenModeController : public ui::EventObserver,
   void AppMenuShown() override;
   void AppMenuClosed() override;
 
+  bool IsFullscreenCompatible() const;
   bool UsesRevealAnimations() const;
   void HideSidebarImmediately();
   void OnSideChromePinnedPrefChanged();
