@@ -6,20 +6,39 @@
 #define COMPONENTS_SYNC_ENGINE_LOOPBACK_SERVER_LOOPBACK_SERVER_STATE_DELTA_H_
 
 #include <cstdint>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "base/containers/span.h"
+#include "base/files/file_path.h"
 #include "base/functional/function_ref.h"
 #include "base/time/time.h"
 #include "components/sync/engine/loopback_server/loopback_server.h"
+#include "net/http/http_status_code.h"
+
+namespace google::protobuf::io {
+class ZeroCopyInputStream;
+}  // namespace google::protobuf::io
+
+namespace sync_pb {
+class ClientToServerMessage;
+class ClientToServerResponse;
+class LoopbackServerStateHeader;
+}  // namespace sync_pb
 
 namespace syncer {
+
+class PagedEntityStore;
+class SyncVaultCryptographer;
 
 // A LoopbackServer whose state is stored as a sequence of payloads: complete
 // snapshots, and deltas holding the entities whose version changed since the
 // previous payload.
+//
+// History, which holds most entities, is kept in an encrypted file at `path`
+// instead of in memory. Each command loads only the history it can affect.
 class LoopbackServerVaultState {
  public:
   // Returns the next part of a payload, or an empty span at its end. The span
@@ -32,15 +51,24 @@ class LoopbackServerVaultState {
     kSuccess,
     kMalformed,
     kUnsupportedVersion,
+    kStorageError,
   };
 
-  LoopbackServerVaultState();
+  // An empty `path` keeps history in memory.
+  LoopbackServerVaultState(const base::FilePath& path,
+                           const SyncVaultCryptographer& cryptographer);
   LoopbackServerVaultState(const LoopbackServerVaultState&) = delete;
   LoopbackServerVaultState& operator=(const LoopbackServerVaultState&) = delete;
   ~LoopbackServerVaultState();
 
-  LoopbackServer& server() { return server_; }
-  size_t entity_count() const { return server_.entities_.size(); }
+  size_t entity_count();
+  // Whether storing history failed; the state must then be discarded.
+  bool failed() const;
+
+  // Handles a Sync command. Call MarkWritten() once its changes are stored.
+  net::HttpStatusCode HandleCommand(
+      const sync_pb::ClientToServerMessage& message,
+      sync_pb::ClientToServerResponse* response);
 
   // Removes history older than `history_cutoff`, and all but the newest
   // bookmark tombstones. Clients behind those receive a full bookmark update.
@@ -60,9 +88,17 @@ class LoopbackServerVaultState {
   void MarkWritten();
 
  private:
+  ReadResult ReadEntities(google::protobuf::io::ZeroCopyInputStream& stream,
+                          const sync_pb::LoopbackServerStateHeader& header);
   bool Write(bool snapshot, Writer writer) const;
+  // Moves the history that `message` may affect into the server.
+  void LoadHistory(const sync_pb::ClientToServerMessage& message);
+  void LoadHistoryRecord(base::span<const uint8_t> record);
+  // Moves history from the server back to the file, storing changes.
+  void UnloadHistory();
 
   LoopbackServer server_;
+  const std::unique_ptr<PagedEntityStore> history_;
   // The state at the last payload. A new server has none, so its first
   // payload is a snapshot.
   int64_t written_birthday_ = 0;

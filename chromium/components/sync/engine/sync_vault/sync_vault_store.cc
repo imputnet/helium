@@ -99,7 +99,8 @@ SyncVaultStore::Create(std::unique_ptr<SyncVaultTransport> transport,
                        base::span<const uint8_t> vault_key,
                        std::string vault_uuid,
                        std::optional<sync_pb::SyncVaultCheckpoint> checkpoint,
-                       PersistCheckpointCallback persist_checkpoint) {
+                       PersistCheckpointCallback persist_checkpoint,
+                       base::FilePath state_path) {
   CHECK(transport);
   CHECK(persist_checkpoint);
   if (checkpoint && checkpoint->vault_uuid() != vault_uuid) {
@@ -116,21 +117,39 @@ SyncVaultStore::Create(std::unique_ptr<SyncVaultTransport> transport,
   if (!cryptographer.has_value()) {
     return base::unexpected(SyncVaultStoreError::kInvalidData);
   }
-  return base::WrapUnique(new SyncVaultStore(
-      std::move(transport), std::move(cryptographer.value()),
-      std::move(*checkpoint), std::move(persist_checkpoint)));
+
+  return base::WrapUnique(
+      new SyncVaultStore(std::move(transport), std::move(cryptographer.value()),
+                         std::move(*checkpoint), std::move(persist_checkpoint),
+                         std::move(state_path)));
 }
 
 SyncVaultStore::SyncVaultStore(
     std::unique_ptr<SyncVaultTransport> transport,
     std::unique_ptr<SyncVaultCryptographer> cryptographer,
     sync_pb::SyncVaultCheckpoint checkpoint,
-    PersistCheckpointCallback persist_checkpoint)
+    PersistCheckpointCallback persist_checkpoint,
+    base::FilePath state_path)
     : transport_(std::move(transport)),
       cryptographer_(std::move(cryptographer)),
       checkpoint_(std::move(checkpoint)),
-      persist_checkpoint_(std::move(persist_checkpoint)) {
+      persist_checkpoint_(std::move(persist_checkpoint)),
+      state_path_(std::move(state_path)) {
   DETACH_FROM_SEQUENCE(sequence_checker_);
+}
+
+SyncVaultStore::Result SyncVaultStore::ResetState() {
+  // Do not keep the old state, and its file, while creating the new one.
+  state_.reset();
+  state_ =
+      std::make_unique<LoopbackServerVaultState>(state_path_, *cryptographer_);
+  if (state_->failed()) {
+    // Its file could not be created.
+    state_.reset();
+    return base::unexpected(SyncVaultStoreError::kTemporaryError);
+  }
+
+  return base::ok();
 }
 
 SyncVaultStore::~SyncVaultStore() = default;
@@ -181,6 +200,11 @@ SyncVaultStore::Result SyncVaultStore::Verify() {
 
 base::expected<bool, SyncVaultStoreError> SyncVaultStore::Load() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (state_ && state_->failed()) {
+    // Storing history failed after the state's last commit.
+    state_.reset();
+  }
+
   auto head = ReadHead();
   if (!head.has_value()) {
     return base::unexpected(head.error());
@@ -190,7 +214,11 @@ base::expected<bool, SyncVaultStoreError> SyncVaultStore::Load() {
     return false;
   }
   if (head->commit_digest.empty()) {
-    state_ = std::make_unique<LoopbackServerVaultState>();
+    Result reset = ResetState();
+    if (!reset.has_value()) {
+      return base::unexpected(reset.error());
+    }
+
     head_ = std::move(*head);
     head_commit_.Clear();
     return true;
@@ -228,7 +256,11 @@ base::expected<bool, SyncVaultStoreError> SyncVaultStore::Load() {
     while (commits.back().commit.generation() < epoch_start) {
       commits.pop_back();
     }
-    state_ = std::make_unique<LoopbackServerVaultState>();
+
+    Result reset = ResetState();
+    if (!reset.has_value()) {
+      return base::unexpected(reset.error());
+    }
   }
   for (auto it = commits.rbegin(); it != commits.rend(); ++it) {
     Result applied = ReadPayload(it->commit);
@@ -260,6 +292,10 @@ SyncVaultStore::Result SyncVaultStore::Commit() {
     state_.reset();
   }
   return result;
+}
+
+bool SyncVaultStore::IsLoaded() const {
+  return state_ && !state_->failed();
 }
 
 void SyncVaultStore::Discard() {
@@ -321,7 +357,9 @@ SyncVaultStore::Result SyncVaultStore::WriteCommit() {
     return head_written;
   }
 
+  // If this fails to store history, the next Load() rebuilds the state.
   state_->MarkWritten();
+
   commit.clear_inline_payload();
   commit.clear_payload_chunk_digests();
   head_commit_ = commit;
@@ -494,6 +532,8 @@ SyncVaultStore::Result SyncVaultStore::ReadPayload(
       return base::unexpected(SyncVaultStoreError::kInvalidData);
     case LoopbackServerVaultState::ReadResult::kUnsupportedVersion:
       return base::unexpected(SyncVaultStoreError::kUnsupportedVersion);
+    case LoopbackServerVaultState::ReadResult::kStorageError:
+      return base::unexpected(SyncVaultStoreError::kTemporaryError);
   }
   NOTREACHED();
 }
@@ -534,7 +574,9 @@ base::expected<uint64_t, SyncVaultStoreError> SyncVaultStore::WritePayload(
     return base::unexpected(*error);
   }
   if (!written) {
-    return base::unexpected(SyncVaultStoreError::kInvalidData);
+    return base::unexpected(state_->failed()
+                                ? SyncVaultStoreError::kTemporaryError
+                                : SyncVaultStoreError::kInvalidData);
   }
   if (commit.payload_chunk_digests_size() == 0 &&
       buffer.size() <= kMaximumInlinePayloadBytes) {
