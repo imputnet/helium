@@ -8,7 +8,9 @@
 // eslint-disable-next-line no-var
 var cr = cr || {};
 
-cr.googleTranslate = (function() {
+// Evaluated again before each translation, so it keeps the page's state from
+// the first time.
+cr.googleTranslate = cr.googleTranslate || (function() {
   'use strict';
 
   // Mirrors translate::TranslateErrors.
@@ -73,10 +75,11 @@ cr.googleTranslate = (function() {
     subtree: true,
   };
 
-  // |batchLimits| is set by the browser ahead of this script.
-  const MAX_PIECES_PER_REQUEST = batchLimits.maxSegments;
-  const MAX_CHARS_PER_REQUEST = batchLimits.maxCharacters;
-  const MAX_PIECE_CHARS = Math.min(1000, MAX_CHARS_PER_REQUEST);
+  // The batch limits of the provider that the user picked for the current
+  // translation, from |batchLimits|. The browser sets that ahead of this script.
+  let maxPiecesPerRequest = 0;
+  let maxCharsPerRequest = 0;
+  let maxPieceChars = 0;
   // Text past a split point that Intl.Segmenter sees, so it doesn't end a word
   // or sentence at the cut.
   const SPLIT_LOOKAHEAD_CHARS = 100;
@@ -140,12 +143,12 @@ cr.googleTranslate = (function() {
     const pieces = [];
     const separators = [];
     let rest = text;
-    while (rest.length > MAX_PIECE_CHARS) {
+    while (rest.length > maxPieceChars) {
       // Split before the sentence or word that the limit cuts through.
-      let cut = lastBoundary(rest, MAX_PIECE_CHARS, 'sentence') ||
-          lastBoundary(rest, MAX_PIECE_CHARS, 'word');
+      let cut = lastBoundary(rest, maxPieceChars, 'sentence') ||
+          lastBoundary(rest, maxPieceChars, 'word');
       if (!cut) {
-        cut = MAX_PIECE_CHARS;
+        cut = maxPieceChars;
         // Don't split a surrogate pair.
         if (/[\udc00-\udfff]/.test(rest[cut])) {
           --cut;
@@ -792,6 +795,9 @@ cr.googleTranslate = (function() {
         }
 
         reset();
+        maxPiecesPerRequest = batchLimits.maxSegments;
+        maxCharsPerRequest = batchLimits.maxCharacters;
+        maxPieceChars = Math.min(1000, maxCharsPerRequest);
         detectSource = originalLang === 'auto';
         sourceLang = detectSource ? '' : originalLang;
         targetLang = target;
@@ -846,11 +852,11 @@ cr.googleTranslate = (function() {
       pending = near.concat(rest);
       const pieces = [];
       let length = 0;
-      while (pending.length && pieces.length < MAX_PIECES_PER_REQUEST) {
+      while (pending.length && pieces.length < maxPiecesPerRequest) {
         const piece = pending[0];
         const segment = piece.segment;
         const text = segment.pieces[piece.index];
-        if (pieces.length && length + text.length > MAX_CHARS_PER_REQUEST) {
+        if (pieces.length && length + text.length > maxCharsPerRequest) {
           break;
         }
 
