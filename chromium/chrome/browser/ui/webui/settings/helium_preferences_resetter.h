@@ -79,6 +79,15 @@ class HeliumPreferencesResetter {
   static bool NeedsRestart(PrefService* local_state,
                            const RestartBaseline* baseline = nullptr);
 
+  // Returns true while shared local_state preferences are mid-reset and the
+  // pending restart set has not been updated yet.
+  static bool IsUpdatingSharedPrefs();
+
+  // Registers a callback notified whenever a shared preferences reset updates
+  // the process-wide pending restart state.
+  static base::CallbackListSubscription RegisterPendingRestartStateCallback(
+      base::RepeatingClosure callback);
+
   static void ResetPendingRestartStateForTesting();
 
  private:

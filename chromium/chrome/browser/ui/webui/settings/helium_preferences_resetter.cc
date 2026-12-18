@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 
+#include "base/auto_reset.h"
 #include "base/containers/flat_set.h"
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
@@ -86,6 +87,16 @@ namespace {
 base::flat_set<std::string>& PendingRestartPrefs() {
   static base::NoDestructor<base::flat_set<std::string>> prefs;
   return *prefs;
+}
+
+bool& UpdatingSharedPrefsFlag() {
+  static bool updating = false;
+  return updating;
+}
+
+base::RepeatingClosureList& PendingRestartStateCallbacks() {
+  static base::NoDestructor<base::RepeatingClosureList> callbacks;
+  return *callbacks;
 }
 
 void ClearUserPrefIfModifiable(PrefService* prefs, std::string_view name) {
@@ -204,11 +215,12 @@ void PrunePendingRestartPrefs(
   }
 }
 
-void UpdatePendingRestartPrefsAfterSharedReset(
+bool UpdatePendingRestartPrefsAfterSharedReset(
     PrefService* local_state,
     const HeliumPreferencesResetter::RestartBaseline& baseline,
     bool use_live_l10n) {
   auto& pending = PendingRestartPrefs();
+  const auto previous = pending;
   for (const char* pref_name :
        HeliumPreferencesResetter::GetRestartRequiringLocalStatePrefs()) {
     if (IsPrefDifferingFromStartup(pref_name, local_state, baseline,
@@ -218,6 +230,7 @@ void UpdatePendingRestartPrefsAfterSharedReset(
       pending.erase(pref_name);
     }
   }
+  return pending != previous;
 }
 
 }  // namespace
@@ -283,6 +296,18 @@ bool HeliumPreferencesResetter::NeedsRestart(PrefService* local_state,
       baseline ? *baseline : GetLiveRestartBaseline(local_state);
   PrunePendingRestartPrefs(local_state, effective_baseline, use_live_l10n);
   return !PendingRestartPrefs().empty();
+}
+
+// static
+bool HeliumPreferencesResetter::IsUpdatingSharedPrefs() {
+  return UpdatingSharedPrefsFlag();
+}
+
+// static
+base::CallbackListSubscription
+HeliumPreferencesResetter::RegisterPendingRestartStateCallback(
+    base::RepeatingClosure callback) {
+  return PendingRestartStateCallbacks().Add(std::move(callback));
 }
 
 // static
@@ -653,71 +678,83 @@ void HeliumPreferencesResetter::ResetSharedLocalStatePreferences(
     return;
   }
 
-  static constexpr const char* kSharedLocalStatePrefs[] = {
-      prefs::kHeliumUiDensity,
-      prefs::kHardwareAccelerationModeEnabled,
-      prefs::kHoverCardImagesEnabled,
-      prefs::kHoverCardMemoryUsageEnabled,
+  bool pending_restart_state_changed = false;
+  {
+    // Suppress intermediate local_state preference observer notifications while
+    // shared prefs are cleared and before PendingRestartPrefs() is updated.
+    base::AutoReset<bool> updating(&UpdatingSharedPrefsFlag(), true);
+
+    static constexpr const char* kSharedLocalStatePrefs[] = {
+        prefs::kHeliumUiDensity,
+        prefs::kHardwareAccelerationModeEnabled,
+        prefs::kHoverCardImagesEnabled,
+        prefs::kHoverCardMemoryUsageEnabled,
 #if defined(USE_AURA)
-      prefs::kOverscrollHistoryNavigationEnabled,
+        prefs::kOverscrollHistoryNavigationEnabled,
 #endif
 #if BUILDFLAG(IS_MAC)
-      prefs::kConfirmToQuitEnabled,
+        prefs::kConfirmToQuitEnabled,
 #endif
-      prefs::kGlassFrameEnabled,
+        prefs::kGlassFrameEnabled,
 #if BUILDFLAG(ENABLE_BACKGROUND_MODE)
-      prefs::kBackgroundModeEnabled,
+        prefs::kBackgroundModeEnabled,
 #endif
 #if BUILDFLAG(IS_WIN)
-      prefs::kForegroundLaunchOnLogin,
-      prefs::kProcessIsolationEnabled,
-      language::prefs::kApplicationLocale,
+        prefs::kForegroundLaunchOnLogin,
+        prefs::kProcessIsolationEnabled,
+        language::prefs::kApplicationLocale,
 #endif
-      prefs::kDnsOverHttpsMode,
-      prefs::kDnsOverHttpsTemplates,
-      prefs::kDnsOverHttpsAutomaticModeFallbackToDoh,
-      // Preserves kHeliumWidevineConsent so installed Widevine CDM stays
-      // usable.
-      prefs::kHeliumProtectedContentEnabled,
-      performance_manager::user_tuning::prefs::kMemorySaverModeState,
-      performance_manager::user_tuning::prefs::kMemorySaverModeAggressiveness,
-      performance_manager::user_tuning::prefs::
-          kMemorySaverModeTimeBeforeDiscardInMinutes,
-      performance_manager::user_tuning::prefs::kBatterySaverModeState,
-      performance_manager::user_tuning::prefs::kDiscardRingTreatmentEnabled,
-      performance_manager::user_tuning::prefs::
-          kPerformanceInterventionNotificationEnabled,
-  };
-  for (const char* pref_name : kSharedLocalStatePrefs) {
-    ClearUserPrefIfModifiable(local_state, pref_name);
-  }
+        prefs::kDnsOverHttpsMode,
+        prefs::kDnsOverHttpsTemplates,
+        prefs::kDnsOverHttpsAutomaticModeFallbackToDoh,
+        // Preserves kHeliumWidevineConsent so installed Widevine CDM stays
+        // usable.
+        prefs::kHeliumProtectedContentEnabled,
+        performance_manager::user_tuning::prefs::kMemorySaverModeState,
+        performance_manager::user_tuning::prefs::kMemorySaverModeAggressiveness,
+        performance_manager::user_tuning::prefs::
+            kMemorySaverModeTimeBeforeDiscardInMinutes,
+        performance_manager::user_tuning::prefs::kBatterySaverModeState,
+        performance_manager::user_tuning::prefs::kDiscardRingTreatmentEnabled,
+        performance_manager::user_tuning::prefs::
+            kPerformanceInterventionNotificationEnabled,
+    };
+    for (const char* pref_name : kSharedLocalStatePrefs) {
+      ClearUserPrefIfModifiable(local_state, pref_name);
+    }
 
-  // Crash reporting defaults to kAsk. Always downgrade kAutomatic -> kAsk via
-  // helium::SetCrashReportingMode() so Crashpad upload consent is revoked
-  // immediately; preserve kDisabled unless the user also opted into restoring
-  // disabled Helium services.
-  if (local_state->FindPreference(prefs::kHeliumCrashReportingMode)) {
-    const int current_mode =
-        local_state->GetInteger(prefs::kHeliumCrashReportingMode);
-    const bool is_disabled =
-        current_mode == static_cast<int>(helium::CrashReportingMode::kDisabled);
-    if (!is_disabled || options.restore_disabled_helium_services) {
-      if (g_browser_process &&
-          local_state == g_browser_process->local_state()) {
-        helium::SetCrashReportingMode(helium::CrashReportingMode::kAsk);
-      } else {
-        ClearUserPrefIfModifiable(local_state,
-                                  prefs::kHeliumCrashReportingMode);
+    // Crash reporting defaults to kAsk. Always downgrade kAutomatic -> kAsk via
+    // helium::SetCrashReportingMode() so Crashpad upload consent is revoked
+    // immediately; preserve kDisabled unless the user also opted into restoring
+    // disabled Helium services.
+    if (local_state->FindPreference(prefs::kHeliumCrashReportingMode)) {
+      const int current_mode =
+          local_state->GetInteger(prefs::kHeliumCrashReportingMode);
+      const bool is_disabled =
+          current_mode ==
+          static_cast<int>(helium::CrashReportingMode::kDisabled);
+      if (!is_disabled || options.restore_disabled_helium_services) {
+        if (g_browser_process &&
+            local_state == g_browser_process->local_state()) {
+          helium::SetCrashReportingMode(helium::CrashReportingMode::kAsk);
+        } else {
+          ClearUserPrefIfModifiable(local_state,
+                                    prefs::kHeliumCrashReportingMode);
+        }
       }
     }
+
+    const bool use_live_l10n = !restart_baseline_override_.has_value();
+    const RestartBaseline baseline = restart_baseline_override_.has_value()
+                                         ? *restart_baseline_override_
+                                         : GetLiveRestartBaseline(local_state);
+    pending_restart_state_changed = UpdatePendingRestartPrefsAfterSharedReset(
+        local_state, baseline, use_live_l10n);
   }
 
-  const bool use_live_l10n = !restart_baseline_override_.has_value();
-  const RestartBaseline baseline = restart_baseline_override_.has_value()
-                                       ? *restart_baseline_override_
-                                       : GetLiveRestartBaseline(local_state);
-  UpdatePendingRestartPrefsAfterSharedReset(local_state, baseline,
-                                            use_live_l10n);
+  if (pending_restart_state_changed) {
+    PendingRestartStateCallbacks().Notify();
+  }
 }
 
 void HeliumPreferencesResetter::ResetDefaultSearchEngine() {

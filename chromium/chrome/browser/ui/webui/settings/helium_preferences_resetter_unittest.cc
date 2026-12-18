@@ -350,6 +350,31 @@ TEST_F(HeliumPreferencesResetterTest, RestartDetectionEdgeCases) {
                                                        &spacious_baseline));
 }
 
+TEST_F(HeliumPreferencesResetterTest,
+       NotifiesPendingRestartCallbacksAfterSharedReset) {
+  local_state_.SetInteger(prefs::kHeliumUiDensity,
+                          std::to_underlying(HeliumUiDensity::kSpacious));
+  HeliumPreferencesResetter::RestartBaseline spacious_baseline;
+  spacious_baseline.ui_density = HeliumUiDensity::kSpacious;
+
+  int notifications = 0;
+  bool observed_needs_restart = false;
+  auto subscription =
+      HeliumPreferencesResetter::RegisterPendingRestartStateCallback(
+          base::BindLambdaForTesting([&]() {
+            ++notifications;
+            EXPECT_FALSE(HeliumPreferencesResetter::IsUpdatingSharedPrefs());
+            observed_needs_restart = HeliumPreferencesResetter::NeedsRestart(
+                &local_state_, &spacious_baseline);
+          }));
+
+  ResetPreferencesOptions with_shared;
+  with_shared.include_shared_settings = true;
+  EXPECT_TRUE(RunReset(with_shared, spacious_baseline).needs_restart);
+  EXPECT_EQ(1, notifications);
+  EXPECT_TRUE(observed_needs_restart);
+}
+
 }  // namespace
 
 }  // namespace settings

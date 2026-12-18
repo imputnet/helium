@@ -272,7 +272,14 @@
        "//components/webapps/common",
 --- a/chrome/browser/ui/webui/settings/reset_settings_handler.h
 +++ b/chrome/browser/ui/webui/settings/reset_settings_handler.h
-@@ -14,7 +14,9 @@
+@@ -8,13 +8,16 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "build/build_config.h"
  #include "chrome/browser/profile_resetter/profile_reset_report.pb.h"
  #include "chrome/browser/profile_resetter/profile_resetter.h"
  #include "chrome/browser/profile_resetter/resettable_settings_snapshot.h"
@@ -282,7 +289,7 @@
  #include "components/prefs/pref_registry_simple.h"
  
  class Profile;
-@@ -46,7 +48,7 @@
+@@ -46,7 +49,7 @@
  
    // WebUIMessageHandler implementation.
    void RegisterMessages() override;
@@ -291,7 +298,7 @@
    void OnJavascriptDisallowed() override;
  
    // Retrieves the paths of tampered preferences.
-@@ -56,9 +58,18 @@
+@@ -56,9 +59,19 @@
    // Overridden in tests to substitute with a test version of ProfileResetter.
    virtual ProfileResetter* GetResetter();
  
@@ -299,6 +306,7 @@
 +  // HeliumPreferencesResetter or local_state.
 +  virtual HeliumPreferencesResetter* GetPreferencesResetter();
 +  virtual PrefService* GetLocalState() const;
++  virtual bool GetPreferencesResetNeedsRestart() const;
 +
    // Javascript callback to start clearing data.
    void HandleResetProfileSettings(const base::ListValue& args);
@@ -310,7 +318,7 @@
   private:
    // Retrieves the settings that will be reported, called from Javascript.
    void HandleGetReportedSettings(const base::ListValue& args);
-@@ -98,6 +109,15 @@
+@@ -98,6 +111,15 @@
        bool send_feedback,
        reset_report::ChromeResetReport::ResetRequestOrigin request_origin);
  
@@ -326,22 +334,29 @@
  #if BUILDFLAG(IS_CHROMEOS)
    void OnShowSanitizeDialog(const base::ListValue& args);
  #endif  // BUILDFLAG(IS_CHROMEOS)
-@@ -105,6 +125,8 @@
+@@ -105,6 +127,9 @@
    const raw_ptr<Profile> profile_;
  
    std::unique_ptr<ProfileResetter> resetter_;
 +  std::unique_ptr<HeliumPreferencesResetter> preferences_resetter_;
 +  PrefChangeRegistrar local_state_pref_registrar_;
++  base::CallbackListSubscription pending_restart_state_subscription_;
  
    // Snapshot of settings before profile was reseted.
    std::unique_ptr<ResettableSettingsSnapshot> setting_snapshot_;
 --- a/chrome/browser/ui/webui/settings/reset_settings_handler.cc
 +++ b/chrome/browser/ui/webui/settings/reset_settings_handler.cc
-@@ -103,7 +103,25 @@
+@@ -103,7 +103,32 @@
  
  ResetSettingsHandler::~ResetSettingsHandler() = default;
  
 +void ResetSettingsHandler::OnJavascriptAllowed() {
++  pending_restart_state_subscription_ =
++      HeliumPreferencesResetter::RegisterPendingRestartStateCallback(
++          base::BindRepeating(
++              &ResetSettingsHandler::OnRestartRequiringPrefChanged,
++              base::Unretained(this)));
++
 +  PrefService* local_state = GetLocalState();
 +  if (!local_state) {
 +    return;
@@ -359,11 +374,12 @@
 +}
 +
  void ResetSettingsHandler::OnJavascriptDisallowed() {
++  pending_restart_state_subscription_ = {};
 +  local_state_pref_registrar_.RemoveAll();
    callback_weak_ptr_factory_.InvalidateWeakPtrs();
  }
  
-@@ -113,6 +131,15 @@
+@@ -113,6 +138,15 @@
        base::BindRepeating(&ResetSettingsHandler::HandleResetProfileSettings,
                            base::Unretained(this)));
    web_ui()->RegisterMessageCallback(
@@ -379,10 +395,12 @@
        "onShowResetProfileDialog",
        base::BindRepeating(&ResetSettingsHandler::OnShowResetProfileDialog,
                            base::Unretained(this)));
-@@ -160,6 +187,66 @@
-   ResetProfile(callback_id, send_settings, request_origin);
- }
+@@ -158,8 +192,66 @@
+       ResetRequestOriginFromString(request_origin_string);
  
+   ResetProfile(callback_id, send_settings, request_origin);
++}
++
 +void ResetSettingsHandler::HandleResetAllPreferences(
 +    const base::ListValue& args) {
 +  AllowJavascript();
@@ -394,8 +412,7 @@
 +  HeliumPreferencesResetter* resetter = GetPreferencesResetter();
 +  if (resetter->IsActive()) {
 +    base::DictValue response;
-+    response.Set("needsRestart",
-+                 HeliumPreferencesResetter::NeedsRestart(GetLocalState()));
++    response.Set("needsRestart", GetPreferencesResetNeedsRestart());
 +    ResolveJavascriptCallback(base::Value(callback_id), response);
 +    return;
 +  }
@@ -412,16 +429,15 @@
 +      options,
 +      base::BindOnce(&ResetSettingsHandler::OnResetAllPreferencesDone,
 +                     callback_weak_ptr_factory_.GetWeakPtr(), callback_id));
-+}
-+
+ }
+ 
 +void ResetSettingsHandler::HandleGetPreferencesResetNeedsRestart(
 +    const base::ListValue& args) {
 +  AllowJavascript();
 +
 +  CHECK_EQ(1U, args.size());
-+  ResolveJavascriptCallback(
-+      args[0],
-+      base::Value(HeliumPreferencesResetter::NeedsRestart(GetLocalState())));
++  ResolveJavascriptCallback(args[0],
++                            base::Value(GetPreferencesResetNeedsRestart()));
 +}
 +
 +void ResetSettingsHandler::OnResetAllPreferencesDone(
@@ -435,18 +451,18 @@
 +}
 +
 +void ResetSettingsHandler::OnRestartRequiringPrefChanged() {
-+  if (!IsJavascriptAllowed()) {
++  if (!IsJavascriptAllowed() ||
++      HeliumPreferencesResetter::IsUpdatingSharedPrefs()) {
 +    return;
 +  }
-+  FireWebUIListener(
-+      "reset-preferences-restart-state-changed",
-+      base::Value(HeliumPreferencesResetter::NeedsRestart(GetLocalState())));
++  FireWebUIListener("reset-preferences-restart-state-changed",
++                    base::Value(GetPreferencesResetNeedsRestart()));
 +}
 +
  void ResetSettingsHandler::OnResetProfileSettingsDone(
      std::string callback_id,
      bool send_feedback,
-@@ -296,6 +383,18 @@
+@@ -296,6 +388,22 @@
    return resetter_.get();
  }
  
@@ -460,6 +476,10 @@
 +
 +PrefService* ResetSettingsHandler::GetLocalState() const {
 +  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++bool ResetSettingsHandler::GetPreferencesResetNeedsRestart() const {
++  return HeliumPreferencesResetter::NeedsRestart(GetLocalState());
 +}
 +
  void ResetSettingsHandler::HandleGetTriggeredResetToolName(
@@ -489,7 +509,7 @@
  #include "components/search_engines/default_search_manager.h"
  #include "content/public/browser/web_ui_data_source.h"
  #include "content/public/test/browser_task_environment.h"
-@@ -29,8 +35,15 @@
+@@ -29,8 +35,16 @@
  
  class TestingResetSettingsHandler : public ResetSettingsHandler {
   public:
@@ -503,11 +523,12 @@
 +      : ResetSettingsHandler(profile),
 +        resetter_(profile),
 +        local_state_(local_state),
-+        preferences_resetter_(profile, local_state, std::move(baseline)) {
++        baseline_(std::move(baseline)),
++        preferences_resetter_(profile, local_state, baseline_) {
      set_web_ui(web_ui);
    }
  
-@@ -40,30 +53,50 @@
+@@ -40,30 +54,55 @@
  
    size_t Resets() const { return resetter_.Resets(); }
  
@@ -521,10 +542,15 @@
 +    return &preferences_resetter_;
 +  }
 +  PrefService* GetLocalState() const override { return local_state_; }
++  bool GetPreferencesResetNeedsRestart() const override {
++    return settings::HeliumPreferencesResetter::NeedsRestart(local_state_,
++                                                             &baseline_);
++  }
  
   private:
    FakeProfileResetter resetter_;
 +  raw_ptr<PrefService> local_state_;
++  settings::HeliumPreferencesResetter::RestartBaseline baseline_;
 +  settings::HeliumPreferencesResetter preferences_resetter_;
  };
  
@@ -560,7 +586,7 @@
    TestingProfile profile_;
    content::TestWebUI web_ui_;
    std::unique_ptr<TestingResetSettingsHandler> handler_;
-@@ -142,4 +175,46 @@
+@@ -142,4 +181,98 @@
    EXPECT_TRUE(result_list->empty());
  }
  
@@ -604,6 +630,58 @@
 +  EXPECT_EQ("needs-restart-callback-id", call_data.arg1()->GetString());
 +  EXPECT_TRUE(call_data.arg2()->GetBool());
 +  EXPECT_FALSE(call_data.arg3()->GetBool());
++}
++
++TEST_F(ResetSettingsHandlerTest, SharedResetNotifiesOtherOpenHandlers) {
++  local_state()->SetInteger(prefs::kHeliumUiDensity,
++                            std::to_underlying(HeliumUiDensity::kSpacious));
++
++  settings::HeliumPreferencesResetter::RestartBaseline spacious_baseline;
++  spacious_baseline.ui_density = HeliumUiDensity::kSpacious;
++
++  content::TestWebUI other_web_ui;
++  TestingResetSettingsHandler resetting_handler(
++      profile(), web_ui(), local_state(), spacious_baseline);
++  TestingResetSettingsHandler other_handler(
++      profile(), &other_web_ui, local_state(), spacious_baseline);
++
++  // Enable JavaScript on the second Settings tab so its observers are active.
++  base::ListValue query_args;
++  query_args.Append("init-query");
++  other_handler.HandleGetPreferencesResetNeedsRestart(query_args);
++  other_web_ui.ClearTrackedCalls();
++
++  // Trigger a shared settings reset from the first tab.
++  base::ListValue reset_args;
++  reset_args.Append("shared-reset-callback");
++  base::DictValue options;
++  options.Set("includeSharedSettings", true);
++  options.Set("restoreDisabledHeliumServices", false);
++  options.Set("resetSitePermissions", false);
++  reset_args.Append(std::move(options));
++  resetting_handler.HandleResetAllPreferences(reset_args);
++
++  // The second tab receives a single restart-needed notification without a
++  // stale false intermediate event.
++  ASSERT_EQ(1u, other_web_ui.call_data().size());
++  const content::TestWebUI::CallData& event = *other_web_ui.call_data().back();
++  EXPECT_EQ("cr.webUIListenerCallback", event.function_name());
++  EXPECT_EQ("reset-preferences-restart-state-changed",
++            event.arg1()->GetString());
++  EXPECT_TRUE(event.arg2()->GetBool());
++
++  // Reverting the setting back to the startup value clears the restart notice
++  // on the other open tab as well.
++  other_web_ui.ClearTrackedCalls();
++  local_state()->SetInteger(prefs::kHeliumUiDensity,
++                            std::to_underlying(HeliumUiDensity::kSpacious));
++  ASSERT_EQ(1u, other_web_ui.call_data().size());
++  const content::TestWebUI::CallData& cleared_event =
++      *other_web_ui.call_data().back();
++  EXPECT_EQ("cr.webUIListenerCallback", cleared_event.function_name());
++  EXPECT_EQ("reset-preferences-restart-state-changed",
++            cleared_event.arg1()->GetString());
++  EXPECT_FALSE(cleared_event.arg2()->GetBool());
 +}
 +
  }  // namespace
