@@ -1,0 +1,100 @@
+--- a/chrome/browser/ui/webui/sync_internals/chrome_sync_internals_message_handler.cc
++++ b/chrome/browser/ui/webui/sync_internals/chrome_sync_internals_message_handler.cc
+@@ -9,15 +9,67 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/containers/fixed_flat_set.h"
+ #include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sync/private_sync/private_sync_coordinator.h"
++#include "components/sync/service/sync_backend_type.h"
++#include "components/sync/service/sync_internals_util.h"
++#include "components/sync/service/sync_service.h"
++
++namespace {
++
++// Helium never syncs with a Google account or server.
++void RemoveAccountDetails(base::DictValue& about_info, bool local_backend) {
++  static constexpr auto kSections = base::MakeFixedFlatSet<std::string_view>(
++      {"Identity", "Credentials", "Encryption"});
++  static constexpr auto kStats = base::MakeFixedFlatSet<std::string_view>(
++      {"Sync Feature Enabled", "Auth Error", "Server URL", "Server Connection",
++       "Notifications Enabled"});
++  // Shown for roaming profiles, to find the file that they sync with.
++  static constexpr auto kLocalBackendStats =
++      base::MakeFixedFlatSet<std::string_view>(
++          {"Local Sync Backend Enabled", "Local Backend Path"});
++  base::ListValue& details = *about_info.FindList("details");
++  details.EraseIf([&](const base::Value& section) {
++    return kSections.contains(*section.GetDict().FindString("title"));
++  });
++  for (base::Value& section : details) {
++    section.GetDict().FindList("data")->EraseIf([&](const base::Value& stat) {
++      const std::string& name = *stat.GetDict().FindString("stat_name");
++      return kStats.contains(name) ||
++             (!local_backend && kLocalBackendStats.contains(name));
++    });
++  }
++  about_info.Set("allow_enabling_sync_the_feature", false);
++}
++
++base::DictValue ConstructAboutInformation(Profile* profile,
++                                          syncer::SyncService* service,
++                                          const std::string& channel) {
++  base::DictValue about_info = syncer::sync_ui_util::ConstructAboutInformation(
++      syncer::sync_ui_util::IncludeSensitiveData(true), service, channel);
++  RemoveAccountDetails(about_info,
++                       service && service->GetSyncBackendType() ==
++                                      syncer::SyncBackendType::kLocal);
++  if (auto* private_sync = browser_sync::PrivateSyncCoordinator::Get(profile)) {
++    about_info.FindList("details")->Append(private_sync->GetDebugInfo());
++  }
++  return about_info;
++}
++
++}  // namespace
+ 
+ ChromeSyncInternalsMessageHandler::ChromeSyncInternalsMessageHandler(
++    Profile* profile,
+     signin::IdentityManager* identity_manager,
+     syncer::SyncService* sync_service,
+     syncer::SyncInvalidationsService* sync_invalidations_service,
+     syncer::UserEventService* user_event_service,
+     const std::string& channel)
+     : message_handler_(this,
++                       base::BindRepeating(&ConstructAboutInformation, profile),
+                        identity_manager,
+                        sync_service,
+                        sync_invalidations_service,
+--- a/chrome/browser/ui/webui/sync_internals/chrome_sync_internals_message_handler.h
++++ b/chrome/browser/ui/webui/sync_internals/chrome_sync_internals_message_handler.h
+@@ -14,6 +14,8 @@ namespace signin {
+ class IdentityManager;
+ }  // namespace signin
+ 
++class Profile;
++
+ namespace syncer {
+ class SyncInvalidationsService;
+ class SyncService;
+@@ -26,6 +28,7 @@ class ChromeSyncInternalsMessageHandler
+       public content::WebUIMessageHandler {
+  public:
+   ChromeSyncInternalsMessageHandler(
++      Profile* profile,
+       signin::IdentityManager* identity_manager,
+       syncer::SyncService* sync_service,
+       syncer::SyncInvalidationsService* sync_invalidations_service,
+--- a/chrome/browser/ui/webui/sync_internals/sync_internals_ui.cc
++++ b/chrome/browser/ui/webui/sync_internals/sync_internals_ui.cc
+@@ -48,7 +48,7 @@ SyncInternalsUI::SyncInternalsUI(content
+ 
+   auto* profile = Profile::FromWebUI(web_ui)->GetOriginalProfile();
+   web_ui->AddMessageHandler(std::make_unique<ChromeSyncInternalsMessageHandler>(
+-      IdentityManagerFactory::GetForProfile(profile),
++      profile, IdentityManagerFactory::GetForProfile(profile),
+       SyncServiceFactory::GetForProfile(profile),
+       SyncInvalidationsServiceFactory::GetForProfile(profile),
+       UserEventServiceFactory::GetForProfile(profile),

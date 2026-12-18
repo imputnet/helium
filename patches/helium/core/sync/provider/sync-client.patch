@@ -1,0 +1,153 @@
+--- a/chrome/browser/sync/chrome_sync_client.cc
++++ b/chrome/browser/sync/chrome_sync_client.cc
+@@ -19,14 +19,18 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/metrics/chrome_metrics_service_accessor.h"
+ #include "chrome/browser/sync/glue/extensions_activity_monitor.h"
++#include "chrome/browser/sync/private_sync/private_sync_coordinator.h"
++#include "chrome/browser/sync/private_sync/private_sync_prefs.h"
+ #include "chrome/common/buildflags.h"
+ #include "chrome/common/chrome_paths.h"
+ #include "components/browser_sync/sync_engine_factory_impl.h"
+ #include "components/network_time/network_time_tracker.h"
++#include "components/os_crypt/async/common/encryptor.h"
+ #include "components/password_manager/core/browser/features/password_features.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/supervised_user/core/browser/family_link_settings_service.h"
+ #include "components/sync/base/pref_names.h"
++#include "components/sync/engine/custom_sync_backend.h"
+ #include "components/sync/model/data_type_store_service.h"
+ #include "components/sync/service/trusted_vault_synthetic_field_trial.h"
+ #include "components/sync_device_info/device_info_sync_service.h"
+@@ -72,7 +76,8 @@ ChromeSyncClient::ChromeSyncClient(
+     syncer::DeviceInfoSyncService* device_info_sync_service,
+     syncer::DataTypeStoreService* data_type_store_service,
+     supervised_user::FamilyLinkSettingsService* family_link_settings_service,
+-    std::unique_ptr<ExtensionsActivityMonitor> extensions_activity_monitor)
++    std::unique_ptr<ExtensionsActivityMonitor> extensions_activity_monitor,
++    browser_sync::PrivateSyncCoordinator* private_sync_coordinator)
+     : profile_base_name_(profile_base_name),
+       pref_service_(pref_service),
+       identity_manager_(identity_manager),
+@@ -80,6 +85,7 @@ ChromeSyncClient::ChromeSyncClient(
+       sync_invalidations_service_(sync_invalidations_service),
+       family_link_settings_service_(family_link_settings_service),
+       extensions_activity_monitor_(std::move(extensions_activity_monitor)),
++      private_sync_coordinator_(private_sync_coordinator),
+       engine_factory_(this,
+                       device_info_sync_service->GetDeviceInfoTracker(),
+                       data_type_store_service->GetSyncDataPath()) {
+@@ -144,6 +150,31 @@ base::FilePath ChromeSyncClient::GetLoca
+   return local_sync_backend_folder;
+ }
+ 
++bool ChromeSyncClient::IsCustomSyncBackendConfigured() const {
++  return browser_sync::private_sync_prefs::IsConfigured(*pref_service_);
++}
++
++syncer::CustomSyncBackendStatus ChromeSyncClient::GetCustomSyncBackendStatus()
++    const {
++  return private_sync_coordinator_
++             ? private_sync_coordinator_->GetBackendStatus()
++             : syncer::CustomSyncBackendStatus::kFeatureDisabled;
++}
++
++std::string ChromeSyncClient::GetCustomSyncBackendNamespace() const {
++  return private_sync_coordinator_
++             ? private_sync_coordinator_->GetBackendNamespace()
++             : std::string();
++}
++
++std::unique_ptr<syncer::CustomSyncBackend>
++ChromeSyncClient::CreateCustomSyncBackend(
++    scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++  return private_sync_coordinator_
++             ? private_sync_coordinator_->CreateBackend(std::move(encryptor))
++             : nullptr;
++}
++
+ trusted_vault::TrustedVaultClient* ChromeSyncClient::GetTrustedVaultClient() {
+   return trusted_vault_service_->GetTrustedVaultClient(
+       trusted_vault::SecurityDomainId::kChromeSync);
+--- a/chrome/browser/sync/chrome_sync_client.h
++++ b/chrome/browser/sync/chrome_sync_client.h
+@@ -13,6 +13,10 @@
+ #include "components/sync/service/sync_client.h"
+ #include "extensions/buildflags/buildflags.h"
+ 
++namespace browser_sync {
++class PrivateSyncCoordinator;
++}  // namespace browser_sync
++
+ namespace network_time {
+ class NetworkTimeTracker;
+ }  // namespace network_time
+@@ -43,7 +47,8 @@ class ChromeSyncClient : public syncer::
+       syncer::DeviceInfoSyncService* device_info_sync_service,
+       syncer::DataTypeStoreService* data_type_store_service,
+       supervised_user::FamilyLinkSettingsService* family_link_settings_service,
+-      std::unique_ptr<ExtensionsActivityMonitor> extensions_activity_monitor);
++      std::unique_ptr<ExtensionsActivityMonitor> extensions_activity_monitor,
++      browser_sync::PrivateSyncCoordinator* private_sync_coordinator);
+ 
+   ChromeSyncClient(const ChromeSyncClient&) = delete;
+   ChromeSyncClient& operator=(const ChromeSyncClient&) = delete;
+@@ -55,6 +60,11 @@ class ChromeSyncClient : public syncer::
+   signin::IdentityManager* GetIdentityManager() override;
+   network_time::NetworkTimeTracker* GetNetworkTimeTracker() override;
+   base::FilePath GetLocalSyncBackendFolder() override;
++  bool IsCustomSyncBackendConfigured() const override;
++  syncer::CustomSyncBackendStatus GetCustomSyncBackendStatus() const override;
++  std::string GetCustomSyncBackendNamespace() const override;
++  std::unique_ptr<syncer::CustomSyncBackend> CreateCustomSyncBackend(
++      scoped_refptr<os_crypt_async::Encryptor> encryptor) override;
+   trusted_vault::TrustedVaultClient* GetTrustedVaultClient() override;
+   syncer::SyncInvalidationsService* GetSyncInvalidationsService() override;
+   scoped_refptr<syncer::ExtensionsActivity> GetExtensionsActivity() override;
+@@ -74,6 +84,7 @@ class ChromeSyncClient : public syncer::
+   const raw_ptr<supervised_user::FamilyLinkSettingsService>
+       family_link_settings_service_;
+   const std::unique_ptr<ExtensionsActivityMonitor> extensions_activity_monitor_;
++  const raw_ptr<browser_sync::PrivateSyncCoordinator> private_sync_coordinator_;
+   browser_sync::SyncEngineFactoryImpl engine_factory_;
+ };
+ 
+--- a/chrome/browser/sync/sync_service_factory.cc
++++ b/chrome/browser/sync/sync_service_factory.cc
+@@ -55,6 +55,7 @@
+ #include "chrome/browser/sync/device_info_sync_service_factory.h"
+ #include "chrome/browser/sync/glue/extensions_activity_monitor.h"
+ #include "chrome/browser/sync/local_or_syncable_bookmark_sync_service_factory.h"
++#include "chrome/browser/sync/private_sync/private_sync_coordinator.h"
+ #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
+ #include "chrome/browser/sync/session_sync_service_factory.h"
+ #include "chrome/browser/sync/sync_invalidations_service_factory.h"
+@@ -399,7 +400,8 @@ std::unique_ptr<syncer::SyncClient> Buil
+       DataTypeStoreServiceFactory::GetForProfile(profile),
+       supervised_user::FamilyLinkSettingsServiceFactory::GetForKey(
+           profile->GetProfileKey()),
+-      std::make_unique<ExtensionsActivityMonitor>(profile));
++      std::make_unique<ExtensionsActivityMonitor>(profile),
++      browser_sync::PrivateSyncCoordinator::Get(profile));
+ }
+ 
+ std::unique_ptr<KeyedService> BuildSyncService(
+@@ -472,6 +474,10 @@ std::unique_ptr<KeyedService> BuildSyncS
+   auto sync_service =
+       std::make_unique<syncer::SyncServiceImpl>(std::move(init_params));
+   sync_service->Initialize(CreateControllers(profile, sync_service.get()));
++  if (auto* private_sync_coordinator =
++          browser_sync::PrivateSyncCoordinator::Get(profile)) {
++    private_sync_coordinator->AttachSyncService(sync_service.get());
++  }
+ 
+   // Notify the PasswordStore of complete initialisation to resolve a circular
+   // dependency.
+@@ -552,6 +558,7 @@ SyncServiceFactory::SyncServiceFactory()
+   // destruction order. Note that some of the dependencies are listed here but
+   // actually plumbed in ChromeSyncClient, which this factory constructs.
+   DependsOn(AboutSigninInternalsFactory::GetInstance());
++  DependsOn(browser_sync::PrivateSyncCoordinator::GetFactory());
+   DependsOn(AccountSettingServiceFactory::GetInstance());
+   DependsOn(AccountBookmarkSyncServiceFactory::GetInstance());
+   DependsOn(AccountPasswordStoreFactory::GetInstance());

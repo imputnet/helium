@@ -114,8 +114,13 @@ bool ShouldAccessUBlockAssets(const PrefService& prefs) {
 }
 
 bool ShouldAccessPushService(const PrefService& prefs) {
-  return ShouldAccessServices(prefs) &&
+  return ShouldAccessServices(prefs) && HasAcceptedSchema(prefs, 3) &&
          prefs.GetBoolean(prefs::kHeliumWebPushEnabled);
+}
+
+bool ShouldAccessConnectivityCheck(const PrefService& prefs) {
+  return ShouldAccessServices(prefs) && HasAcceptedSchema(prefs, 2) &&
+         prefs.GetBoolean(prefs::kHeliumConnectivityCheckEnabled);
 }
 
 GURL GetExtensionUpdateURL(const PrefService& prefs) {
@@ -214,6 +219,21 @@ GURL GetPushServiceURL(const PrefService& prefs) {
   }
 
   return GURL(kHeliumDefaultPushServer);
+}
+
+GURL GetConnectivityCheckURL(const PrefService& prefs) {
+  if (!ShouldAccessConnectivityCheck(prefs)) {
+    return GetDummyURL();
+  }
+
+  GURL url(kHeliumConnectivityCheckURL);
+  if (std::optional<GURL> user_url = GetValidUserOverridenURL(prefs)) {
+    GURL::Replacements replacements;
+    replacements.SetHostStr(user_url->host());
+    url = url.ReplaceComponents(replacements);
+  }
+
+  return url;
 }
 
 void ConfigurePrefChangeRegistrarFor(std::string_view pref_name,

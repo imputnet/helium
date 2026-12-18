@@ -1,0 +1,145 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -1752,6 +1752,12 @@
+     <message name="IDS_SETTINGS_HELIUM_SERVICES_OVERRIDE_INVALID_ORIGIN" desc="Validation error shown when the custom Helium services origin is invalid.">
+       Invalid origin
+     </message>
++    <message name="IDS_SETTINGS_HELIUM_SERVICES_CONNECTIVITY_CHECK" desc="Toggle for detecting captive portals, such as Wi-Fi sign-in pages">
++      Detect network sign-in pages
++    </message>
++    <message name="IDS_SETTINGS_HELIUM_SERVICES_CONNECTIVITY_CHECK_DESCRIPTION" desc="Description of the toggle for detecting captive portals, such as Wi-Fi sign-in pages">
++      When a secure website fails to load, Helium will check whether the network wants you to sign in first, like on hotel or airport Wi-Fi, and can open its sign-in page for you. The check is an empty request that doesn't include any of your data. When disabled, Helium won't run this check.
++    </message>
+ 
+     <!-- Safety check -->
+     <message name="IDS_SETTINGS_SAFETY_CHECK_REVIEW" desc="Text for a button that allows users to review safety check findings, such as compromised passwords or blocklisted extensions.">
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -254,6 +254,8 @@ void RegisterBrowserUserPrefs(user_prefs
+     registry->RegisterBooleanPref(prefs::kHeliumUBlockAssetsEnabled, true);
+     registry->RegisterBooleanPref(prefs::kHeliumWebPushEnabled, true);
+     registry->RegisterStringPref(prefs::kHeliumPushServer, "");
++    registry->RegisterBooleanPref(prefs::kHeliumConnectivityCheckEnabled,
++                                  true);
+   }
+ 
+   registry->RegisterBooleanPref(
+--- a/components/captive_portal/content/BUILD.gn
++++ b/components/captive_portal/content/BUILD.gn
+@@ -32,7 +32,7 @@ source_set("content") {
+   ]
+ 
+   deps = [
+-    "//components/embedder_support",
++    "//components/helium_services",
+     "//content/public/browser",
+     "//third_party/blink/public/common",
+   ]
+--- a/components/captive_portal/content/captive_portal_service.cc
++++ b/components/captive_portal/content/captive_portal_service.cc
+@@ -13,7 +13,8 @@
+ #include "base/time/tick_clock.h"
+ #include "build/build_config.h"
+ #include "components/captive_portal/core/captive_portal_types.h"
+-#include "components/embedder_support/pref_names.h"
++#include "components/helium_services/helium_services_helpers.h"
++#include "components/helium_services/pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -81,10 +82,11 @@ CaptivePortalService::CaptivePortalServi
+ 
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   // The order matters here:
+-  // |resolve_errors_with_web_service_| must be initialized and |backoff_entry_|
++  // |pref_change_registrar_| must be initialized and |backoff_entry_|
+   // created before the call to UpdateEnabledState.
+-  resolve_errors_with_web_service_.Init(
+-      embedder_support::kAlternateErrorPagesEnabled, pref_service,
++  pref_change_registrar_.Init(pref_service);
++  helium::ConfigurePrefChangeRegistrarFor(
++      prefs::kHeliumConnectivityCheckEnabled, pref_change_registrar_,
+       base::BindRepeating(&CaptivePortalService::UpdateEnabledState,
+                           base::Unretained(this)));
+   ResetBackoffEntry(last_detection_result_);
+@@ -199,6 +201,10 @@ void CaptivePortalService::OnPortalDetec
+ 
+   last_check_time_ = now;
+ 
++  if (results.landing_url == test_url_) {
++    OnResult(result, GURL());
++    return;
++  }
+   OnResult(result, results.landing_url);
+ }
+ 
+@@ -238,8 +244,10 @@ void CaptivePortalService::ResetBackoffE
+ void CaptivePortalService::UpdateEnabledState() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   bool enabled_before = enabled_;
++  const PrefService& prefs = *pref_change_registrar_.prefs();
++  test_url_ = helium::GetConnectivityCheckURL(prefs);
+   enabled_ = testing_state_ != DISABLED_FOR_TESTING &&
+-             resolve_errors_with_web_service_.GetValue();
++             helium::ShouldAccessConnectivityCheck(prefs);
+ 
+   if (enabled_before == enabled_)
+     return;
+--- a/components/captive_portal/content/captive_portal_service.h
++++ b/components/captive_portal/content/captive_portal_service.h
+@@ -15,7 +15,7 @@
+ #include "components/captive_portal/core/captive_portal_detector.h"
+ #include "components/captive_portal/core/captive_portal_types.h"
+ #include "components/keyed_service/core/keyed_service.h"
+-#include "components/prefs/pref_member.h"
++#include "components/prefs/pref_change_registrar.h"
+ #include "net/base/backoff_entry.h"
+ #include "services/network/public/cpp/shared_url_loader_factory.h"
+ #include "url/gurl.h"
+@@ -211,10 +211,8 @@ class CaptivePortalService : public Keye
+   // URL that returns a 204 response code when connected to the Internet.
+   GURL test_url_;
+ 
+-  // The pref member for whether navigation errors should be resolved with a web
+-  // service.  Actually called "alternate_error_pages", since it's also used for
+-  // the Link Doctor.
+-  BooleanPrefMember resolve_errors_with_web_service_;
++  // Watches the Helium services prefs that decide |enabled_| and |test_url_|.
++  PrefChangeRegistrar pref_change_registrar_;
+ 
+   base::OneShotTimer check_captive_portal_timer_;
+ 
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -469,6 +469,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kString;
+   (*s_allowlist)[::prefs::kHeliumServicesConsented] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumConnectivityCheckEnabled] =
++      settings_api::PrefType::kBoolean;
+ 
+   // Privacy Guide
+   (*s_allowlist)[::prefs::kPrivacyGuideViewed] =
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -2693,6 +2693,10 @@ void AddPrivacyStrings(content::WebUIDat
+         IDS_SETTINGS_HELIUM_SERVICES_OVERRIDE_ARIA_LABEL},
+       {"heliumOriginOverrideInvalidOrigin",
+         IDS_SETTINGS_HELIUM_SERVICES_OVERRIDE_INVALID_ORIGIN},
++      {"heliumConnectivityCheckToggle",
++       IDS_SETTINGS_HELIUM_SERVICES_CONNECTIVITY_CHECK},
++      {"heliumConnectivityCheckToggleDescription",
++       IDS_SETTINGS_HELIUM_SERVICES_CONNECTIVITY_CHECK_DESCRIPTION},
+       {"advancedProtectionProgramTitle",
+        IDS_SETTINGS_ADVANCED_PROTECTION_PROGRAM},
+       {"advancedProtectionProgramDesc",
+--- a/components/captive_portal/content/DEPS
++++ b/components/captive_portal/content/DEPS
+@@ -1,6 +1,7 @@
+ include_rules = [
+   "+components/captive_portal/core",
+   "+components/embedder_support",
++  "+components/helium_services",
+   "+components/keyed_service/core",
+   "+components/prefs",
+   "+content/public/browser",

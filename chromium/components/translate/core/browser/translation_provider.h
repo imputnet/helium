@@ -10,10 +10,12 @@
 #include <string>
 #include <vector>
 
+#include "base/byte_size.h"
 #include "base/functional/callback.h"
 #include "components/translate/core/common/translate_errors.h"
 
 class GURL;
+class PrefService;
 
 namespace translate {
 
@@ -116,9 +118,67 @@ class TranslationProvider {
   // Whether the provider can translate right now.
   virtual bool IsAvailable() const = 0;
 
-  // Whether page text stays on the device. Translation is offered offline and
-  // by default only for on-device providers.
-  virtual bool IsOnDevice() const = 0;
+  // Whether page text is sent off the device. Translation is only offered by
+  // default for providers that keep it local.
+  virtual bool SendsTextOffDevice() const = 0;
+
+  enum class PairState {
+    kUnknown,
+    kReady,
+    // Needs something first, e.g. downloading models.
+    kNeedsSetup,
+    kUnsupported,
+  };
+
+  // Best guess from what the provider already knows, for deciding what to
+  // offer, e.g. while offline. PrepareTranslation() is what actually checks.
+  virtual PairState GetPairState(const std::string& source_lang,
+                                 const std::string& target_lang) const;
+
+  enum class PrepareResult {
+    kReady,
+    // The user didn't want the setup the pair needs.
+    kDeclined,
+    kFailed,
+    kUnsupported,
+  };
+  using PrepareCallback = base::OnceCallback<void(PrepareResult)>;
+
+  // What a language pair needs before the provider can translate it.
+  struct Setup {
+    enum class Kind {
+      // Models that the provider downloads once the user agrees.
+      kDownload,
+      // Languages that the user installs in the system settings.
+      kSystemSettings,
+    };
+
+    Kind kind = Kind::kDownload;
+    // Roughly how much is downloaded for kDownload.
+    base::ByteSize download_size;
+  };
+
+  // Reports how far setup is, e.g. how much of a download is done.
+  using SetupProgressCallback =
+      base::RepeatingCallback<void(base::ByteSize done, base::ByteSize total)>;
+  // Starts setup, which reports its progress and then whether it succeeded.
+  using StartSetupCallback =
+      base::OnceCallback<void(SetupProgressCallback,
+                              base::OnceCallback<void(bool)>)>;
+  // Asks the user to agree to |setup|. If they do, runs the StartSetupCallback
+  // and shows its progress, then runs the PrepareCallback with the outcome.
+  using ConfirmSetupCallback = base::OnceCallback<
+      void(const Setup& setup, StartSetupCallback, PrepareCallback)>;
+
+  // Called before every page translation, with |source_lang| "und" if the
+  // page language is unknown. Sets the pair up if needed, asking the user
+  // through |confirm_setup|. |prefs| are the profile's, and only valid during
+  // the call.
+  virtual void PrepareTranslation(const std::string& source_lang,
+                                  const std::string& target_lang,
+                                  const PrefService& prefs,
+                                  ConfirmSetupCallback confirm_setup,
+                                  PrepareCallback callback);
 
   virtual TranslationBatchLimits GetBatchLimits() const;
 
