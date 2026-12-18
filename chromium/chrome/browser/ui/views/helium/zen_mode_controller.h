@@ -131,6 +131,7 @@ class ZenModeController : public ui::EventObserver,
   std::optional<gfx::Point> last_cursor_;
   // Animation and event monitoring are shared with the sidebar toggle.
   bool enabled_ = false;
+  bool zen_mode_enabled_ = false;
   bool sidebar_auto_hide_ = false;
   bool reveal_paused_ = false;
 };

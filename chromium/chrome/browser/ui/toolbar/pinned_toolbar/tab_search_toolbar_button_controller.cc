@@ -6,15 +6,16 @@
 
 #include "base/check.h"
 #include "base/functional/bind.h"
-#include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "chrome/browser/ui/actions/chrome_action_id.h"
 #include "chrome/browser/ui/browser_actions.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
 #include "chrome/browser/ui/views/tab_search_bubble_host.h"
 #include "chrome/browser/ui/views/toolbar/pinned_toolbar_actions.h"
+#include "chrome/browser/ui/views/toolbar/toolbar_button.h"
 #include "ui/actions/actions.h"
 
 namespace {
@@ -35,28 +36,55 @@ TabSearchToolbarButtonController::TabSearchToolbarButtonController(
     BrowserWindowInterface* browser_window,
     BrowserView* browser_view)
     : browser_view_(browser_view),
+      model_(PinnedToolbarActionsModel::Get(browser_view->GetProfile())),
       scoped_unowned_user_data_(browser_window->GetUnownedUserDataHost(),
                                 *this) {
+  if (model_) {
+    pinned_actions_model_observation_.Observe(model_);
+  }
   browser_view_->UpdateTabSearchBubbleHost();
+  SyncButtonVisibility();
 }
 
 TabSearchToolbarButtonController::~TabSearchToolbarButtonController() = default;
 
 void TabSearchToolbarButtonController::PrepareToShowBubble() {
-  weak_ptr_factory_.InvalidateWeakPtrs();
-
-  PinnedToolbarActions* const pinned_actions = GetPinnedToolbarActions();
-  if (pinned_actions && !pinned_actions->IsActionPinned(kActionTabSearch)) {
-    pinned_actions->ShowActionEphemerallyInToolbar(kActionTabSearch, true);
+  hide_button_timer_.Stop();
+  if (!IsTabSearchPinned()) {
+    is_ephemerally_shown_ = true;
   }
+  SyncButtonVisibility();
+}
+
+void TabSearchToolbarButtonController::CancelPendingEphemeralButton() {
+  if (actions::ActionItem* const action_item = GetTabSearchActionItem();
+      action_item && action_item->GetIsShowingBubble()) {
+    return;
+  }
+  hide_button_timer_.Stop();
+  is_ephemerally_shown_ = false;
+  SyncButtonVisibility();
 }
 
 void TabSearchToolbarButtonController::UpdateBubbleHost(
     TabSearchBubbleHost* bubble_host) {
-  tab_search_bubble_host_observation_.Reset();
-  if (bubble_host) {
-    tab_search_bubble_host_observation_.Observe(bubble_host);
+  const bool is_same_host =
+      bubble_host
+          ? tab_search_bubble_host_observation_.IsObservingSource(bubble_host)
+          : !tab_search_bubble_host_observation_.IsObserving();
+  if (!is_same_host) {
+    tab_search_bubble_host_observation_.Reset();
+    if (bubble_host) {
+      tab_search_bubble_host_observation_.Observe(bubble_host);
+    }
+    hide_button_timer_.Stop();
+    is_ephemerally_shown_ = false;
+    if (actions::ActionItem* const action_item = GetTabSearchActionItem()) {
+      action_item->SetIsShowingBubble(bubble_host &&
+                                      bubble_host->IsBubbleShowing());
+    }
   }
+  SyncButtonVisibility();
 }
 
 void TabSearchToolbarButtonController::OnBubbleInitializing() {
@@ -68,32 +96,61 @@ void TabSearchToolbarButtonController::OnBubbleInitializing() {
 }
 
 void TabSearchToolbarButtonController::OnBubbleDestroying() {
-  actions::ActionItem* const action_item = GetTabSearchActionItem();
-  CHECK(action_item);
-  action_item->SetIsShowingBubble(false);
+  if (actions::ActionItem* const action_item = GetTabSearchActionItem()) {
+    action_item->SetIsShowingBubble(false);
+  }
+  browser_view_->zen_mode().UpdateRevealFromCursor();
 
-  PinnedToolbarActions* const pinned_actions = GetPinnedToolbarActions();
-  if (!pinned_actions || pinned_actions->IsActionPinned(kActionTabSearch)) {
+  if (IsTabSearchPinned()) {
+    hide_button_timer_.Stop();
+    is_ephemerally_shown_ = false;
+    SyncButtonVisibility();
     return;
   }
 
-  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-      FROM_HERE,
-      base::BindOnce(&TabSearchToolbarButtonController::
-                         MaybeHideActionEphemerallyInToolbar,
-                     weak_ptr_factory_.GetWeakPtr()),
-      kHideTabSearchButtonDelay);
+  if (!is_ephemerally_shown_) {
+    return;
+  }
+
+  hide_button_timer_.Start(
+      FROM_HERE, kHideTabSearchButtonDelay,
+      base::BindOnce(
+          &TabSearchToolbarButtonController::MaybeHideEphemeralButton,
+          base::Unretained(this)));
 }
 
 void TabSearchToolbarButtonController::OnHostDestroying() {
   UpdateBubbleHost(nullptr);
 }
 
+void TabSearchToolbarButtonController::OnActionsChanged() {
+  if (IsTabSearchPinned()) {
+    hide_button_timer_.Stop();
+    is_ephemerally_shown_ = false;
+    SyncButtonVisibility();
+    return;
+  }
+
+  actions::ActionItem* const action_item = GetTabSearchActionItem();
+  if (action_item && action_item->GetIsShowingBubble()) {
+    // Keep the temporary anchor alive until the currently open bubble closes.
+    hide_button_timer_.Stop();
+    is_ephemerally_shown_ = true;
+  }
+  SyncButtonVisibility();
+}
+
 actions::ActionItem*
 TabSearchToolbarButtonController::GetTabSearchActionItem() {
+  if (!browser_view_->browser()) {
+    return nullptr;
+  }
+  auto* const browser_actions = BrowserActions::From(browser_view_->browser());
+  if (!browser_actions) {
+    return nullptr;
+  }
   return actions::ActionManager::Get().FindAction(
-      kActionTabSearch,
-      BrowserActions::From(browser_view_->browser())->root_action_item());
+      kActionTabSearch, browser_actions->root_action_item());
 }
 
 PinnedToolbarActions*
@@ -103,13 +160,46 @@ TabSearchToolbarButtonController::GetPinnedToolbarActions() {
   return provider ? provider->GetPinnedToolbarActions() : nullptr;
 }
 
-void TabSearchToolbarButtonController::MaybeHideActionEphemerallyInToolbar() {
+bool TabSearchToolbarButtonController::IsTabSearchPinned() const {
+  return model_ && model_->Contains(kActionTabSearch);
+}
+
+void TabSearchToolbarButtonController::SyncButtonVisibility() {
+  const bool pinned = IsTabSearchPinned();
+  const bool in_sidebar = browser_view_->IsToolbarInSidebar();
+  browser_view_->SetSidebarTabSearchButtonVisible(
+      pinned || (in_sidebar && is_ephemerally_shown_));
+
+  if (!in_sidebar) {
+    if (PinnedToolbarActions* const pinned_actions =
+            GetPinnedToolbarActions()) {
+      pinned_actions->ShowActionEphemerallyInToolbar(
+          kActionTabSearch, !pinned && is_ephemerally_shown_);
+    }
+  }
+}
+
+void TabSearchToolbarButtonController::MaybeHideEphemeralButton() {
   actions::ActionItem* const action_item = GetTabSearchActionItem();
-  PinnedToolbarActions* const pinned_actions = GetPinnedToolbarActions();
-  if (!action_item || !pinned_actions || action_item->GetIsShowingBubble() ||
-      pinned_actions->IsActionPinned(kActionTabSearch)) {
+  if (IsTabSearchPinned() ||
+      (action_item && action_item->GetIsShowingBubble())) {
     return;
   }
 
-  pinned_actions->ShowActionEphemerallyInToolbar(kActionTabSearch, false);
+  if (browser_view_->IsToolbarInSidebar()) {
+    if (ToolbarButton* const button =
+            browser_view_->GetSidebarTabSearchButton();
+        button && button->IsMenuShowing()) {
+      // Defer hiding while the user interacts with the button's context menu.
+      hide_button_timer_.Start(
+          FROM_HERE, kHideTabSearchButtonDelay,
+          base::BindOnce(
+              &TabSearchToolbarButtonController::MaybeHideEphemeralButton,
+              base::Unretained(this)));
+      return;
+    }
+  }
+
+  is_ephemerally_shown_ = false;
+  SyncButtonVisibility();
 }

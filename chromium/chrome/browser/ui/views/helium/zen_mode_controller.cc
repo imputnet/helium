@@ -21,7 +21,9 @@
 #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
 #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
 #include "chrome/browser/ui/views/side_panel/side_panel.h"
+#include "chrome/browser/ui/views/tab_search_bubble_host.h"
 #include "chrome/browser/ui/views/toolbar/app_menu_control.h"
+#include "chrome/browser/ui/views/toolbar/toolbar_button.h"
 #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
 #include "chrome/common/pref_names.h"
 #include "components/prefs/pref_service.h"
@@ -180,6 +182,9 @@ void ZenModeController::OnToolbarHostChanged() {
 }
 
 void ZenModeController::HideSidebarImmediately() {
+  if (auto* host = view_->GetTabSearchBubbleHost()) {
+    host->CloseTabSearchBubbleNow();
+  }
   // An explicit click wins over the hover region and the button's focus.
   // Return focus to the page before hiding the address field.
   if (auto* manager = view_->GetFocusManager()) {
@@ -343,15 +348,27 @@ void ZenModeController::RestoreUncollapsedTabStripOwnership() {
 
 void ZenModeController::UpdateState() {
   const bool mode_enabled = UsesRevealAnimations();
+  const bool zen_enabled = IsEnabled();
+  const bool zen_mode_changed = zen_mode_enabled_ != zen_enabled;
+  zen_mode_enabled_ = zen_enabled;
   UpdateEventMonitor(mode_enabled);
 
   if (enabled_ == mode_enabled) {
+    if (zen_mode_changed) {
+      if (auto* host = view_->GetTabSearchBubbleHost()) {
+        host->CloseTabSearchBubbleNow();
+      }
+    }
     if (enabled_) {
       UpdateRevealFromCursor();
     }
 
     UpdateCollapseButtonVisibility();
     return;
+  }
+
+  if (auto* host = view_->GetTabSearchBubbleHost()) {
+    host->CloseTabSearchBubbleNow();
   }
 
   enabled_ = mode_enabled;
@@ -790,6 +807,12 @@ bool ZenModeController::HasOpenBubbleFromTopContainer() const {
     return false;
   }
 
+  if (auto* host = view_->GetTabSearchBubbleHost();
+      host && host->IsBubbleShowing() && host->button() &&
+      view_->top_container()->Contains(host->button())) {
+    return true;
+  }
+
   for (views::Widget* widget :
        views::Widget::GetAllOwnedWidgets(view_->GetWidget()->GetNativeView())) {
     if (IsOpenBubbleAnchoredInViewSubtree(widget, view_->top_container())) {
@@ -803,6 +826,12 @@ bool ZenModeController::HasOpenBubbleFromTopContainer() const {
 bool ZenModeController::HasOpenBubbleFromSideChrome() const {
   if (!view_->vertical_tab_strip_region_view_ || !view_->GetWidget()) {
     return false;
+  }
+
+  if (auto* host = view_->GetTabSearchBubbleHost();
+      host && host->IsBubbleShowing() && host->button() &&
+      view_->vertical_tab_strip_region_view_->Contains(host->button())) {
+    return true;
   }
 
   for (views::Widget* widget :
@@ -838,6 +867,10 @@ bool ZenModeController::ShouldKeepSideChromeRevealed() const {
   }
   if (const auto* app_menu_control = app_menu_control_observation_.GetSource();
       app_menu_control && app_menu_control->IsMenuShowing()) {
+    return true;
+  }
+  if (const auto* tab_search_button = view_->GetSidebarTabSearchButton();
+      tab_search_button && tab_search_button->IsMenuShowing()) {
     return true;
   }
   if (auto* const focus_manager = view_->GetFocusManager()) {
