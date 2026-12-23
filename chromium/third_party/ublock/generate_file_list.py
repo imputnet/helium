@@ -30,7 +30,6 @@ root_gen_dir = Path(argv[4])
 files = []
 compressed_assets = ET.Element('grit-part')
 
-# Walk in a fixed order: grit assigns resource IDs in the order listed.
 for root, dirnames, filenames in os.walk(ublock_src):
   dirnames.sort()
   for filename in sorted(filenames):
