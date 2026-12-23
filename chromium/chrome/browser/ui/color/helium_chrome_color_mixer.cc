@@ -206,12 +206,21 @@ void AddHeliumCustomThemeColorMixer(ui::ColorProvider* provider,
       !theme->GetColor(ThemeProperties::COLOR_TOOLBAR, &tab_color)) {
     return;
   }
+  SkColor omnibox_color = tab_color;
+  SkColor explicit_omnibox_color;
+  if (theme->GetColor(ThemeProperties::COLOR_OMNIBOX_BACKGROUND,
+                      &explicit_omnibox_color)) {
+    omnibox_color = explicit_omnibox_color;
+  }
 
   ui::ColorMixer& mixer = provider->AddMixer();
   mixer[kColorToolbar] = {frame_color};
   mixer[kColorTabBackgroundActiveFrameActive] = {tab_color};
   mixer[kColorTabBackgroundActiveFrameInactive] = {
       kColorTabBackgroundActiveFrameActive};
+  mixer[kColorLocationBarBackground] = {omnibox_color};
+  mixer[kColorToolbarBackgroundSubtleEmphasis] = {
+      kColorLocationBarBackground};
 
   // The theme's foregrounds were tuned for its own toolbar and active tab
   // colors. Keep their hue, but make them readable on the new backgrounds.
