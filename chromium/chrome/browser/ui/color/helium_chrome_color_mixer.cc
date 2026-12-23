@@ -221,6 +221,11 @@ void AddHeliumCustomThemeColorMixer(ui::ColorProvider* provider,
   mixer[kColorLocationBarBackground] = {omnibox_color};
   mixer[kColorToolbarBackgroundSubtleEmphasis] = {
       kColorLocationBarBackground};
+  mixer[kColorLocationBarBackgroundHovered] =
+      ui::BlendTowardMaxContrast(kColorLocationBarBackground, 0x0A);
+  mixer[kColorOmniboxResultsBackground] = {kColorLocationBarBackground};
+  mixer[kColorOmniboxText] = ui::BlendForMinContrast(
+      ui::FromTransformInput(), kColorLocationBarBackground);
 
   // The theme's foregrounds were tuned for its own toolbar and active tab
   // colors. Keep their hue, but make them readable on the new backgrounds.
