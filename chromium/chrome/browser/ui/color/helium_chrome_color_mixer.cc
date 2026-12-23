@@ -212,4 +212,18 @@ void AddHeliumCustomThemeColorMixer(ui::ColorProvider* provider,
   mixer[kColorTabBackgroundActiveFrameActive] = {tab_color};
   mixer[kColorTabBackgroundActiveFrameInactive] = {
       kColorTabBackgroundActiveFrameActive};
+
+  // The theme's foregrounds were tuned for its own toolbar and active tab
+  // colors. Keep their hue, but make them readable on the new backgrounds.
+  for (const ui::ColorId id :
+       {kColorToolbarText, kColorToolbarButtonIcon,
+        kColorToolbarButtonIconHovered, kColorToolbarButtonIconPressed,
+        kColorBookmarkBarForeground}) {
+    mixer[id] = ui::BlendForMinContrast(ui::FromTransformInput(),
+                                        kColorToolbar);
+  }
+  mixer[kColorTabForegroundActiveFrameActive] = ui::BlendForMinContrast(
+      ui::FromTransformInput(), kColorTabBackgroundActiveFrameActive);
+  mixer[kColorTabForegroundActiveFrameInactive] = ui::BlendForMinContrast(
+      ui::FromTransformInput(), kColorTabBackgroundActiveFrameInactive);
 }
