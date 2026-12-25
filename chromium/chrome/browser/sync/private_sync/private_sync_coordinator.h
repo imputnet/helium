@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "base/files/file_path.h"
 #include "base/memory/raw_ref.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/memory/weak_ptr.h"
@@ -53,7 +54,9 @@ class PrivateSyncCoordinator : public KeyedService,
   static PrivateSyncCoordinator* Get(Profile* profile);
   static ProfileKeyedServiceFactory* GetFactory();
 
+  // The engine keeps part of its state, encrypted, in `state_directory`.
   PrivateSyncCoordinator(PrefService& prefs,
+                         base::FilePath state_directory,
                          PrivateSyncProviderHost& providers,
                          os_crypt_async::OSCryptAsync& os_crypt);
   PrivateSyncCoordinator(const PrivateSyncCoordinator&) = delete;
@@ -151,6 +154,7 @@ class PrivateSyncCoordinator : public KeyedService,
   void NotifyStatusChanged();
 
   const raw_ref<PrefService> prefs_;
+  const base::FilePath state_directory_;
   const raw_ref<PrivateSyncProviderHost> providers_;
   const raw_ref<os_crypt_async::OSCryptAsync> os_crypt_;
 
