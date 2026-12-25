@@ -563,8 +563,7 @@ bool CanvasNoisingHelper::MaybeNoiseSnapshot(
   // fail because of memory allocation.
   auto pixmap_to_noise = bm.pixmap();
   PaintImage paint_image = snapshot->PaintImageForCurrentFrame();
-  if (!paint_image.readPixels(bm.info(), pixmap_to_noise.writable_addr(),
-                              bm.rowBytes(), 0, 0)) {
+  if (!paint_image.readPixels(pixmap_to_noise, 0, 0)) {
     return false;
   }
 
@@ -632,8 +631,7 @@ bool CanvasNoisingHelper::MaybeNoiseImageData(
   } else if (bm.tryAllocPixels(image_data_pixmap.info().makeWH(
                  source_rect.width(), source_rect.height())) &&
              snapshot.PaintImageForCurrentFrame().readPixels(
-                 bm.info(), bm.getPixels(), bm.rowBytes(), source_rect.x(),
-                 source_rect.y())) {
+                 bm.pixmap(), source_rect.x(), source_rect.y())) {
     source.pixels =
         QuantizePixels(color_type, gfx::SkPixmapToSpan(bm.pixmap()));
     // GPU readbacks can fail without reporting it, so only take the pixels

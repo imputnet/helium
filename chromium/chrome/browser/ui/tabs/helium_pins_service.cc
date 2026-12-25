@@ -421,7 +421,8 @@ void HeliumPinsService::OnTabStripModelChanged(
   }
 }
 
-void HeliumPinsService::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
+void HeliumPinsService::OnTabWillBeRemoved(tabs::TabHandle tab_handle) {
+  tabs::TabInterface* const tab = tab_handle.Get();
   BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
   if (applying_changes_ || !IsSyncedBrowser(browser)) {
     return;
@@ -445,8 +446,8 @@ void HeliumPinsService::OnTabWillBeRemoved(tabs::TabInterface* tab, int index) {
       !HeliumPinsTabController::From(tab)->pin_id().empty();
 }
 
-void HeliumPinsService::OnTabPinnedStateChanged(tabs::TabInterface* tab,
-                                                int index) {
+void HeliumPinsService::OnTabPinnedStateChanged(tabs::TabHandle tab_handle) {
+  tabs::TabInterface* const tab = tab_handle.Get();
   BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
   if (applying_changes_ || !IsSyncedBrowser(browser)) {
     return;
@@ -455,7 +456,7 @@ void HeliumPinsService::OnTabPinnedStateChanged(tabs::TabInterface* tab,
   // Drags pin and unpin tabs as they move them around, so the pin list only
   // changes once the drag is done.
   if (!CanChangePins(browser)) {
-    drag_tracker_.AddPinChange(tab->GetHandle());
+    drag_tracker_.AddPinChange(tab_handle);
     ScheduleReconcile(browser, kReconcileRetryDelay);
     return;
   }

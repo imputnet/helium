@@ -8,14 +8,13 @@ import 'chrome://resources/cr_elements/cr_icon/cr_icon.js';
 import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
 import 'chrome://resources/cr_elements/cr_input/cr_input.js';
 import 'chrome://resources/cr_elements/icons.html.js';
-import '/shared/settings/md_select.css.js';
 import '../controls/settings_toggle_button.js';
 import '../icons.html.js';
 import '../settings_page/settings_section.js';
 import '../settings_shared.css.js';
+import '../site_settings/md_select.css.js';
 import './containers_icons.html.js';
 
-import {PrefServiceObserverMixin} from '/shared/settings/prefs2/pref_service_observer_mixin.js';
 import {getTabGroupColorVar} from '/tab_group_shared/tab_group_color_helper.js';
 import {Color} from '/tab_group_shared/tab_group_types.mojom-webui.js';
 import type {CrDialogElement} from 'chrome://resources/cr_elements/cr_dialog/cr_dialog.js';
@@ -24,6 +23,7 @@ import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bu
 import type {Container, NewTabTarget} from '../containers.mojom-webui.js';
 import {ContainersSettingsHandler, ContainersSettingsUIReceiver, Icon} from '../containers.mojom-webui.js';
 import {loadTimeData} from '../i18n_setup.js';
+import {PrefServiceObserverMixin} from '../pref_service_observer_mixin.js';
 
 import {getTemplate} from './containers_page.html.js';
 
@@ -84,8 +84,7 @@ const CONTAINER_PREFIX = 'container:';
 // Like tab groups, containers are shown in colors that follow the theme.
 function toCssColor(color: number): string {
   return getTabGroupColorVar(
-      COLORS.get(color & 0xffffff)?.color ?? Color.kGrey,
-      loadTimeData.getBoolean('useTabGroupColorRefresh'));
+      COLORS.get(color & 0xffffff)?.color ?? Color.kGrey);
 }
 
 const ENABLED_PREF = 'helium.containers.enabled';

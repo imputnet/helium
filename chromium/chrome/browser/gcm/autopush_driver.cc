@@ -160,6 +160,10 @@ void AutopushDriver::ValidateRegistration(
   std::move(callback).Run(false);
 }
 
+void AutopushDriver::WaitForInitialConnectionReady(base::OnceClosure callback) {
+  std::move(callback).Run();
+}
+
 GCMClient* AutopushDriver::GetGCMClientForTesting() const {
   return nullptr;
 }

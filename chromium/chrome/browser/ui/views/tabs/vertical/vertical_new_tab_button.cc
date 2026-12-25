@@ -24,7 +24,8 @@ VerticalNewTabButton::VerticalNewTabButton(BrowserWindowInterface* browser)
           GetLayoutConstant(LayoutConstant::kVerticalTabStripNewTabButtonSize),
           kIconSize) {
   SetCornerRadius(GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius));
-  SetForegroundColorId(kColorToolbarButtonIconDisabled);
+  SetForegroundFrameActiveColorId(kColorToolbarButtonIconDisabled);
+  SetForegroundFrameInactiveColorId(kColorToolbarButtonIconDisabled);
   SetHorizontalAlignment(gfx::HorizontalAlignment::ALIGN_LEFT);
   // Align the icon with the tab favicons.
   const int horizontal_padding =

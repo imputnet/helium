@@ -68,7 +68,7 @@ PinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
   int y = insets.top();
 
   if (children.empty()) {
-    layouts.host_size = gfx::Size();
+    layouts.host_size = gfx::Size(size_bounds.width().value_or(0), 0);
     return layouts;
   }
 

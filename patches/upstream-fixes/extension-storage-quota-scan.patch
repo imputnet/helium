@@ -34,29 +34,107 @@ Commit-Queue: jj <jj@chromium.org>
 Cr-Commit-Position: refs/heads/main@{#1763285}
 ---
 
-Adapted for 159, where the quota code is still in extensions/.
-
---- a/extensions/browser/api/storage/settings_storage_quota_enforcer.cc
-+++ b/extensions/browser/api/storage/settings_storage_quota_enforcer.cc
-@@ -114,6 +114,10 @@ ValueStore::ReadResult SettingsStorageQu
+--- a/components/value_store/quota_enforcer.cc
++++ b/components/value_store/quota_enforcer.cc
+@@ -27,12 +27,6 @@ QuotaEnforcer::ScopedQuotaTransaction::S
+     QuotaEnforcer* enforcer)
+     : enforcer_(enforcer) {
+   CHECK(enforcer_);
+-  if (!enforcer_->NeedsQuotaCalculation()) {
+-    return;
+-  }
+-  enforcer_->LazyCalculateUsage();
+-  staged_used_total_ = enforcer_->used_total_;
+-  staged_used_per_setting_ = enforcer_->used_per_setting_;
+ }
  
- ValueStore::WriteResult SettingsStorageQuotaEnforcer::Set(
-     WriteOptions options, const std::string& key, const base::Value& value) {
-+  if ((options & IGNORE_QUOTA) && !usage_calculated_) {
-+    return HandleResult(delegate_->Set(options, key, value));
+ QuotaEnforcer::ScopedQuotaTransaction::~ScopedQuotaTransaction() = default;
+@@ -43,7 +37,7 @@ ValueStore::Status QuotaEnforcer::Scoped
+     const base::Value& value,
+     std::optional<std::string>* value_as_json) {
+   CHECK(!committed_);
+-  if (!enforcer_->NeedsQuotaCalculation()) {
++  if (!PrepareStaging(options)) {
+     return Status();
+   }
+   if (Status status = StageKey(options, key, value, value_as_json);
+@@ -58,7 +52,7 @@ ValueStore::Status QuotaEnforcer::Scoped
+     const base::DictValue& settings,
+     std::vector<std::string>* serialized_values) {
+   CHECK(!committed_);
+-  if (!enforcer_->NeedsQuotaCalculation()) {
++  if (!PrepareStaging(options)) {
+     return Status();
+   }
+   const bool retain_json =
+@@ -84,20 +78,36 @@ ValueStore::Status QuotaEnforcer::Scoped
+ void QuotaEnforcer::ScopedQuotaTransaction::Commit() {
+   CHECK(!committed_);
+   committed_ = true;
+-  if (enforcer_->usage_calculated_) {
++  if (staged_ && enforcer_->usage_calculated_) {
+     enforcer_->used_total_ = staged_used_total_;
+     enforcer_->used_per_setting_ = std::move(staged_used_per_setting_);
+   }
+ }
+ 
++bool QuotaEnforcer::ScopedQuotaTransaction::PrepareStaging(
++    WriteOptions options) {
++  if (!enforcer_->NeedsQuotaCalculation()) {
++    return false;
 +  }
++  // Writes that ignore quota don't need the usage, so they only keep it up to
++  // date once it has been calculated.
++  if ((options & IGNORE_QUOTA) && !enforcer_->usage_calculated_) {
++    return false;
++  }
++  if (!staged_) {
++    enforcer_->LazyCalculateUsage();
++    staged_used_total_ = enforcer_->used_total_;
++    staged_used_per_setting_ = enforcer_->used_per_setting_;
++    staged_ = true;
++  }
++  return true;
++}
 +
-   LazyCalculateUsage();
-   size_t new_used_total = used_total_;
-   std::map<std::string, size_t> new_used_per_setting = used_per_setting_;
-@@ -142,6 +146,10 @@ ValueStore::WriteResult SettingsStorageQ
- ValueStore::WriteResult SettingsStorageQuotaEnforcer::Set(
+ ValueStore::Status QuotaEnforcer::ScopedQuotaTransaction::StageKey(
      WriteOptions options,
-     const base::DictValue& values) {
-+  if ((options & IGNORE_QUOTA) && !usage_calculated_) {
-+    return HandleResult(delegate_->Set(options, values));
-+  }
+     const std::string& key,
+     const base::Value& value,
+     std::optional<std::string>* value_as_json) {
+-  if (!enforcer_->NeedsQuotaCalculation()) {
+-    return Status();
+-  }
+   const bool retain_json =
+       value_as_json &&
+       base::FeatureList::IsEnabled(kOptimizeValueStoreQuotaEnforcement);
+--- a/components/value_store/quota_enforcer.h
++++ b/components/value_store/quota_enforcer.h
+@@ -62,6 +62,7 @@ class QuotaEnforcer : public ValueStore
+     // the serialized JSON when quota calculation is needed, the output
+     // parameter is non-null, and `kOptimizeValueStoreQuotaEnforcement` is
+     // enabled, so the backing store can reuse it without re-serializing.
++    // `IGNORE_QUOTA` writes only update the usage if it is already calculated.
+     Status Stage(WriteOptions options,
+                  const std::string& key,
+                  const base::Value& value,
+@@ -73,6 +74,11 @@ class QuotaEnforcer : public ValueStore
+     void Commit();
+ 
+    private:
++    // Called by Stage() before staging any key. Returns false if a write with
++    // `options` doesn't need to stage quota. Otherwise calculates the usage if
++    // needed and copies it to stage the write on top of.
++    bool PrepareStaging(WriteOptions options);
 +
-   LazyCalculateUsage();
-   size_t new_used_total = used_total_;
-   std::map<std::string, size_t> new_used_per_setting = used_per_setting_;
+     Status StageKey(WriteOptions options,
+                     const std::string& key,
+                     const base::Value& value,
+@@ -82,6 +88,7 @@ class QuotaEnforcer : public ValueStore
+     QuotaEnforcer* const enforcer_;
+     size_t staged_used_total_ = 0;
+     std::map<std::string, size_t> staged_used_per_setting_;
++    bool staged_ = false;
+     bool committed_ = false;
+   };
+ 
