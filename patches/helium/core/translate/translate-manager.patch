@@ -29,46 +29,56 @@
  
  namespace translate {
  namespace {
-@@ -78,6 +83,16 @@ TranslateManager::TranslateInitCallbackL
+@@ -78,6 +83,24 @@ TranslateManager::TranslateInitCallbackL
  TranslateManager::LanguageDetectedCallbackList* g_detection_callback_list_ =
      nullptr;
  
 +// Whether translating from |source_lang| to |target_lang| needs the network,
 +// as far as the provider knows.
-+bool TranslationNeedsNetwork(const std::string& source_lang,
++bool TranslationNeedsNetwork(const PrefService& prefs,
++                             const std::string& source_lang,
 +                             const std::string& target_lang) {
-+  const TranslationProvider* provider = GetTranslationProvider();
++  const TranslationProvider* provider = GetTranslationProvider(prefs);
 +  return !provider || provider->SendsTextOffDevice() ||
 +         provider->GetPairState(source_lang, target_lang) ==
 +             TranslationProvider::PairState::kNeedsSetup;
 +}
 +
++// Whether |provider_id| is still the provider that the user picked, and can
++// translate.
++bool IsPickedProvider(const PrefService& prefs, std::string_view provider_id) {
++  const TranslationProvider* provider = GetTranslationProvider(prefs);
++  return provider && provider->GetId() == provider_id;
++}
++
  std::string GetForcedTranslateLanguage() {
    return base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
        switches::kForcedTranslateLanguage);
-@@ -202,7 +217,11 @@ bool TranslateManager::CanManuallyTransl
+@@ -202,7 +225,12 @@ bool TranslateManager::CanManuallyTransl
                                                      bool is_partial_translate) {
    bool can_translate = true;
  
 -  if (net::NetworkChangeNotifier::IsOffline()) {
 +  const std::string display_target_lang = GetTargetLanguageForDisplay(
 +      translate_client_->GetTranslatePrefs().get(), language_model_);
-+  if (TranslationNeedsNetwork(language_state_.source_language(),
++  if (TranslationNeedsNetwork(*translate_client_->GetPrefs(),
++                              language_state_.source_language(),
 +                              display_target_lang) &&
 +      net::NetworkChangeNotifier::IsOffline()) {
      if (!menu_logging) {
        return false;
      }
-@@ -212,7 +231,7 @@ bool TranslateManager::CanManuallyTransl
+@@ -212,7 +240,8 @@ bool TranslateManager::CanManuallyTransl
      can_translate = false;
    }
  
 -  if (!ignore_missing_key_for_testing_ &&
-+  if (!GetTranslationProvider() && !ignore_missing_key_for_testing_ &&
++  if (!GetTranslationProvider(*translate_client_->GetPrefs()) &&
++      !ignore_missing_key_for_testing_ &&
        !::google_apis::HasAPIKeyConfigured()) {
      if (!menu_logging) {
        return false;
-@@ -440,8 +459,11 @@ void TranslateManager::TranslatePage(std
+@@ -440,8 +469,11 @@ void TranslateManager::TranslatePage(std
    // it there. This way, it's obvious to the user that Chrome is remembering
    // their choice, they can remove it from the list, and they'll send that
    // language in the Accept-Language header, giving servers a chance to serve
@@ -76,22 +86,23 @@
 -  AddTargetLanguageToAcceptLanguages(target_lang);
 +  // them pages in that language. A provider might still need the user to set
 +  // the pair up, so it's added once it's ready.
-+  if (!GetTranslationProvider()) {
++  if (!GetTranslationProvider(*translate_client_->GetPrefs())) {
 +    AddTargetLanguageToAcceptLanguages(target_lang);
 +  }
  
    // Translation can be kicked by context menu against unsupported languages.
    // Unsupported language strings should be replaced with
-@@ -475,6 +497,32 @@ void TranslateManager::TranslatePage(std
+@@ -475,6 +507,33 @@ void TranslateManager::TranslatePage(std
  
    GetActiveTranslateMetricsLogger()->LogTranslationStarted(translation_type);
  
-+  if (TranslationProvider* provider = GetTranslationProvider()) {
++  if (TranslationProvider* provider =
++          GetTranslationProvider(*translate_client_->GetPrefs())) {
 +    // The language picker asks to translate twice for one click, and the user
 +    // can ask again while setup runs, so a pair being prepared for the page
-+    // isn't prepared again.
-+    auto preparing =
-+        std::make_tuple(page_seq_no_, source_lang, std::string(target_lang));
++    // isn't prepared again, unless the user picked another provider since.
++    auto preparing = std::make_tuple(page_seq_no_, provider->GetId(),
++                                     source_lang, std::string(target_lang));
 +    if (preparing_ == preparing) {
 +      return;
 +    }
@@ -101,21 +112,21 @@
 +    provider->PrepareTranslation(
 +        source_lang, std::string(target_lang), *translate_client_->GetPrefs(),
 +        base::BindOnce(&TranslateManager::ConfirmTranslationSetup, GetWeakPtr(),
-+                       page_seq_no_, preparation_id, source_lang,
-+                       std::string(target_lang)),
++                       page_seq_no_, preparation_id, provider->GetId(),
++                       source_lang, std::string(target_lang)),
 +        // Posted like the untranslatable PDF error above, as the provider can
 +        // reply before the translate bubble has switched its view.
-+        base::BindPostTaskToCurrentDefault(
-+            base::BindOnce(&TranslateManager::OnTranslationPrepared,
-+                           GetWeakPtr(), page_seq_no_, preparation_id,
-+                           source_lang, std::string(target_lang))));
++        base::BindPostTaskToCurrentDefault(base::BindOnce(
++            &TranslateManager::OnTranslationPrepared, GetWeakPtr(),
++            page_seq_no_, preparation_id, provider->GetId(), source_lang,
++            std::string(target_lang))));
 +    return;
 +  }
 +
    TranslateScript* script = TranslateDownloadManager::GetInstance()->script();
    DCHECK(script != nullptr);
  
-@@ -507,6 +555,10 @@ void TranslateManager::ShowUntranslatabl
+@@ -507,6 +566,10 @@ void TranslateManager::ShowUntranslatabl
  }
  
  void TranslateManager::RevertTranslation() {
@@ -126,7 +137,7 @@
    // Do nothing if the page is not translated.
    if (!GetLanguageState()->IsPageTranslated()) {
      return;
-@@ -523,6 +575,97 @@ void TranslateManager::RevertTranslation
+@@ -523,6 +586,112 @@ void TranslateManager::RevertTranslation
    translate_client_->RevertPdfTranslation();
  }
  
@@ -138,13 +149,16 @@
 +void TranslateManager::ConfirmTranslationSetup(
 +    int page_seq_no,
 +    int preparation_id,
++    std::string provider_id,
 +    std::string source_lang,
 +    std::string target_lang,
 +    const TranslationProvider::Setup& setup,
 +    TranslationProvider::StartSetupCallback start_setup,
 +    TranslationProvider::PrepareCallback callback) {
-+  // A provider can ask after the user moved on from the translation.
-+  if (page_seq_no != page_seq_no_ || preparation_id != preparation_id_) {
++  // A provider can ask after the user moved on from the translation, or
++  // picked another provider.
++  if (page_seq_no != page_seq_no_ || preparation_id != preparation_id_ ||
++      !IsPickedProvider(*translate_client_->GetPrefs(), provider_id)) {
 +    std::move(callback).Run(TranslationProvider::PrepareResult::kDeclined);
 +    return;
 +  }
@@ -152,18 +166,22 @@
 +  translate_client_->ConfirmTranslationSetup(
 +      source_lang, target_lang, setup,
 +      base::BindOnce(&TranslateManager::StartTranslationSetup, GetWeakPtr(),
-+                     page_seq_no, preparation_id, std::move(start_setup)),
++                     page_seq_no, preparation_id, std::move(provider_id),
++                     std::move(start_setup)),
 +      std::move(callback));
 +}
 +
 +void TranslateManager::StartTranslationSetup(
 +    int page_seq_no,
 +    int preparation_id,
++    std::string provider_id,
 +    TranslationProvider::StartSetupCallback start_setup,
 +    TranslationProvider::SetupProgressCallback progress_callback,
 +    base::OnceCallback<void(bool)> callback) {
-+  // The prompt can stay open after the user moved on from the translation.
-+  if (page_seq_no != page_seq_no_ || preparation_id != preparation_id_) {
++  // The prompt can stay open after the user moved on from the translation, or
++  // picked another provider.
++  if (page_seq_no != page_seq_no_ || preparation_id != preparation_id_ ||
++      !IsPickedProvider(*translate_client_->GetPrefs(), provider_id)) {
 +    std::move(callback).Run(false);
 +    return;
 +  }
@@ -174,6 +192,7 @@
 +void TranslateManager::OnTranslationPrepared(
 +    int page_seq_no,
 +    int preparation_id,
++    std::string provider_id,
 +    std::string source_lang,
 +    std::string target_lang,
 +    TranslationProvider::PrepareResult result) {
@@ -199,8 +218,15 @@
 +    return;
 +  }
 +
-+  const TranslationProvider* provider = GetTranslationProvider();
-+  if (result != TranslationProvider::PrepareResult::kReady || !provider) {
++  // Only the provider that prepared the pair gets the page, in case the user
++  // picked another one or it became unavailable in the meantime.
++  const TranslationProvider* provider =
++      GetTranslationProvider(*translate_client_->GetPrefs());
++  if (!provider || provider->GetId() != provider_id) {
++    result = TranslationProvider::PrepareResult::kFailed;
++  }
++
++  if (result != TranslationProvider::PrepareResult::kReady) {
 +    const TranslateErrors error =
 +        result == TranslationProvider::PrepareResult::kUnsupported
 +            ? TranslateErrors::UNSUPPORTED_LANGUAGE
@@ -224,21 +250,22 @@
  void TranslateManager::DoTranslatePage(std::string_view translate_script,
                                         std::string_view source_lang,
                                         std::string_view target_lang) {
-@@ -807,7 +950,7 @@ void TranslateManager::SetIgnoreMissingK
+@@ -807,7 +976,7 @@ void TranslateManager::SetIgnoreMissingK
  // static
  bool TranslateManager::IsAvailable(const TranslatePrefs* prefs) {
    // These conditions mirror the conditions in InitiateTranslation.
 -  return (ignore_missing_key_for_testing_ ||
-+  return (GetTranslationProvider() || ignore_missing_key_for_testing_ ||
++  return (HasTranslationProvider() || ignore_missing_key_for_testing_ ||
            ::google_apis::HasAPIKeyConfigured()) &&
           prefs->IsOfferTranslateEnabled();
  }
-@@ -982,15 +1125,19 @@ void TranslateManager::FilterIsTranslate
+@@ -982,15 +1151,21 @@ void TranslateManager::FilterIsTranslate
  
    // Also, skip if the connection is currently offline - initiation doesn't make
    // sense there, either.
 -  if (net::NetworkChangeNotifier::IsOffline()) {
-+  if (TranslationNeedsNetwork(std::string(page_language_code),
++  if (TranslationNeedsNetwork(*translate_client_->GetPrefs(),
++                              std::string(page_language_code),
 +                              std::string(target_lang)) &&
 +      net::NetworkChangeNotifier::IsOffline()) {
      decision->PreventAllTriggering();
@@ -252,7 +279,8 @@
 +  const bool can_use_translate_element =
 +      command_line.HasSwitch(translate::switches::kTranslateScriptURL) &&
 +      (ignore_missing_key_for_testing_ || ::google_apis::HasAPIKeyConfigured());
-+  if (!GetTranslationProvider() && !can_use_translate_element) {
++  if (!GetTranslationProvider(*translate_client_->GetPrefs()) &&
++      !can_use_translate_element) {
      // Without an API key, translate won't work, so don't offer to translate in
      // the first place. Leave kOfferTranslateEnabled on, though, because that
      // settings syncs and we don't want to turn off translate everywhere else.
@@ -289,15 +317,17 @@
    // Global Callbacks
  
    // The three callbacks below (translate error, translate initialization, and
-@@ -255,6 +262,34 @@ class TranslateManager {
+@@ -255,6 +262,38 @@ class TranslateManager {
    bool CanManuallyTranslateInternal(bool menu_logging,
                                      bool is_partial_translate);
  
-+  // Asks the user to agree to the setup that the TranslationProvider needs for
-+  // preparation |preparation_id| of page |page_seq_no|, if it's still current.
++  // Asks the user to agree to the setup that the TranslationProvider
++  // |provider_id| needs for preparation |preparation_id| of page |page_seq_no|,
++  // if it's still current and the user didn't pick another provider.
 +  void ConfirmTranslationSetup(
 +      int page_seq_no,
 +      int preparation_id,
++      std::string provider_id,
 +      std::string source_lang,
 +      std::string target_lang,
 +      const TranslationProvider::Setup& setup,
@@ -308,15 +338,17 @@
 +  void StartTranslationSetup(
 +      int page_seq_no,
 +      int preparation_id,
++      std::string provider_id,
 +      TranslationProvider::StartSetupCallback start_setup,
 +      TranslationProvider::SetupProgressCallback progress_callback,
 +      base::OnceCallback<void(bool)> callback);
 +
-+  // Translates page |page_seq_no| once the TranslationProvider is ready for
-+  // it, or reports why it couldn't get ready. Only the latest preparation,
-+  // |preparation_id_|, does either.
++  // Translates page |page_seq_no| once the TranslationProvider |provider_id|
++  // is ready for it, or reports why it couldn't get ready. Only the latest
++  // preparation, |preparation_id_|, does either.
 +  void OnTranslationPrepared(int page_seq_no,
 +                             int preparation_id,
++                             std::string provider_id,
 +                             std::string source_lang,
 +                             std::string target_lang,
 +                             TranslationProvider::PrepareResult result);
@@ -324,14 +356,16 @@
    // Sends a translation request to the TranslateDriver.
    void DoTranslatePage(std::string_view translate_script,
                         std::string_view source_lang,
-@@ -373,6 +408,11 @@ class TranslateManager {
+@@ -373,6 +412,13 @@ class TranslateManager {
    // Sequence number of the current page.
    int page_seq_no_;
  
 +  // Counts the translations that a TranslationProvider prepared for.
 +  int preparation_id_ = 0;
-+  // The page and languages of the latest one, while it's being prepared.
-+  std::optional<std::tuple<int, std::string, std::string>> preparing_;
++  // The page, provider and languages of the latest one, while it's being
++  // prepared.
++  std::optional<std::tuple<int, std::string, std::string, std::string>>
++      preparing_;
 +
    raw_ptr<TranslateClient> translate_client_;        // Weak.
    raw_ptr<TranslateDriver> translate_driver_;        // Weak.
