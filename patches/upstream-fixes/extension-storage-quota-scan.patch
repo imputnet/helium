@@ -1,0 +1,62 @@
+From 611484ffeb7e31ac578389349275e903f0ad8fb9 Mon Sep 17 00:00:00 2001
+From: jj <jj@imput.net>
+Date: Fri, 4 Dec 2026 14:25:22 -0800
+Subject: [PATCH] [value_store] Don't calculate usage for writes that ignore
+ quota
+
+ScopedQuotaTransaction calculates the store's usage when it's created,
+which reads every stored item on the first write to a store. Writes
+with IGNORE_QUOTA don't need that number but still pay for it. All
+chrome.storage.local writes from extensions with unlimitedStorage
+ignore quota, so their first write reads all of their data just to
+count bytes. The read runs on the storage backend sequence, so the
+extension's other storage calls wait behind it.
+
+With ~30 MB in storage.local, the first write cost ~175 ms on the
+storage sequence and grew the browser process by ~26 MB, mostly
+LevelDB blocks kept in the block cache. An ad blocker that writes
+early in its startup had its next read wait for the whole scan, and
+was ready ~200 ms later. Measured on a 158-based build, which counts
+usage the same way as main with kOptimizeValueStoreQuotaEnforcement
+off. With the feature on, CalculateUsage() skips the JSON work but
+still reads every entry through LevelDB.
+
+Only calculate usage when a write enforces quota, and keep it up to
+date for writes that ignore quota once it's been calculated.
+GetBytesInUse() still calculates it on demand.
+
+Bug: 530875853
+Change-Id: I6b09dc9f4b4d8aac395113305b7bcb0eb9678dc0
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8880196
+Reviewed-by: Sean Maher <spvm@chromium.org>
+Reviewed-by: Eva Su <evasu@chromium.org>
+Commit-Queue: jj <jj@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#1763285}
+---
+
+Adapted for 159, where the quota code is still in extensions/.
+
+--- a/extensions/browser/api/storage/settings_storage_quota_enforcer.cc
++++ b/extensions/browser/api/storage/settings_storage_quota_enforcer.cc
+@@ -114,6 +114,10 @@ ValueStore::ReadResult SettingsStorageQu
+ 
+ ValueStore::WriteResult SettingsStorageQuotaEnforcer::Set(
+     WriteOptions options, const std::string& key, const base::Value& value) {
++  if ((options & IGNORE_QUOTA) && !usage_calculated_) {
++    return HandleResult(delegate_->Set(options, key, value));
++  }
++
+   LazyCalculateUsage();
+   size_t new_used_total = used_total_;
+   std::map<std::string, size_t> new_used_per_setting = used_per_setting_;
+@@ -142,6 +146,10 @@ ValueStore::WriteResult SettingsStorageQ
+ ValueStore::WriteResult SettingsStorageQuotaEnforcer::Set(
+     WriteOptions options,
+     const base::DictValue& values) {
++  if ((options & IGNORE_QUOTA) && !usage_calculated_) {
++    return HandleResult(delegate_->Set(options, values));
++  }
++
+   LazyCalculateUsage();
+   size_t new_used_total = used_total_;
+   std::map<std::string, size_t> new_used_per_setting = used_per_setting_;
