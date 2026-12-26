@@ -115,6 +115,12 @@ class TranslationProvider {
  public:
   virtual ~TranslationProvider() = default;
 
+  // Identifies the provider in prefs, so it has to stay the same.
+  virtual std::string GetId() const = 0;
+
+  // Shown in settings when there's more than one provider to choose from.
+  virtual std::u16string GetName() const = 0;
+
   // Whether the provider can translate right now.
   virtual bool IsAvailable() const = 0;
 
@@ -193,9 +199,16 @@ void RegisterTranslationProvider(std::unique_ptr<TranslationProvider> provider);
 // none is available right now. For UI that is built once, like browser actions.
 bool HasTranslationProvider();
 
-// Returns the first available provider, or nullptr if there is none or
-// kHeliumTranslate is disabled.
-TranslationProvider* GetTranslationProvider();
+// The registered providers, or none if kHeliumTranslate is disabled.
+std::vector<TranslationProvider*> GetTranslationProviders();
+
+// Returns the first available provider, which is used until the user picks
+// one, or nullptr if there is none.
+TranslationProvider* GetDefaultTranslationProvider();
+
+// Returns the provider picked in |prefs|, or the default one if it isn't
+// registered. Returns nullptr if that provider isn't available.
+TranslationProvider* GetTranslationProvider(const PrefService& prefs);
 
 }  // namespace translate
 
