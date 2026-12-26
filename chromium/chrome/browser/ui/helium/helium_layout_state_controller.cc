@@ -22,7 +22,7 @@ HeliumLayoutStateController::HeliumLayoutStateController(
   pref_change_registrar_.Init(pref_service_);
 
   pref_change_registrar_.AddMultiple(
-      {prefs::kHeliumLayout, prefs::kHeliumZenMode},
+      {prefs::kHeliumLayout, prefs::kHeliumZenMode, prefs::kHeliumTabsAtBottom},
       base::BindRepeating(&HeliumLayoutStateController::NotifyStateChanged,
                           base::Unretained(this)));
 }
@@ -49,6 +49,10 @@ bool HeliumLayoutStateController::IsVerticalLayout() const {
 
 bool HeliumLayoutStateController::IsDynamicLayout() const {
   return GetBrowserLayout() == HeliumLayoutType::kDynamic;
+}
+
+bool HeliumLayoutStateController::TabsAtBottom() const {
+  return pref_service_->GetBoolean(prefs::kHeliumTabsAtBottom);
 }
 
 bool HeliumLayoutStateController::IsZenModeEnabled() const {

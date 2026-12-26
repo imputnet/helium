@@ -574,7 +574,9 @@ void ZenModeController::UpdateCollapseButtonVisibility() {
 
 bool ZenModeController::IsPointInTopTrigger(const gfx::Point& point,
                                             int thickness) const {
-  return point.y() >= 0 && point.y() < thickness;
+  return (point.y() >= 0 && point.y() < thickness) ||
+         (view_->ShouldDrawBottomTabStrip() && point.y() < view_->height() &&
+          point.y() >= view_->height() - thickness);
 }
 
 bool ZenModeController::IsPointInSideTrigger(const gfx::Point& point,
@@ -678,6 +680,10 @@ void ZenModeController::AppMenuClosed() {
 
 bool ZenModeController::IsPointInTopChromeBounds(
     const gfx::Point& point) const {
+  if (view_->ShouldDrawBottomTabStrip() && view_->tab_strip_view()->GetVisible() &&
+      view_->tab_strip_view()->bounds().Contains(point)) {
+    return true;
+  }
   if (!view_->top_container() || !view_->top_container()->parent()) {
     return false;
   }
