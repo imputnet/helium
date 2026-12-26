@@ -33,6 +33,9 @@ inline constexpr char kHeliumExtProxyEnabled[] =
 inline constexpr char kHeliumBangsEnabled[] =
     "helium.services.bangs";
 
+inline constexpr char kHeliumBangSearchTermsDeleted[] =
+    "helium.bangs.search_terms_deleted";
+
 inline constexpr char kHeliumUpdateFetchingEnabled[] =
     "helium.services.browser_updates";
 

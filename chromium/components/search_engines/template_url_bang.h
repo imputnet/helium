@@ -6,6 +6,7 @@
 #define COMPONENTS_SEARCH_ENGINES_TEMPLATE_URL_BANG_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <string>
 
@@ -15,6 +16,9 @@ enum BangCategory {
   BANG_CATEGORY_OTHER = 0,
   BANG_CATEGORY_AI,
 };
+
+// Bangs get TemplateURL ids from here on, well above those of other engines.
+inline constexpr int64_t kFirstTemplateURLId = int64_t{1} << 32;
 
 struct Bang {
   size_t id;
