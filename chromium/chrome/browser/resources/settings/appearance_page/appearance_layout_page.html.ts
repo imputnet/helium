@@ -27,6 +27,11 @@ export function getHtml(this: SettingsAppearanceLayoutPageElement) {
       </controlled-radio-button>
     `)}
   </settings-radio-group>
+  <settings-toggle-button class="hr"
+      ?hidden="${this.showVerticalSettings_()}"
+      pref-key="helium.browser.tabs_at_bottom"
+      label="$i18n{tabsAtBottom}">
+  </settings-toggle-button>
   ${this.tabStripUnificationEnabled_ ? html`
     <settings-toggle-button class="hr" id="tabScrollAutoShowOnOverflow"
         ?hidden="${this.showVerticalSettings_()}"
