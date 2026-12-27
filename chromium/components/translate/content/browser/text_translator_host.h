@@ -51,8 +51,8 @@ class TextTranslatorHost final
  private:
   ~TextTranslatorHost() override;
 
-  // The provider chosen when the page connected. The page keeps using it, so
-  // its text can't move to another provider, e.g. off the device, unnoticed.
+  // The provider picked when the page connected, which it does again for each
+  // translation. Text goes to no other provider, e.g. off the device.
   const raw_ref<TranslationProvider> provider_;
 
   // Started with the first batch of the document.

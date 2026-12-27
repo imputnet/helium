@@ -10,6 +10,8 @@
 #include "base/check.h"
 #include "components/translate/core/browser/translation_provider.h"
 #include "components/translate/core/common/translate_errors.h"
+#include "components/user_prefs/user_prefs.h"
+#include "content/public/browser/browser_context.h"
 #include "content/public/browser/render_frame_host.h"
 #include "url/gurl.h"
 
@@ -43,7 +45,8 @@ void TextTranslatorHost::Create(
     content::RenderFrameHost* render_frame_host,
     mojo::PendingReceiver<mojom::TextTranslator> receiver) {
   CHECK(render_frame_host);
-  TranslationProvider* provider = GetTranslationProvider();
+  TranslationProvider* provider = GetTranslationProvider(
+      *user_prefs::UserPrefs::Get(render_frame_host->GetBrowserContext()));
   if (!render_frame_host->IsInPrimaryMainFrame() || !provider) {
     return;
   }
@@ -68,6 +71,16 @@ void TextTranslatorHost::TranslateText(
     const std::string& target_lang,
     std::vector<mojom::TextSegmentPtr> segments,
     TranslateTextCallback callback) {
+  // A translation that was under way when the user picked another provider,
+  // or when this one became unavailable, goes to neither of them. Checked
+  // first, as the page was given this provider's limits.
+  if (GetTranslationProvider(*user_prefs::UserPrefs::Get(
+          render_frame_host().GetBrowserContext())) != &*provider_) {
+    std::move(callback).Run(std::nullopt, std::string(),
+                            TranslateErrors::INITIALIZATION_ERROR);
+    return;
+  }
+
   const TranslationBatchLimits limits = provider_->GetBatchLimits();
   size_t characters = 0;
   for (const mojom::TextSegmentPtr& segment : segments) {
@@ -94,13 +107,6 @@ void TextTranslatorHost::TranslateText(
   if (source_lang == target_lang) {
     std::move(callback).Run(std::nullopt, std::string(),
                             TranslateErrors::IDENTICAL_LANGUAGES);
-    return;
-  }
-
-  // Fail rather than fall back to another provider if it became unavailable.
-  if (!provider_->IsAvailable()) {
-    std::move(callback).Run(std::nullopt, std::string(),
-                            TranslateErrors::INITIALIZATION_ERROR);
     return;
   }
 

@@ -30,8 +30,9 @@ root_gen_dir = Path(argv[4])
 files = []
 compressed_assets = ET.Element('grit-part')
 
-for root, _, filenames in os.walk(ublock_src):
-  for filename in filenames:
+for root, dirnames, filenames in os.walk(ublock_src):
+  dirnames.sort()
+  for filename in sorted(filenames):
     path = Path(root) / filename
     relative = path.relative_to(ublock_src).as_posix()
     if any(fnmatchcase(relative, pattern) for pattern in EXCLUDED_FILES):

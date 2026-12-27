@@ -231,6 +231,8 @@ void LocationBarProgressView::SyncFromWebContents() {
   if (IsProgressBarEnabled() && contents && contents->ShouldShowLoadingUI() &&
       contents->GetVisibleURL().SchemeIsHTTPOrHTTPS()) {
     BeginLoading(contents->GetLoadProgress());
+    progress_animation_.Reset(1.0);
+    SchedulePaint();
   } else {
     ResetState();
   }
