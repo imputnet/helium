@@ -680,9 +680,15 @@ void ZenModeController::AppMenuClosed() {
 
 bool ZenModeController::IsPointInTopChromeBounds(
     const gfx::Point& point) const {
-  if (view_->ShouldDrawBottomTabStrip() && view_->tab_strip_view()->GetVisible() &&
-      view_->tab_strip_view()->bounds().Contains(point)) {
-    return true;
+  if (view_->ShouldDrawBottomTabStrip()) {
+    const auto* strip = view_->tab_strip_view();
+    if (strip && strip->IsDrawn()) {
+      const gfx::Rect strip_bounds = views::View::ConvertRectToTarget(
+          strip, &view_.get(), strip->GetLocalBounds());
+      if (strip_bounds.Contains(point)) {
+        return true;
+      }
+    }
   }
   if (!view_->top_container() || !view_->top_container()->parent()) {
     return false;
