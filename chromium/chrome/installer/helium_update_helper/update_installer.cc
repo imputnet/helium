@@ -11,6 +11,8 @@
 #include "base/command_line.h"
 #include "base/containers/span.h"
 #include "base/files/file.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
 #include "base/path_service.h"
 #include "base/process/launch.h"
 #include "base/process/process.h"
@@ -90,13 +92,41 @@ int ApplyUpdate(const base::FilePath& payload, const std::string& signature) {
     return kInstallFailed;
   }
 
+  base::FilePath system_temp;
+  base::ScopedTempDir staging_dir;
+  if (!base::PathService::Get(base::DIR_SYSTEM_TEMP, &system_temp) ||
+      !staging_dir.CreateUniqueTempDirUnderPath(system_temp)) {
+    LogEvent(EVENTLOG_ERROR_TYPE, L"Cannot create staging directory.");
+    return kInstallFailed;
+  }
+
+  const base::FilePath staged_payload =
+      staging_dir.GetPath().Append(FILE_PATH_LITERAL("mini_installer.exe"));
+  if (!base::WriteFile(staged_payload, bytes)) {
+    LogEvent(EVENTLOG_ERROR_TYPE, L"Cannot stage payload.");
+    return kInstallFailed;
+  }
+
+  // The user could have changed the original while it was being verified.
+  base::File staged_file(staged_payload,
+                         base::File::FLAG_OPEN | base::File::FLAG_READ |
+                             base::File::FLAG_WIN_EXCLUSIVE_WRITE);
+  if (!staged_file.IsValid() ||
+      !VerifyPayload(staged_file.GetPlatformFile(), staged_payload, bytes,
+                     signature)) {
+    LogEvent(EVENTLOG_ERROR_TYPE,
+             L"Staged payload failed verification; refusing to install.");
+    return kVerificationFailed;
+  }
+
   // Run the installer. The browser has exited, so this is a clean install
   // (new version dir + rename), no deferral.
-  base::CommandLine command(payload);
+  base::CommandLine command(staged_payload);
   command.AppendSwitch("system-level");
   command.AppendSwitch("do-not-launch-chrome");
   base::LaunchOptions options;
   options.start_hidden = true;
+  options.current_directory = system_temp;
   base::Process installer = base::LaunchProcess(command, options);
   if (!installer.IsValid()) {
     LogEvent(EVENTLOG_ERROR_TYPE, L"Failed to launch installer.");
