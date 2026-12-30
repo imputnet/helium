@@ -40,7 +40,7 @@ static_assert(kNonceBytes + kAuthenticationTagBytes ==
 
 bool IsKnownRole(SyncVaultObjectRole role) {
   return role >= SyncVaultObjectRole::kHead &&
-         role <= SyncVaultObjectRole::kPayload;
+         role <= SyncVaultObjectRole::kLocalState;
 }
 
 }  // namespace
@@ -137,6 +137,7 @@ size_t SyncVaultCryptographer::MaximumPlaintextBytes(SyncVaultObjectRole role) {
     case SyncVaultObjectRole::kCommit:
       return kSyncVaultMaximumCommitPlaintextBytes;
     case SyncVaultObjectRole::kPayload:
+    case SyncVaultObjectRole::kLocalState:
       return kSyncVaultMaximumPayloadPlaintextBytes;
   }
   NOTREACHED();

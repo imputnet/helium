@@ -22,6 +22,8 @@ enum class SyncVaultObjectRole : uint8_t {
   kHead = 1,
   kCommit = 2,
   kPayload = 3,
+  // Kept only on this device.
+  kLocalState = 4,
 };
 
 enum class SyncVaultCryptoError {

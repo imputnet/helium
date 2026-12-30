@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "base/containers/span.h"
+#include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/sequence_checker.h"
@@ -56,13 +57,16 @@ class SyncVaultStore {
   using PersistCheckpointCallback =
       base::RepeatingCallback<bool(const sync_pb::SyncVaultCheckpoint&)>;
 
-  // `checkpoint` is the last commit this profile authenticated, if any.
+  // `checkpoint` is the last commit this profile authenticated, if any. The
+  // loaded state keeps part of itself, encrypted, at `state_path`, or in
+  // memory if it is empty.
   static base::expected<std::unique_ptr<SyncVaultStore>, SyncVaultStoreError>
   Create(std::unique_ptr<SyncVaultTransport> transport,
          base::span<const uint8_t> vault_key,
          std::string vault_uuid,
          std::optional<sync_pb::SyncVaultCheckpoint> checkpoint,
-         PersistCheckpointCallback persist_checkpoint);
+         PersistCheckpointCallback persist_checkpoint,
+         base::FilePath state_path = {});
 
   SyncVaultStore(const SyncVaultStore&) = delete;
   SyncVaultStore& operator=(const SyncVaultStore&) = delete;
@@ -80,7 +84,8 @@ class SyncVaultStore {
   // Brings the state up to date with the vault's head, and returns whether it
   // changed.
   base::expected<bool, SyncVaultStoreError> Load();
-  bool IsLoaded() const { return !!state_; }
+  // Whether a state is loaded that can still be used.
+  bool IsLoaded() const;
   // The state as of the last successful Load() or Commit().
   LoopbackServerVaultState& state() { return *state_; }
   // Publishes the state's changes. On failure the state is discarded, and
@@ -110,8 +115,11 @@ class SyncVaultStore {
   SyncVaultStore(std::unique_ptr<SyncVaultTransport> transport,
                  std::unique_ptr<SyncVaultCryptographer> cryptographer,
                  sync_pb::SyncVaultCheckpoint checkpoint,
-                 PersistCheckpointCallback persist_checkpoint);
+                 PersistCheckpointCallback persist_checkpoint,
+                 base::FilePath state_path);
 
+  // Replaces the state with an empty one.
+  Result ResetState();
   base::expected<Head, SyncVaultStoreError> ReadHead();
   Result WriteHead(const std::string& commit_digest);
   base::expected<sync_pb::SyncVaultCommit, SyncVaultStoreError> ReadCommit(
@@ -146,6 +154,7 @@ class SyncVaultStore {
   std::unique_ptr<SyncVaultCryptographer> cryptographer_;
   sync_pb::SyncVaultCheckpoint checkpoint_;
   PersistCheckpointCallback persist_checkpoint_;
+  const base::FilePath state_path_;
 
   // The loaded state and the head it corresponds to.
   std::unique_ptr<LoopbackServerVaultState> state_;
