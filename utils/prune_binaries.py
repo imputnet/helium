@@ -214,6 +214,7 @@ BUILD_DEPENDENCY_PATHS = (
     'third_party/devtools-frontend/src/third_party/esbuild/',
     'third_party/devtools-frontend/src/third_party/rollup_libs/',
     'third_party/gperf/cipd/',
+    'third_party/llvm/',
     'third_party/llvm-build/',
     'third_party/llvm-libclang/',
     'third_party/ninja/',
