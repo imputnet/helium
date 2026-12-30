@@ -24,6 +24,7 @@
 #include "chrome/common/pref_names.h"
 #include "components/component_updater/component_updater_service.h"
 #include "components/prefs/pref_service.h"
+#include "components/update_client/cancellation.h"
 #include "components/update_client/update_client_errors.h"
 #include "content/public/browser/browser_thread.h"
 
@@ -126,7 +127,8 @@ void Uninstall(ComponentUpdateService* service) {
   ++state.generation;
   FinishInstall(false);
 
-  service->Cancel(kWidevineComponentId);
+  service->Cancel(kWidevineComponentId,
+                  update_client::CancelMode::kDeletePartialDownload);
   if (service->UnregisterComponent(kWidevineComponentId)) {
     state.cleaning = true;
   }

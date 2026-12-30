@@ -24,6 +24,7 @@
 #include "content/public/browser/web_ui.h"
 #include "extensions/browser/extension_registrar.h"
 #include "extensions/browser/extension_registry.h"
+#include "extensions/browser/unloaded_extension_reason.h"
 #include "extensions/common/extension.h"
 
 #if BUILDFLAG(IS_MAC)

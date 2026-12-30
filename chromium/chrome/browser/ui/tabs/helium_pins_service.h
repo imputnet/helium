@@ -82,8 +82,8 @@ class HeliumPinsService : public KeyedService,
       TabStripModel* tab_strip_model,
       const TabStripModelChange& change,
       const TabStripSelectionChange& selection) override;
-  void OnTabWillBeRemoved(tabs::TabInterface* tab, int index) override;
-  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
+  void OnTabWillBeRemoved(tabs::TabHandle tab_handle) override;
+  void OnTabPinnedStateChanged(tabs::TabHandle tab_handle) override;
   void OnSplitTabChanged(const SplitTabChange& change) override;
 
   void OnPersistentPinsChanged();

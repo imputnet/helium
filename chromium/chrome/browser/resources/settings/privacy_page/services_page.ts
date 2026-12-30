@@ -14,8 +14,6 @@ import 'chrome://resources/cr_elements/cr_radio_button/cr_radio_button.js';
 import 'chrome://resources/cr_elements/cr_radio_group/cr_radio_group.js';
 
 import {PrefService} from '/shared/settings/prefs2/pref_service.js';
-import {PrefServiceObserverMixin} from '/shared/settings/prefs2/pref_service_observer_mixin.js';
-import {WebUiListenerMixin} from '/shared/settings/web_ui_listener_mixin.js';
 import type {CrInputElement} from 'chrome://resources/cr_elements/cr_input/cr_input.js';
 import {I18nMixin} from 'chrome://resources/cr_elements/i18n_mixin.js';
 import {sendWithPromise} from 'chrome://resources/js/cr.js';
@@ -26,6 +24,8 @@ import type {
   DropdownMenuOptionList,
   SettingsDropdownMenuElement,
 } from '../controls/settings_dropdown_menu.js';
+import {PrefServiceObserverMixin} from '../pref_service_observer_mixin.js';
+import {WebUiListenerMixin} from '../web_ui_listener_mixin.js';
 import type {HeliumServicesChangeHandler} from './changelog_proxy.js';
 import {HeliumServicesChangeHandlerImpl} from './changelog_proxy.js';
 import {getTemplate} from './services_page.html.js';
