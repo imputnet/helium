@@ -1,0 +1,359 @@
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -365,6 +365,9 @@
+     </message>
+     <message name="IDS_SETTINGS_BROWSER_LAYOUT_VERTICAL" desc="Vertical option in the browser layout picker.">
+       Vertical
++    </message>
++    <message name="IDS_SETTINGS_TABS_AT_BOTTOM" desc="Label for the setting to show horizontal tabs along the bottom of the browser window.">
++      Show tabs at the bottom of the window
+     </message>
+     <message name="IDS_SETTINGS_TAB_STRIP_RIGHT_ALIGN" desc="Label for the toggle that displays vertical tabs on the right side of the browser window.">
+       Show vertical tabs on right side
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -225,6 +225,8 @@
+ 
+   // Helium layout
+   (*s_allowlist)[::prefs::kHeliumLayout] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::prefs::kHeliumTabsAtBottom] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumVerticalRightAligned] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kHeliumCenteredLocationBar] =
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -37,6 +37,7 @@
+ 
+   registry->RegisterIntegerPref(prefs::kHeliumLayout,
+                                 std::to_underlying(HeliumLayoutType::kClassic));
++  registry->RegisterBooleanPref(prefs::kHeliumTabsAtBottom, false);
+   registry->RegisterBooleanPref(prefs::kHeliumVerticalRightAligned, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenMode, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, false);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1352,13 +1352,14 @@
+   ClientFrameElementInfo info;
+   info.tabstrip_preferred_height =
+       ShouldDrawTabStrip() && !ShouldDrawVerticalTabStrip() &&
+-              horizontal_tab_strip_region_view_ &&
++              !ShouldDrawBottomTabStrip() && horizontal_tab_strip_region_view_ &&
+               horizontal_tab_strip_region_view_->GetTabStripView()
+           ? horizontal_tab_strip_region_view_->GetTabStripView()
+                 ->GetPreferredSize()
+                 .height()
+           : 0;
+-  if (toolbar_ && ShouldDrawVerticalTabStrip()) {
++  if (toolbar_ &&
++      (ShouldDrawVerticalTabStrip() || ShouldDrawBottomTabStrip())) {
+     info.toolbar_minimum_height = toolbar_->GetMinimumSize().height();
+   } else if (web_app_frame_toolbar_ && ShouldDrawWebAppFrameToolbar()) {
+     info.toolbar_minimum_height =
+@@ -1597,9 +1598,17 @@
+          GetFrameView()->ShouldShowWebAppFrameToolbar();
+ }
+ 
++bool BrowserView::ShouldDrawBottomTabStrip() const {
++  const auto* controller = HeliumLayoutStateController::From(browser_);
++  return controller && controller->TabsAtBottom() && GetIsNormalType() &&
++         !controller->IsVerticalLayout() && horizontal_tab_strip_region_view_ &&
++         horizontal_tab_strip_region_view_->parent() == this;
++}
++
+ bool BrowserView::ShouldDrawToolbarTabStrip() const {
+   auto* controller = HeliumLayoutStateController::From(browser_);
+-  return controller && controller->IsCompactLayout() && GetIsNormalType();
++  return controller && controller->IsCompactLayout() &&
++         !controller->TabsAtBottom() && GetIsNormalType();
+ }
+ 
+ bool BrowserView::IsVerticalTabStripCollapsed() const {
+@@ -1769,14 +1778,15 @@
+ }
+ 
+ void BrowserView::OnToolbarTabStripStateChanged(
+-    HeliumLayoutStateController* controller) {
++    HeliumLayoutStateController*) {
+   if (!horizontal_tab_strip_region_view_) {
+     return;
+   }
+ 
+-  if (controller && controller->IsCompactLayout() && GetIsNormalType()) {
++  if (ShouldDrawToolbarTabStrip() &&
++      horizontal_tab_strip_region_view_->parent() != top_container()) {
+     toolbar_->AttachTabStripRegionView(horizontal_tab_strip_region_view_);
+-  } else if (horizontal_tab_strip_region_view_->parent() != this) {
++  } else if (horizontal_tab_strip_region_view_->parent() == toolbar_) {
+     if (horizontal_tab_strip_region_insertion_index_) {
+       AddChildViewAt(horizontal_tab_strip_region_view_.get(),
+                      horizontal_tab_strip_region_insertion_index_.value());
+@@ -4141,7 +4151,9 @@
+   // The TabStrip must be placed in the same position before the reparenting
+   // to maintain the correct Z-order to ensure it can receive mouse events.
+   // See crbug.com/454852658.
+-  if (horizontal_tab_strip_region_insertion_index_) {
++  if (ShouldDrawToolbarTabStrip()) {
++    toolbar_->AttachTabStripRegionView(horizontal_tab_strip_region_view_);
++  } else if (horizontal_tab_strip_region_insertion_index_) {
+     AddChildViewAt(horizontal_tab_strip_region_view_.get(),
+                    horizontal_tab_strip_region_insertion_index_.value());
+   }
+@@ -5075,7 +5087,8 @@
+     // TODO(tluk): Investigate the impact removing this has on draggable area
+     // given the tab strip no longer uses shadows.
+     views::Widget* widget = GetWidget();
+-    if (!(widget->IsMaximized() || widget->IsFullscreen()) &&
++    if (!ShouldDrawBottomTabStrip() && !widget->IsMaximized() &&
++        !widget->IsFullscreen() &&
+         (point_in_browser_view_coords.y() <
+          (horizontal_tab_strip_region_view_->y() + kTabShadowSize))) {
+       // We return HTNOWHERE as this is a signal to our containing
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -361,6 +361,8 @@
+ 
+   // Returns whether the webapp frame toolbar should be drawn.
+   bool ShouldDrawWebAppFrameToolbar() const;
++
++  bool ShouldDrawBottomTabStrip() const;
+ 
+   // Returns whether tabs should be shown in the toolbar.
+   bool ShouldDrawToolbarTabStrip() const;
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -523,7 +523,8 @@
+ 
+   layout.is_split_view = delegate().IsActiveTabSplit();
+ 
+-  if (IsDynamicTabStrip(layout_data_->tab_strip_type)) {
++  if (IsDynamicTabStrip(layout_data_->tab_strip_type) ||
++      IsBottomTabStrip(layout_data_->tab_strip_type)) {
+     layout.force_top_container_to_top = true;
+   }
+ 
+@@ -817,6 +818,14 @@
+                     : HeliumLayoutType::kClassic;
+ }
+ 
++bool BrowserViewTabbedLayoutImpl::IsBottomTabStrip(
++    TabStripType tab_strip_type) const {
++  const auto* browser_view =
++      views::AsViewClass<BrowserView>(views().browser_view.get());
++  return tab_strip_type == TabStripType::kHorizontal && browser_view &&
++         browser_view->ShouldDrawBottomTabStrip();
++}
++
+ bool BrowserViewTabbedLayoutImpl::IsDynamicTabStrip(
+     TabStripType tab_strip_type) const {
+   return GetHeliumLayout() == HeliumLayoutType::kDynamic &&
+@@ -936,8 +945,9 @@
+ 
+   BrowserLayoutParams params = layout_data_->revised_params;
+   bool needs_exclusion = true;
++  const bool bottom_tab_strip = IsBottomTabStrip(layout_data_->tab_strip_type);
+   const bool dynamic_tab_strip =
+-      IsDynamicTabStrip(layout_data_->tab_strip_type);
++      !bottom_tab_strip && IsDynamicTabStrip(layout_data_->tab_strip_type);
+   const bool show_dynamic_tab_strip =
+       ShowDynamicTabStrip(layout_data_->tab_strip_type);
+   const ZenModeLayoutState zen = GetZenModeLayoutState(
+@@ -951,6 +961,20 @@
+   const bool vertical_right_aligned =
+       delegate().IsVerticalTabStripRightAligned();
+ 
++  if (bottom_tab_strip) {
++    auto* strip = views().horizontal_tab_strip_region_view.get();
++    const int height = show_dynamic_tab_strip
++                           ? std::min(strip->GetPreferredSize().height(),
++                                      params.visual_client_area.height())
++                           : 0;
++    const int visible_height = ScaleExtent(height, zen.top_chrome_ratio);
++    const gfx::Rect bounds(params.visual_client_area.x(),
++                           params.visual_client_area.bottom() - visible_height,
++                           params.visual_client_area.width(), height);
++    layout.AddChild(strip, bounds, visible_height > 0);
++    params.Inset(gfx::Insets::TLBR(0, 0, visible_height, 0));
++  }
++
+   const int target_organizer_width =
+       layout_data_->tab_strip_type == TabStripType::kHorizontal
+           ? organizer_panel::kOrganizerPanelDefaultWidth
+@@ -982,7 +1006,7 @@
+   }
+ 
+   // Lay out horizontal tab strip region if present.
+-  if (!dynamic_tab_strip &&
++  if (!bottom_tab_strip && !dynamic_tab_strip &&
+       IsParentedTo(views().horizontal_tab_strip_region_view,
+                    views().browser_view)) {
+     gfx::Rect tabstrip_bounds;
+@@ -1630,8 +1654,9 @@
+     BrowserLayoutParams params,
+     bool needs_exclusion) const {
+   const int original_top = params.visual_client_area.y();
++  const bool bottom_tab_strip = IsBottomTabStrip(layout_data_->tab_strip_type);
+   const bool dynamic_tab_strip =
+-      IsDynamicTabStrip(layout_data_->tab_strip_type);
++      !bottom_tab_strip && IsDynamicTabStrip(layout_data_->tab_strip_type);
+   const bool show_dynamic_tab_strip =
+       ShowDynamicTabStrip(layout_data_->tab_strip_type);
+   const ZenModeLayoutState zen = GetZenModeLayoutState(
+@@ -1665,10 +1690,10 @@
+   if (IsParentedTo(views().toolbar, views().top_container)) {
+     gfx::Rect toolbar_bounds;
+     if (toolbar_visible) {
+-      // Toolbar is in the top row in all layouts except Classic.
+-      const bool is_not_classic =
+-          GetHeliumLayout() != HeliumLayoutType::kClassic;
+-      const int exclusion = is_not_classic ? kTopToolbarExclusion : 0;
++      const int exclusion =
++          bottom_tab_strip || GetHeliumLayout() != HeliumLayoutType::kClassic
++              ? kTopToolbarExclusion
++              : 0;
+ 
+       toolbar_bounds =
+           needs_exclusion
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.h
+@@ -90,6 +90,7 @@
+   int GetVerticalTabStripContentOverlap() const;
+ 
+   HeliumLayoutType GetHeliumLayout() const;
++  bool IsBottomTabStrip(TabStripType tab_strip_type) const;
+   bool IsDynamicTabStrip(TabStripType tab_strip_type) const;
+   bool ShowDynamicTabStrip(TabStripType tab_strip_type) const;
+ 
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl_interactive_uitest.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl_interactive_uitest.cc
+@@ -414,6 +414,32 @@
+                                       kSidePanelTestElement);
+ 
+ IN_PROC_BROWSER_TEST_F(BrowserViewTabbedLayoutImplUiTest,
++                       HorizontalTabStripAtBottom) {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser());
++  auto* prefs = browser()->GetProfile()->GetPrefs();
++  for (const auto layout : {HeliumLayoutType::kClassic,
++                            HeliumLayoutType::kDynamic,
++                            HeliumLayoutType::kCompact}) {
++    prefs->SetInteger(prefs::kHeliumLayout, static_cast<int>(layout));
++    for (bool bottom : {true, false}) {
++      prefs->SetBoolean(prefs::kHeliumTabsAtBottom, bottom);
++      RunScheduledLayouts();
++      const auto* strip = view->tab_strip_view();
++      ASSERT_TRUE(strip->IsDrawn());
++      const gfx::Rect tabs = strip->GetBoundsInScreen();
++      const gfx::Rect page = view->contents_container()->GetBoundsInScreen();
++      ASSERT_FALSE(tabs.IsEmpty());
++      ASSERT_FALSE(page.IsEmpty());
++      if (bottom) {
++        EXPECT_GE(tabs.y(), page.bottom());
++      } else {
++        EXPECT_LE(tabs.bottom(), page.y());
++      }
++    }
++  }
++}
++
++IN_PROC_BROWSER_TEST_F(BrowserViewTabbedLayoutImplUiTest,
+                        HorizontalTabsFirstTabActive) {
+   RunTestSequence(
+       SetOnIncompatibleAction(OnIncompatibleAction::kSkipTest,
+--- a/chrome/browser/ui/views/tabs/hovercard/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/hovercard/BUILD.gn
+@@ -89,6 +89,7 @@
+     "//chrome/browser/ui/views",
+     "//chrome/browser/ui/views:layout_provider",
+     "//chrome/browser/ui/views/frame",
++    "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/ui/web_applications",
+     "//chrome/common:constants",
+     "//components/collaboration/public",
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_group_data.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/filename_elider.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/collaboration/public/messaging/message.h"
+@@ -20,6 +21,8 @@
+ #include "ui/base/interaction/element_tracker.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
+ #include "url/url_constants.h"
+ 
+ namespace {
+@@ -168,6 +171,15 @@
+   card_data.is_crashed = tab_data.is_crashed;
+ }
+ 
++views::BubbleBorder::Arrow HoverCardAnchorTarget::GetBubbleArrow() const {
++  const auto* widget = view_->GetWidget();
++  const auto* browser_view =
++      widget ? views::AsViewClass<BrowserView>(widget->client_view()) : nullptr;
++  return browser_view && browser_view->ShouldDrawBottomTabStrip()
++             ? views::BubbleBorder::BOTTOM_LEFT
++             : GetAnchorPosition();
++}
++
+ views::View* HoverCardAnchorTarget::GetView() {
+   return view_;
+ }
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
+@@ -78,6 +78,7 @@
+   views::View* GetView();
+   const views::View* GetView() const;
+ 
++  views::BubbleBorder::Arrow GetBubbleArrow() const;
+   virtual views::BubbleBorder::Arrow GetAnchorPosition() const = 0;
+ 
+  protected:
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
+@@ -644,7 +644,7 @@
+     HoverCardAnchorTarget* anchor_target,
+     const InitParams& params)
+     : BubbleDialogDelegateView(anchor_target->GetAnchor(),
+-                               anchor_target->GetAnchorPosition(),
++                               anchor_target->GetBubbleArrow(),
+                                views::BubbleBorder::STANDARD_SHADOW),
+       tab_style_(TabStyle::Get()),
+       bubble_params_(params) {
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.cc
+@@ -650,7 +650,7 @@
+     UpdateCardContent(anchor_target);
+     MaybeStartThumbnailObservation(anchor_target, /* is_initial_show */ false);
+ 
+-    auto arrow_position = anchor_target->GetAnchorPosition();
++    auto arrow_position = anchor_target->GetBubbleArrow();
+     if (hover_card_->arrow() != arrow_position) {
+       hover_card_->SetArrowWithoutResizing(arrow_position);
+     }
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -606,6 +606,7 @@
+       {"browserLayoutDynamic", IDS_SETTINGS_BROWSER_LAYOUT_DYNAMIC},
+       {"browserLayoutCompact", IDS_SETTINGS_BROWSER_LAYOUT_COMPACT},
+       {"browserLayoutVertical", IDS_SETTINGS_BROWSER_LAYOUT_VERTICAL},
++      {"tabsAtBottom", IDS_SETTINGS_TABS_AT_BOTTOM},
+       {"tabStripRightAlign", IDS_SETTINGS_TAB_STRIP_RIGHT_ALIGN},
+       {"browserZenMode", IDS_SETTINGS_BROWSER_ZEN_MODE},
+       {"browserZenModeDescription", IDS_SETTINGS_BROWSER_ZEN_MODE_DESCRIPTION},
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -512,6 +512,8 @@
+ 
+ // An enum (HeliumLayoutType) pref that controls the browser layout.
+ inline constexpr char kHeliumLayout[] = "helium.browser.layout";
++
++inline constexpr char kHeliumTabsAtBottom[] = "helium.browser.tabs_at_bottom";
+ 
+ // A boolean pref set to true if vertical tabs should be on the right side.
+ inline constexpr char kHeliumVerticalRightAligned[] =
