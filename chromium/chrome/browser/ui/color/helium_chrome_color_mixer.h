@@ -16,4 +16,10 @@ class ColorProvider;
 void AddHeliumChromeColorMixer(ui::ColorProvider* provider,
                                const ui::ColorProviderKey& key);
 
+// Adapts solid custom themes (extensions and policy colors) to Helium's
+// frame-first layout. It has to be added after the custom theme's own mixer,
+// which it overrides.
+void AddHeliumCustomThemeColorMixer(ui::ColorProvider* provider,
+                                    const ui::ColorProviderKey& key);
+
 #endif  // CHROME_BROWSER_UI_COLOR_HELIUM_CHROME_COLOR_MIXER_H_
