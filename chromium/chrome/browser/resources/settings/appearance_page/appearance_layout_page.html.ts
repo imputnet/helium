@@ -18,6 +18,8 @@ export function getHtml(this: SettingsAppearanceLayoutPageElement) {
           name="${item.value}" pref-key="helium.browser.layout"
           label="${item.name}" hide-label-text no-extension-indicator>
         <div class="browser-layout-preview ${item.preview}"
+            ?sidebar-toolbar="${this.sidebarToolbarPref_?.value}"
+            ?right-aligned="${this.verticalRightAlignedPref_?.value}"
             aria-hidden="true">
           <div class="preview-tabs"><div></div><div></div><div></div></div>
           <div class="preview-toolbar"></div>
@@ -38,6 +40,12 @@ export function getHtml(this: SettingsAppearanceLayoutPageElement) {
       ?hidden="${!this.showVerticalSettings_()}"
       pref-key="helium.browser.vertical_right_aligned"
       label="$i18n{tabStripRightAlign}">
+  </settings-toggle-button>
+  <settings-toggle-button class="hr" id="sidebarToolbar"
+      ?hidden="${!this.showVerticalSettings_()}"
+      pref-key="helium.browser.sidebar_toolbar"
+      label="$i18n{sidebarToolbar}"
+      sub-label="$i18n{sidebarToolbarDescription}">
   </settings-toggle-button>
   <settings-toggle-button class="hr" disabled
       ?hidden="${!this.showVerticalTabsExpandOnHoverSetting_() ||
@@ -77,6 +85,7 @@ export function getHtml(this: SettingsAppearanceLayoutPageElement) {
         label="$i18n{zenModePinSidebar}">
     </settings-toggle-button>
     <settings-toggle-button class="hr"
+        ?hidden="${this.showSidebarToolbar_()}"
         pref-key="helium.browser.zen_mode_top_chrome_pinned"
         label="$i18n{zenModePinToolbar}">
     </settings-toggle-button>
