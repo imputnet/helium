@@ -1,0 +1,849 @@
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -408,6 +408,11 @@ inline constexpr char kConfirmToQuitEnabled[] = "brows
+ // window when the user is attempting to quit. Only on Mac.
+ inline constexpr char kConfirmToQuitEnabled[] = "browser.confirm_to_quit";
+ 
++// Integer (confirm_quit::ConfirmQuitMode) that controls how keyboard-initiated
++// quits are confirmed on Mac: off, hold shortcut, or confirmation dialog.
++inline constexpr char kHeliumConfirmToQuitMode[] =
++    "helium.browser.confirm_to_quit_mode";
++
+ // Boolean that indicates whether the browser should show the toolbar when it's
+ // in fullscreen. Mac only.
+ inline constexpr char kShowFullscreenToolbar[] =
+--- a/chrome/browser/ui/cocoa/confirm_quit.h
++++ b/chrome/browser/ui/cocoa/confirm_quit.h
+@@ -8,9 +8,19 @@ class PrefRegistrySimple;
+ #include "base/time/time.h"
+ 
+ class PrefRegistrySimple;
++class PrefService;
+ 
+ namespace confirm_quit {
+ 
++// Controls how keyboard-initiated quits are confirmed on macOS.
++// Stored in prefs::kHeliumConfirmToQuitMode; keep values in sync with
++// confirmToQuitModeOptions_ in system_page.ts.
++enum class ConfirmQuitMode {
++  kOff = 0,
++  kHold = 1,
++  kDialog = 2,
++};
++
+ // How long the user must hold down Cmd+Q to confirm the quit.
+ inline constexpr base::TimeDelta kShowDuration = base::Milliseconds(1500);
+ 
+@@ -39,9 +49,19 @@ void RecordHistogram(ConfirmQuitMetric sample);
+ // Records the histogram value for the above metric.
+ void RecordHistogram(ConfirmQuitMetric sample);
+ 
+-// Registers the preference in app-wide local state.
++// Registers the preferences in app-wide local state.
+ void RegisterLocalState(PrefRegistrySimple* registry);
+ 
++// Migrates legacy confirm-to-quit local state to kHeliumConfirmToQuitMode.
++void MigrateLocalState(PrefService* prefs);
++
++// Returns the effective confirm-to-quit mode, respecting enterprise policy on
++// prefs::kConfirmToQuitEnabled and falling back to it if the mode pref is unset.
++ConfirmQuitMode GetConfirmQuitMode(const PrefService* prefs);
++
++// Updates the confirm-to-quit mode in local state.
++void SetConfirmQuitMode(PrefService* prefs, ConfirmQuitMode mode);
++
+ }  // namespace confirm_quit
+ 
+ #endif  // CHROME_BROWSER_UI_COCOA_CONFIRM_QUIT_H_
+--- a/chrome/browser/ui/cocoa/confirm_quit.cc
++++ b/chrome/browser/ui/cocoa/confirm_quit.cc
+@@ -4,9 +4,13 @@
+ 
+ #include "chrome/browser/ui/cocoa/confirm_quit.h"
+ 
++#include <utility>
++
+ #include "base/metrics/histogram_macros.h"
++#include "base/values.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_registry_simple.h"
++#include "components/prefs/pref_service.h"
+ 
+ namespace confirm_quit {
+ 
+@@ -16,6 +20,64 @@ void RegisterLocalState(PrefRegistrySimple* registry) 
+ 
+ void RegisterLocalState(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(prefs::kConfirmToQuitEnabled, true);
++  registry->RegisterIntegerPref(
++      prefs::kHeliumConfirmToQuitMode,
++      std::to_underlying(ConfirmQuitMode::kHold));
+ }
+ 
++void MigrateLocalState(PrefService* prefs) {
++  if (prefs->GetUserPrefValue(prefs::kHeliumConfirmToQuitMode)) {
++    return;
++  }
++
++  const base::Value* legacy_value =
++      prefs->GetUserPrefValue(prefs::kConfirmToQuitEnabled);
++  if (legacy_value && legacy_value->is_bool() && !legacy_value->GetBool()) {
++    prefs->SetInteger(prefs::kHeliumConfirmToQuitMode,
++                      std::to_underlying(ConfirmQuitMode::kOff));
++  }
++}
++
++ConfirmQuitMode GetConfirmQuitMode(const PrefService* prefs) {
++  if (const PrefService::Preference* legacy_pref =
++          prefs->FindPreference(prefs::kConfirmToQuitEnabled);
++      legacy_pref && legacy_pref->IsManaged()) {
++    if (!prefs->GetBoolean(prefs::kConfirmToQuitEnabled)) {
++      return ConfirmQuitMode::kOff;
++    }
++    if (prefs->HasPrefPath(prefs::kHeliumConfirmToQuitMode) &&
++        prefs->GetInteger(prefs::kHeliumConfirmToQuitMode) ==
++            std::to_underlying(ConfirmQuitMode::kDialog)) {
++      return ConfirmQuitMode::kDialog;
++    }
++    return ConfirmQuitMode::kHold;
++  }
++
++  if (prefs->HasPrefPath(prefs::kHeliumConfirmToQuitMode)) {
++    switch (prefs->GetInteger(prefs::kHeliumConfirmToQuitMode)) {
++      case std::to_underlying(ConfirmQuitMode::kOff):
++        return ConfirmQuitMode::kOff;
++      case std::to_underlying(ConfirmQuitMode::kDialog):
++        return ConfirmQuitMode::kDialog;
++      case std::to_underlying(ConfirmQuitMode::kHold):
++      default:
++        return ConfirmQuitMode::kHold;
++    }
++  }
++
++  return prefs->GetBoolean(prefs::kConfirmToQuitEnabled)
++             ? ConfirmQuitMode::kHold
++             : ConfirmQuitMode::kOff;
++}
++
++void SetConfirmQuitMode(PrefService* prefs, ConfirmQuitMode mode) {
++  prefs->SetInteger(prefs::kHeliumConfirmToQuitMode, std::to_underlying(mode));
++  if (const PrefService::Preference* legacy_pref =
++          prefs->FindPreference(prefs::kConfirmToQuitEnabled);
++      !legacy_pref || !legacy_pref->IsManaged()) {
++    prefs->SetBoolean(prefs::kConfirmToQuitEnabled,
++                      mode != ConfirmQuitMode::kOff);
++  }
++}
++
+ }  // namespace confirm_quit
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -2819,6 +2819,11 @@ void MigrateObsoleteLocalStatePrefs(PrefService* local
+   local_state->ClearPref(kMinimumAllowedChromeVersion);
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
++#if BUILDFLAG(IS_MAC)
++  // Added 12/2026.
++  confirm_quit::MigrateLocalState(local_state);
++#endif  // BUILDFLAG(IS_MAC)
++
+   // Please don't delete the following line. It is used by PRESUBMIT.py.
+   // END_MIGRATE_OBSOLETE_LOCAL_STATE_PREFS
+ 
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -397,6 +397,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil::GetAllowlist
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::prefs::kConfirmToQuitEnabled] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::prefs::kHeliumConfirmToQuitMode] =
++      settings_api::PrefType::kNumber;
+   (*s_allowlist)[::prefs::kGlassFrameEnabled] =
+       settings_api::PrefType::kBoolean;
+ #endif
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -11426,7 +11426,25 @@ Check your passwords anytime in <ph name="GOOGLE_PASSW
+         </message>
+         <message name="IDS_CONFIRM_TO_QUIT_OPTION" desc="The label of the checkbox preference that enables the confirm-to-quit feature.">
+           Warn Before Quitting (<ph name="KEY_EQUIVALENT">$1<ex>⌘Q</ex></ph>)
++        </message>
++        <message name="IDS_CONFIRM_TO_QUIT_OFF_MAC" desc="In Title Case: The Mac app menu submenu item to disable the confirm-to-quit feature.">
++          Off
++        </message>
++        <message name="IDS_CONFIRM_TO_QUIT_HOLD_MAC" desc="In Title Case: The Mac app menu submenu item to require holding the quit shortcut to confirm quitting.">
++          Hold <ph name="KEY_EQUIVALENT">$1<ex>⌘Q</ex></ph>
++        </message>
++        <message name="IDS_CONFIRM_TO_QUIT_DIALOG_MAC" desc="In Title Case: The Mac app menu submenu item to show a confirmation dialog before quitting.">
++          Confirmation Dialog
++        </message>
++        <message name="IDS_CONFIRM_TO_QUIT_DIALOG_TITLE" desc="Title of the confirmation dialog shown before quitting the browser via keyboard shortcut on macOS.">
++          Quit <ph name="PRODUCT_NAME">$1<ex>Helium</ex></ph>?
++        </message>
++        <message name="IDS_CONFIRM_TO_QUIT_DIALOG_MESSAGE" desc="Body text of the confirmation dialog shown before quitting the browser via keyboard shortcut on macOS.">
++          All open windows and tabs will be closed.
+         </message>
++        <message name="IDS_CONFIRM_TO_QUIT_DIALOG_QUIT_BUTTON" desc="Label of the primary button in the quit confirmation dialog on macOS.">
++          Quit
++        </message>
+       </if>
+ 
+       <!-- Importer Lock Dialog -->
+--- a/chrome/app/settings_strings.grdp
++++ b/chrome/app/settings_strings.grdp
+@@ -510,7 +510,16 @@
+       </message>
+       <message name="IDS_SETTINGS_WARN_BEFORE_QUITTING_PREF" desc="The documentation string of the 'Warn Before Quitting' preference which is also available in the Chrome app menu.">
+         Show warning before quitting with ⌘Q
++      </message>
++      <message name="IDS_SETTINGS_WARN_BEFORE_QUITTING_OFF" desc="Dropdown option to disable quitting confirmation with Cmd+Q on macOS.">
++        Off
+       </message>
++      <message name="IDS_SETTINGS_WARN_BEFORE_QUITTING_HOLD" desc="Dropdown option to require holding Cmd+Q before quitting on macOS.">
++        Hold ⌘Q
++      </message>
++      <message name="IDS_SETTINGS_WARN_BEFORE_QUITTING_DIALOG" desc="Dropdown option to show a confirmation dialog before quitting with Cmd+Q on macOS.">
++        Confirmation dialog
++      </message>
+     </if>
+ 
+     <!-- Common -->
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -4577,6 +4577,9 @@ void AddSystemStrings(content::WebUIDataSource* html_s
+        IDS_SETTINGS_SHORTCUTS_MAC_SYSTEM_SETTINGS_NOTICE},
+       {"shortcutsMacSystemSettingsLink",
+        IDS_SETTINGS_SHORTCUTS_MAC_SYSTEM_SETTINGS_LINK},
++      {"warnBeforeQuittingOff", IDS_SETTINGS_WARN_BEFORE_QUITTING_OFF},
++      {"warnBeforeQuittingHold", IDS_SETTINGS_WARN_BEFORE_QUITTING_HOLD},
++      {"warnBeforeQuittingDialog", IDS_SETTINGS_WARN_BEFORE_QUITTING_DIALOG},
+ #endif
+ #if BUILDFLAG(IS_WIN) && BUILDFLAG(GOOGLE_CHROME_BRANDING)
+       {"featureNotificationsLabel",
+--- a/chrome/browser/resources/settings/system_page/system_page.html.ts
++++ b/chrome/browser/resources/settings/system_page/system_page.html.ts
+@@ -55,9 +55,24 @@ export function getHtml(this: SettingsSystemPageElemen
+     <settings-toggle-button class="hr" pref-key="webkit.webprefs.tabs_to_links"
+         label="$i18n{tabsToLinks}">
+     </settings-toggle-button>
+-    <settings-toggle-button class="hr" pref-key="browser.confirm_to_quit"
+-        label="$i18n{warnBeforeQuitting}">
+-    </settings-toggle-button>
++    <div class="cr-row hr">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        $i18n{warnBeforeQuitting}
++      </div>
++      ${this.isConfirmToQuitEnforced_() ? html`
++        <cr-policy-pref-indicator .pref="${this.confirmToQuitEnabledPref_}"
++            icon-aria-label="$i18n{warnBeforeQuitting}">
++        </cr-policy-pref-indicator>
++      ` : ''}
++      <settings-dropdown-menu id="confirmToQuitMode"
++          label="$i18n{warnBeforeQuitting}"
++          pref-key="helium.browser.confirm_to_quit_mode"
++          .menuOptions="${this.confirmToQuitModeOptions_}"
++          .value="${this.getConfirmToQuitModeValue_()}"
++          ?disabled="${this.isConfirmToQuitDisabled_()}"
++          @settings-control-change="${this.onConfirmToQuitModeChange_}">
++      </settings-dropdown-menu>
++    </div>
+ </if>
+ 
+ <if expr="_google_chrome and is_win">
+--- a/chrome/browser/resources/settings/system_page/system_page.ts
++++ b/chrome/browser/resources/settings/system_page/system_page.ts
+@@ -13,6 +13,9 @@ import '/shared/settings/controls/extension_controlled
+ import 'chrome://resources/cr_elements/policy/cr_policy_indicator.js';
+ import '/shared/settings/controls/cr_policy_pref_indicator.js';
+ import '/shared/settings/controls/extension_controlled_indicator.js';
++// <if expr="is_macosx">
++import '../controls/settings_dropdown_menu.js';
++// </if>
+ import '../controls/settings_toggle_button.js';
+ import '../relaunch_confirmation_dialog.js';
+ import '../settings_page/settings_section.js';
+@@ -24,6 +27,9 @@ import type {PropertyValues} from 'chrome://resources/
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ 
++// <if expr="is_macosx">
++import type {DropdownMenuOptionList, SettingsDropdownMenuElement} from '../controls/settings_dropdown_menu.js';
++// </if>
+ import type {SettingsToggleButtonElement} from '../controls/settings_toggle_button.js';
+ import {loadTimeData} from '../i18n_setup.js';
+ // <if expr="_google_chrome and is_win">
+@@ -96,6 +102,11 @@ export class SettingsSystemPageElement extends Setting
+       proxyPref_: {type: Object},
+       proxyOverrideRulesPref_: {type: Object},
+       hardwareAccelerationModeEnabledPref_: {type: Object},
++      // <if expr="is_macosx">
++      confirmToQuitEnabledPref_: {type: Object},
++      confirmToQuitModePref_: {type: Object},
++      confirmToQuitModeOptions_: {type: Array},
++      // </if>
+       // <if expr="is_win">
+       isolationStateEnabledPref_: {type: Object},
+       // </if>
+@@ -125,6 +136,19 @@ export class SettingsSystemPageElement extends Setting
+       chrome.settingsPrivate.PrefObject<ProxyOverrideRule[]>|undefined;
+   private accessor hardwareAccelerationModeEnabledPref_:
+       chrome.settingsPrivate.PrefObject<boolean>|undefined;
++  // <if expr="is_macosx">
++  protected accessor confirmToQuitEnabledPref_:
++      chrome.settingsPrivate.PrefObject<boolean>|undefined;
++  private accessor confirmToQuitModePref_:
++      chrome.settingsPrivate.PrefObject<number>|undefined;
++  // Values must match confirm_quit::ConfirmQuitMode in
++  // chrome/browser/ui/cocoa/confirm_quit.h.
++  protected accessor confirmToQuitModeOptions_: DropdownMenuOptionList = [
++    {value: 0, name: loadTimeData.getString('warnBeforeQuittingOff')},
++    {value: 1, name: loadTimeData.getString('warnBeforeQuittingHold')},
++    {value: 2, name: loadTimeData.getString('warnBeforeQuittingDialog')},
++  ];
++  // </if>
+   // <if expr="is_win">
+   private accessor isolationStateEnabledPref_:
+       chrome.settingsPrivate.PrefObject<boolean>|undefined;
+@@ -138,6 +162,10 @@ export class SettingsSystemPageElement extends Setting
+       'proxy_override_rules': 'proxyOverrideRulesPref_',
+       'hardware_acceleration_mode.enabled':
+           'hardwareAccelerationModeEnabledPref_',
++      // <if expr="is_macosx">
++      'browser.confirm_to_quit': 'confirmToQuitEnabledPref_',
++      'helium.browser.confirm_to_quit_mode': 'confirmToQuitModePref_',
++      // </if>
+       // <if expr="is_win">
+       'isolation_state.enabled': 'isolationStateEnabledPref_',
+       // </if>
+@@ -162,6 +190,21 @@ export class SettingsSystemPageElement extends Setting
+         changedPrivateProperties.has('proxyOverrideRulesPref_')) {
+       this.observeProxyPrefChanged_();
+     }
++    // <if expr="is_macosx">
++    if (changedPrivateProperties.has('confirmToQuitEnabledPref_')) {
++      const forceEnabled = this.isConfirmToQuitEnforced_() &&
++          !!this.confirmToQuitEnabledPref_?.value;
++      this.confirmToQuitModeOptions_ = [
++        {
++          value: 0,
++          name: loadTimeData.getString('warnBeforeQuittingOff'),
++          hidden: forceEnabled,
++        },
++        {value: 1, name: loadTimeData.getString('warnBeforeQuittingHold')},
++        {value: 2, name: loadTimeData.getString('warnBeforeQuittingDialog')},
++      ];
++    }
++    // </if>
+   }
+ 
+   override currentRouteChanged(newRoute: Route) {
+@@ -259,6 +302,40 @@ export class SettingsSystemPageElement extends Setting
+         proxy.wasHardwareAccelerationEnabledAtStartup();
+   }
+ 
++  // <if expr="is_macosx">
++  protected isConfirmToQuitEnforced_(): boolean {
++    return this.confirmToQuitEnabledPref_?.enforcement ===
++        chrome.settingsPrivate.Enforcement.ENFORCED;
++  }
++
++  protected isConfirmToQuitDisabled_(): boolean {
++    return this.isConfirmToQuitEnforced_() &&
++        !this.confirmToQuitEnabledPref_?.value;
++  }
++
++  protected getConfirmToQuitModeValue_(): string|undefined {
++    if (this.isConfirmToQuitEnforced_()) {
++      if (!this.confirmToQuitEnabledPref_?.value) {
++        return '0';
++      }
++      if (this.confirmToQuitModePref_?.value === 0) {
++        return '1';
++      }
++    }
++    return undefined;
++  }
++
++  protected onConfirmToQuitModeChange_(e: Event) {
++    if (this.isConfirmToQuitEnforced_()) {
++      return;
++    }
++    const selected =
++        (e.target as SettingsDropdownMenuElement).getSelectedValue();
++    PrefService.getInstance().setPrefValue(
++        'browser.confirm_to_quit', selected !== '0');
++  }
++  // </if>
++
+   // <if expr="is_win">
+   protected shouldShowIsolationRestart_(): boolean {
+     if (this.processIsolationEnabledAtStartup_ === undefined ||
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -6,15 +6,20 @@
+ 
+ #include <AvailabilityVersions.h>
+ 
++#include <utility>
++
+ #include "base/feature_list.h"
+ #include "base/i18n/rtl.h"
+ #include "base/mac/mac_util.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/feedback/report_unsafe_site_dialog.h"
+ #include "chrome/browser/ui/cocoa/accelerators_cocoa.h"
++#include "chrome/browser/ui/cocoa/confirm_quit.h"
++#import "chrome/browser/ui/cocoa/confirm_quit_panel_controller.h"
+ #include "chrome/browser/ui/cocoa/history_menu_bridge.h"
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
+ #include "chrome/browser/ui/ui_features.h"
+@@ -43,6 +48,9 @@ NSMenuItem* BuildAppMenu(NSApplication* nsapp,
+                          const std::u16string& product_name,
+                          bool is_pwa,
+                          bool is_rtl) {
++  const std::u16string quit_key_command =
++      base::SysNSStringToUTF16([ConfirmQuitPanelController keyCommandString]);
++
+   // clang-format off
+   NSMenuItem* item =
+       // NB: The IDS_APP_MENU_PRODUCT_NAME string is not actually used to
+@@ -89,8 +97,25 @@ NSMenuItem* BuildAppMenu(NSApplication* nsapp,
+                   .action(@selector(unhideAllApplications:)),
+               Item().is_separator(),
+               Item(IDS_CONFIRM_TO_QUIT_OPTION)
+-                  .target(app_delegate)
+-                  .action(@selector(toggleConfirmToQuit:))
++                  .string_format_1(quit_key_command)
++                  .submenu({
++                      Item(IDS_CONFIRM_TO_QUIT_OFF_MAC)
++                          .tag(std::to_underlying(
++                              confirm_quit::ConfirmQuitMode::kOff))
++                          .target(app_delegate)
++                          .action(@selector(selectConfirmToQuitMode:)),
++                      Item(IDS_CONFIRM_TO_QUIT_HOLD_MAC)
++                          .string_format_1(quit_key_command)
++                          .tag(std::to_underlying(
++                              confirm_quit::ConfirmQuitMode::kHold))
++                          .target(app_delegate)
++                          .action(@selector(selectConfirmToQuitMode:)),
++                      Item(IDS_CONFIRM_TO_QUIT_DIALOG_MAC)
++                          .tag(std::to_underlying(
++                              confirm_quit::ConfirmQuitMode::kDialog))
++                          .target(app_delegate)
++                          .action(@selector(selectConfirmToQuitMode:)),
++                  })
+                   .remove_if(is_pwa),
+               Item().is_separator(),
+               Item(IDS_EXIT_MAC)
+--- a/chrome/browser/app_controller_mac.h
++++ b/chrome/browser/app_controller_mac.h
+@@ -123,8 +123,8 @@ - (IBAction)orderFrontStandardAboutPanelForProfile:(Pr
+ - (IBAction)orderFrontStandardAboutPanel:(id)sender;
+ - (IBAction)orderFrontStandardAboutPanelForProfile:(Profile*)profile;
+ 
+-// Toggles the "Confirm to Quit" preference.
+-- (IBAction)toggleConfirmToQuit:(id)sender;
++// Selects the "Confirm to Quit" mode from the app menu submenu.
++- (IBAction)selectConfirmToQuitMode:(id)sender;
+ 
+ // Delegate method to return the dock menu.
+ - (NSMenu*)applicationDockMenu:(NSApplication*)sender;
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -10,6 +10,7 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/apple/bridging.h"
+@@ -132,6 +133,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/sessions/core/tab_restore_service.h"
++#include "components/strings/grit/components_strings.h"
+ #include "content/public/browser/download_manager.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "extensions/browser/extension_registry.h"
+@@ -541,7 +543,10 @@ - (void)initProfileMenu;
+ @interface AppController () <HandoffObserverDelegate>
+ - (void)initMenuState;
+ - (void)initProfileMenu;
+-- (void)updateConfirmToQuitPrefMenuItem:(NSMenuItem*)item;
++- (void)updateConfirmToQuitMenu;
++- (void)updateConfirmToQuitModeMenuItem:(NSMenuItem*)item;
++- (BOOL)shouldEnableConfirmToQuitModeMenuItem:(NSMenuItem*)item;
++- (BOOL)showConfirmQuitDialog;
+ - (void)cancelConfirmQuitPanel;
+ - (void)registerServicesMenuTypesTo:(NSApplication*)app;
+ - (void)checkForAnyKeyWindows;
+@@ -789,6 +794,10 @@ class AppControllerProfileObserver : public ProfileAtt
+   // initialized on the first keyboard-initiated quit attempt and cleared when
+   // the panel is dismissed or the quit is canceled.
+   ConfirmQuitPanelController* __strong _confirmQuitPanelController;
++
++  // True while the app-modal quit confirmation dialog is active, preventing
++  // re-entrant quit attempts from stacking alerts.
++  BOOL _showingConfirmQuitDialog;
+ }
+ 
+ @synthesize startupComplete = _startupComplete;
+@@ -832,6 +841,10 @@ - (void)dealloc {
+   NOTREACHED();
+ }
+ 
++- (NSMenu*)appMenu {
++  return [[NSApp.mainMenu itemWithTag:IDC_CHROME_MENU] submenu];
++}
++
+ - (NSMenu*)fileMenu {
+   return [[NSApp.mainMenu itemWithTag:IDC_FILE_MENU] submenu];
+ }
+@@ -1008,6 +1021,10 @@ - (ConfirmQuitResult)confirmQuitIfNeeded {
+ }
+ 
+ - (ConfirmQuitResult)confirmQuitIfNeeded {
++  if (_showingConfirmQuitDialog) {
++    return ConfirmQuitResultAborted;
++  }
++
+   // If there are no windows, quit immediately.
+   if (!GetLastActiveBrowserWindowInterfaceWithAnyProfile() &&
+       !AppWindowRegistryUtil::IsAppWindowVisibleInAnyProfile(0)) {
+@@ -1016,7 +1033,9 @@ - (ConfirmQuitResult)confirmQuitIfNeeded {
+ 
+   // Check if the preference is turned on.
+   const PrefService* prefs = g_browser_process->local_state();
+-  if (!prefs->GetBoolean(prefs::kConfirmToQuitEnabled)) {
++  const confirm_quit::ConfirmQuitMode mode =
++      confirm_quit::GetConfirmQuitMode(prefs);
++  if (mode == confirm_quit::ConfirmQuitMode::kOff) {
+     confirm_quit::RecordHistogram(confirm_quit::kNoConfirm);
+     return ConfirmQuitResultNotPrompted;
+   }
+@@ -1027,6 +1046,11 @@ - (ConfirmQuitResult)confirmQuitIfNeeded {
+     return ConfirmQuitResultNotPrompted;
+   }
+ 
++  if (mode == confirm_quit::ConfirmQuitMode::kDialog) {
++    return [self showConfirmQuitDialog] ? ConfirmQuitResultConfirmed
++                                        : ConfirmQuitResultAborted;
++  }
++
+   // In the event of a double-quit attempt (holding command and pressing 'Q'
+   // twice), we will already have a ConfirmQuitPanelController, so only create a
+   // new one if needed.
+@@ -1106,11 +1130,15 @@ - (void)didEndMainMessageLoop {
+   }
+ }
+ 
+-// See if the focused window window has tabs, and adjust the key equivalents for
+-// Close Tab/Close Window accordingly.
++// See if the focused window has tabs, and adjust the key equivalents for
++// Close Tab/Close Window accordingly. Also refresh dynamic app menu labels.
+ - (void)menuNeedsUpdate:(NSMenu*)menu {
+-  CHECK(menu == [self fileMenu], base::NotFatalUntil::M163);
+-  [self updateMenuItemKeyEquivalents];
++  if (menu == [self fileMenu]) {
++    [self updateMenuItemKeyEquivalents];
++    return;
++  }
++  CHECK(menu == [self appMenu], base::NotFatalUntil::M163);
++  [self updateConfirmToQuitMenu];
+ }
+ 
+ - (void)windowDidResignKey:(NSNotification*)notify {
+@@ -1310,6 +1338,10 @@ - (void)applicationDidFinishLaunching:(NSNotification*
+   // Dynamically update shortcuts for "Close Window" and "Close Tab" menu items.
+   [self fileMenu].delegate = self;
+ 
++  // Dynamically update the Confirm to Quit submenu title with the current Quit
++  // key equivalent.
++  [self appMenu].delegate = self;
++
+   // Instantiate the ProfileAttributesStorage observer so that we can get
+   // notified when a profile is deleted.
+   _profileAttributesStorageObserver =
+@@ -1660,14 +1692,15 @@ - (BOOL)validateUserInterfaceItem:(id<NSValidatedUserI
+       [menuItem setHidden:YES];
+     }
+   } else if (action == @selector(terminate:)) {
+-    enable = YES;
++    enable = !_showingConfirmQuitDialog;
+   } else if (action == @selector(showPreferences:)) {
+     enable = canOpenNewBrowser;
+   } else if (action == @selector(orderFrontStandardAboutPanel:)) {
+     enable = canOpenNewBrowser;
+-  } else if (action == @selector(toggleConfirmToQuit:)) {
+-    [self updateConfirmToQuitPrefMenuItem:static_cast<NSMenuItem*>(item)];
+-    enable = [self shouldEnableConfirmToQuitPrefMenuItem];
++  } else if (action == @selector(selectConfirmToQuitMode:)) {
++    NSMenuItem* menuItem = static_cast<NSMenuItem*>(item);
++    [self updateConfirmToQuitModeMenuItem:menuItem];
++    enable = [self shouldEnableConfirmToQuitModeMenuItem:menuItem];
+   }
+   return enable;
+ }
+@@ -1986,27 +2019,86 @@ - (void)initShareMenu {
+   shareMenuItem.submenu = shareSubmenu;
+ }
+ 
+-// The Confirm to Quit preference is atypical in that the preference lives in
+-// the app menu right above the Quit menu item. This method will refresh the
+-// display of that item depending on the preference state.
+-- (void)updateConfirmToQuitPrefMenuItem:(NSMenuItem*)item {
+-  // Format the string so that the correct key equivalent is displayed.
++- (NSMenuItem*)confirmToQuitMenuItem {
++  for (NSMenuItem* item in [self appMenu].itemArray) {
++    if (item.submenu.numberOfItems > 0 &&
++        [item.submenu itemAtIndex:0].action ==
++            @selector(selectConfirmToQuitMode:)) {
++      return item;
++    }
++  }
++  return nil;
++}
++
++// The Confirm to Quit preference is atypical in that the preference lives in
++// the app menu right above the Quit menu item. This method refreshes the
++// submenu title so that the correct key equivalent is displayed.
++- (void)updateConfirmToQuitMenu {
++  NSMenuItem* item = [self confirmToQuitMenuItem];
++  if (!item) {
++    return;
++  }
++
+   NSString* acceleratorString = [ConfirmQuitPanelController keyCommandString];
+-  NSString* title = l10n_util::GetNSStringF(IDS_CONFIRM_TO_QUIT_OPTION,
++  NSString* title = l10n_util::GetNSStringF(
++      IDS_CONFIRM_TO_QUIT_OPTION,
+       base::SysNSStringToUTF16(acceleratorString));
+-  [item setTitle:title];
++  item.title = title;
++  item.submenu.title = title;
++}
+ 
++- (void)updateConfirmToQuitModeMenuItem:(NSMenuItem*)item {
++  const auto itemMode = static_cast<confirm_quit::ConfirmQuitMode>(item.tag);
++  if (itemMode == confirm_quit::ConfirmQuitMode::kHold) {
++    NSString* acceleratorString = [ConfirmQuitPanelController keyCommandString];
++    item.title = l10n_util::GetNSStringF(
++        IDS_CONFIRM_TO_QUIT_HOLD_MAC,
++        base::SysNSStringToUTF16(acceleratorString));
++  }
++
+   const PrefService* prefService = g_browser_process->local_state();
+-  bool enabled = prefService->GetBoolean(prefs::kConfirmToQuitEnabled);
+-  [item setState:enabled ? NSControlStateValueOn : NSControlStateValueOff];
++  const confirm_quit::ConfirmQuitMode currentMode =
++      confirm_quit::GetConfirmQuitMode(prefService);
++  item.state =
++      (itemMode == currentMode) ? NSControlStateValueOn : NSControlStateValueOff;
+ }
+ 
+-- (BOOL)shouldEnableConfirmToQuitPrefMenuItem {
++- (BOOL)shouldEnableConfirmToQuitModeMenuItem:(NSMenuItem*)item {
+   const PrefService* prefService = g_browser_process->local_state();
+-  return !prefService->FindPreference(prefs::kConfirmToQuitEnabled)
+-              ->IsManaged();
++  const PrefService::Preference* legacyPref =
++      prefService->FindPreference(prefs::kConfirmToQuitEnabled);
++  if (!legacyPref || !legacyPref->IsManaged()) {
++    return YES;
++  }
++
++  if (!prefService->GetBoolean(prefs::kConfirmToQuitEnabled)) {
++    return NO;
++  }
++  return static_cast<confirm_quit::ConfirmQuitMode>(item.tag) !=
++         confirm_quit::ConfirmQuitMode::kOff;
+ }
+ 
++- (BOOL)showConfirmQuitDialog {
++  base::AutoReset<BOOL> showing_dialog(&_showingConfirmQuitDialog, YES);
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.alertStyle = NSAlertStyleInformational;
++  alert.messageText = l10n_util::GetNSStringF(
++      IDS_CONFIRM_TO_QUIT_DIALOG_TITLE,
++      l10n_util::GetStringUTF16(IDS_PRODUCT_NAME));
++  alert.informativeText =
++      l10n_util::GetNSString(IDS_CONFIRM_TO_QUIT_DIALOG_MESSAGE);
++
++  // First button is the default choice (right side, Enter/Return).
++  [alert addButtonWithTitle:l10n_util::GetNSString(
++                                IDS_CONFIRM_TO_QUIT_DIALOG_QUIT_BUTTON)];
++  // Second button is secondary (left side, bound to Escape across locales).
++  NSButton* cancelButton =
++      [alert addButtonWithTitle:l10n_util::GetNSString(IDS_CANCEL)];
++  cancelButton.keyEquivalent = @"\033";
++
++  return [alert runModal] == NSAlertFirstButtonReturn;
++}
++
+ - (void)registerServicesMenuTypesTo:(NSApplication*)app {
+   // Note that RenderWidgetHostViewCocoa implements NSServicesRequests which
+   // handles requests from services.
+@@ -2132,10 +2224,25 @@ - (IBAction)orderFrontStandardAboutPanelForProfile:(Pr
+   }
+ }
+ 
+-- (IBAction)toggleConfirmToQuit:(id)sender {
++- (IBAction)selectConfirmToQuitMode:(id)sender {
++  NSMenuItem* item = base::apple::ObjCCastStrict<NSMenuItem>(sender);
+   PrefService* prefService = g_browser_process->local_state();
+-  bool enabled = prefService->GetBoolean(prefs::kConfirmToQuitEnabled);
+-  prefService->SetBoolean(prefs::kConfirmToQuitEnabled, !enabled);
++  switch (item.tag) {
++    case std::to_underlying(confirm_quit::ConfirmQuitMode::kOff):
++      confirm_quit::SetConfirmQuitMode(prefService,
++                                       confirm_quit::ConfirmQuitMode::kOff);
++      break;
++    case std::to_underlying(confirm_quit::ConfirmQuitMode::kHold):
++      confirm_quit::SetConfirmQuitMode(prefService,
++                                       confirm_quit::ConfirmQuitMode::kHold);
++      break;
++    case std::to_underlying(confirm_quit::ConfirmQuitMode::kDialog):
++      confirm_quit::SetConfirmQuitMode(prefService,
++                                       confirm_quit::ConfirmQuitMode::kDialog);
++      break;
++    default:
++      NOTREACHED();
++  }
+ }
+ 
+ // Explicitly bring to the foreground when creating new windows from the dock.
+--- a/chrome/browser/app_controller_mac_browsertest.mm
++++ b/chrome/browser/app_controller_mac_browsertest.mm
+@@ -60,6 +60,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/cocoa/bookmarks/bookmark_menu_bridge.h"
++#include "chrome/browser/ui/cocoa/confirm_quit.h"
+ #include "chrome/browser/ui/cocoa/confirm_quit_panel_controller.h"
+ #include "chrome/browser/ui/cocoa/history_menu_bridge.h"
+ #include "chrome/browser/ui/cocoa/test/run_loop_testing.h"
+@@ -195,8 +196,12 @@ - (void)applicationWillFinishLaunching:(NSNotification
+ 
+ @end
+ 
++static BOOL g_confirm_quit_dialog_result = YES;
++
+ @interface AppController (ConfirmQuitPanelTesting)
+ - (ConfirmQuitResult)test_confirmQuitIfNeeded;
++- (BOOL)showConfirmQuitDialog;
++- (BOOL)test_showConfirmQuitDialog;
+ @end
+ 
+ @implementation AppController (ConfirmQuitPanelTesting)
+@@ -205,6 +210,10 @@ - (ConfirmQuitResult)test_confirmQuitIfNeeded {
+   return ConfirmQuitResultAborted;
+ }
+ 
++- (BOOL)test_showConfirmQuitDialog {
++  return g_confirm_quit_dialog_result;
++}
++
+ @end
+ 
+ static BOOL g_use_mock_current_event = NO;
+@@ -270,6 +279,20 @@ class ScopedMockConfirmQuitPanel {
+   std::unique_ptr<base::apple::ScopedObjCClassSwizzler> swizzler_;
+ };
+ 
++class ScopedMockConfirmQuitDialog {
++ public:
++  explicit ScopedMockConfirmQuitDialog(BOOL result) {
++    g_confirm_quit_dialog_result = result;
++    swizzler_ = std::make_unique<base::apple::ScopedObjCClassSwizzler>(
++        [AppController class], @selector(showConfirmQuitDialog),
++        @selector(test_showConfirmQuitDialog));
++  }
++  ~ScopedMockConfirmQuitDialog() = default;
++
++ private:
++  std::unique_ptr<base::apple::ScopedObjCClassSwizzler> swizzler_;
++};
++
+ using AppControllerBrowserTest = InProcessBrowserTest;
+ 
+ // Returns whether a window's pixels are actually on the screen, which is the
+@@ -1342,7 +1365,74 @@ IN_PROC_BROWSER_TEST_F(AppControllerMainMenuBrowserTes
+   chrome::CloseAllBrowsers();
+   observer.Wait();
+   ASSERT_TRUE(GlobalBrowserCollection::GetInstance()->IsEmpty());
++
++  NSEvent* cmd_q_event = cocoa_test_event_utils::KeyEventWithKeyCode(
++      'q', 'q', NSEventTypeKeyDown, NSEventModifierFlagCommand);
++  ScopedMockCurrentEvent mock_event(cmd_q_event);
++  ScopedMockConfirmQuitPanel mock_quit_panel;
++
++  EXPECT_EQ([AppController.sharedController confirmQuitIfNeeded],
++            ConfirmQuitResultNotPrompted);
++}
++
++// Verifies that the confirmation dialog is shown and confirms quit when dialog
++// mode is enabled and the quit is keyboard-initiated.
++IN_PROC_BROWSER_TEST_F(AppControllerMainMenuBrowserTest,
++                       ConfirmQuitDialogConfirmedOnKeyQuit) {
++  confirm_quit::SetConfirmQuitMode(g_browser_process->local_state(),
++                                   confirm_quit::ConfirmQuitMode::kDialog);
++
++  ASSERT_FALSE(GlobalBrowserCollection::GetInstance()->IsEmpty());
++
++  NSEvent* cmd_q_event = cocoa_test_event_utils::KeyEventWithKeyCode(
++      'q', 'q', NSEventTypeKeyDown, NSEventModifierFlagCommand);
++  ScopedMockCurrentEvent mock_event(cmd_q_event);
++  ScopedMockConfirmQuitDialog mock_quit_dialog(YES);
++
++  EXPECT_EQ([AppController.sharedController confirmQuitIfNeeded],
++            ConfirmQuitResultConfirmed);
++}
++
++// Verifies that canceling the confirmation dialog aborts the quit.
++IN_PROC_BROWSER_TEST_F(AppControllerMainMenuBrowserTest,
++                       ConfirmQuitDialogAbortedOnKeyQuit) {
++  confirm_quit::SetConfirmQuitMode(g_browser_process->local_state(),
++                                   confirm_quit::ConfirmQuitMode::kDialog);
++
++  ASSERT_FALSE(GlobalBrowserCollection::GetInstance()->IsEmpty());
++
++  NSEvent* cmd_q_event = cocoa_test_event_utils::KeyEventWithKeyCode(
++      'q', 'q', NSEventTypeKeyDown, NSEventModifierFlagCommand);
++  ScopedMockCurrentEvent mock_event(cmd_q_event);
++  ScopedMockConfirmQuitDialog mock_quit_dialog(NO);
++
++  EXPECT_EQ([AppController.sharedController confirmQuitIfNeeded],
++            ConfirmQuitResultAborted);
++}
++
++// Verifies that the confirmation dialog is not shown for non-keyboard quits.
++IN_PROC_BROWSER_TEST_F(AppControllerMainMenuBrowserTest,
++                       ConfirmQuitDialogNotShownWithMouseQuit) {
++  confirm_quit::SetConfirmQuitMode(g_browser_process->local_state(),
++                                   confirm_quit::ConfirmQuitMode::kDialog);
+ 
++  ASSERT_FALSE(GlobalBrowserCollection::GetInstance()->IsEmpty());
++
++  ScopedMockCurrentEvent mock_event(nil);
++  ScopedMockConfirmQuitDialog mock_quit_dialog(NO);
++
++  EXPECT_EQ([AppController.sharedController confirmQuitIfNeeded],
++            ConfirmQuitResultNotPrompted);
++}
++
++// Verifies that setting the confirm-to-quit mode to Off skips confirmation.
++IN_PROC_BROWSER_TEST_F(AppControllerMainMenuBrowserTest,
++                       ConfirmQuitModeOffNotPrompted) {
++  confirm_quit::SetConfirmQuitMode(g_browser_process->local_state(),
++                                   confirm_quit::ConfirmQuitMode::kOff);
++
++  ASSERT_FALSE(GlobalBrowserCollection::GetInstance()->IsEmpty());
++
+   NSEvent* cmd_q_event = cocoa_test_event_utils::KeyEventWithKeyCode(
+       'q', 'q', NSEventTypeKeyDown, NSEventModifierFlagCommand);
+   ScopedMockCurrentEvent mock_event(cmd_q_event);
