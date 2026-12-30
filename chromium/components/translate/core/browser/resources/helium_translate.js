@@ -93,6 +93,12 @@ cr.googleTranslate = cr.googleTranslate || (function() {
   const SPLIT_WHITESPACE = /^(\s*)([\s\S]*?)(\s*)$/;
   const TRAILING_WHITESPACE = /\s*$/;
   const HAS_LETTER = /\p{L}/u;
+  const STARTS_WITH_WORD = /^[\p{L}\p{N}]/u;
+  const ENDS_WITH_WORD = /[\p{L}\p{N}]$/u;
+  const ENDS_WITH_NON_SPACE = /\S$/;
+  const STARTS_WITH_CLOSING_PUNCTUATION = /^[.,)\]}%](?![\p{L}\p{N}])/u;
+  const COLLAPSIBLE_WHITESPACE = /^[ \t\n\r\f]+$/;
+  const SPACELESS_LANGS = new Set(['ja', 'zh', 'th', 'lo', 'km', 'my']);
 
   let finished = false;
   let error = false;
@@ -693,6 +699,85 @@ cr.googleTranslate = cr.googleTranslate || (function() {
     restoreAll();
   }
 
+  function isInline(element) {
+    const display = getComputedStyle(element).display;
+    return display.startsWith('inline') || display === 'contents';
+  }
+
+  // The text |node| ends with, '' if none, or null for a block or line break.
+  function lastText(node) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.nodeValue;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE ||
+        getComputedStyle(node).display === 'none') {
+      return '';
+    }
+
+    if (node.localName === 'br' || !isInline(node)) {
+      return null;
+    }
+
+    for (let child = node.lastChild; child; child = child.previousSibling) {
+      const text = lastText(child);
+      if (text !== '') {
+        return text;
+      }
+    }
+
+    return '';
+  }
+
+  // The text rendered right before |node| on its line, or null if none.
+  function textBefore(node) {
+    for (let current = node; current;) {
+      for (let sibling = current.previousSibling; sibling;
+           sibling = sibling.previousSibling) {
+        const text = lastText(sibling);
+        if (text !== '') {
+          return text;
+        }
+      }
+
+      current = parentOf(current);
+      if (!current || !isInline(current)) {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  function leadingFor(segment, text) {
+    const node = segment.key;
+    if (!segment.results[0] || !(node instanceof Node)) {
+      return segment.leading;
+    }
+
+    const parent = parentOf(node);
+    if (!parent || getComputedStyle(parent).whiteSpaceCollapse !== 'collapse') {
+      return segment.leading;
+    }
+
+    const before = textBefore(node);
+    if (!before) {
+      return segment.leading;
+    }
+
+    if (COLLAPSIBLE_WHITESPACE.test(segment.leading) &&
+        STARTS_WITH_CLOSING_PUNCTUATION.test(text) &&
+        ENDS_WITH_NON_SPACE.test(before)) {
+      return '';
+    }
+
+    const lostSeparator = !segment.leading && STARTS_WITH_WORD.test(text) &&
+        !STARTS_WITH_WORD.test(segment.pieces[0]) &&
+        ENDS_WITH_WORD.test(before) &&
+        !SPACELESS_LANGS.has(targetLang.split('-')[0]);
+    return lostSeparator ? ' ' : segment.leading;
+  }
+
   function applySegment(segment) {
     queued.delete(segment.key);
     if (segment.get() !== segment.original) {
@@ -710,7 +795,7 @@ cr.googleTranslate = cr.googleTranslate || (function() {
                          (piece, index) => (segment.results[index] || piece) +
                              segment.separators[index])
                      .join('');
-    const value = segment.leading + text + segment.trailing;
+    const value = leadingFor(segment, text) + text + segment.trailing;
     if (value === segment.original) {
       return;
     }
